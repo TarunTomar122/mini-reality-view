@@ -30,6 +30,14 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 #          slurm/py.sbatch scripts/wan_resume_control_verdict2.py --job <that job> [--ab_job <REUSE_JOB>]
 # reuse run: sbatch ... --time=1:30:00 --export=ALL,REUSE_JOB=3757463 slurm/wan_resume_control.sh
 # Refuses to start unless the four control files are pinned in council/FREEZE-s1.md (Neon-verified).
+# Fable 18:30 signed dry-run rule (Neon pin-verify 21:38 item 2): the real run also refuses to start (before its heartbeat) unless the
+# OFF-LEDGER dry-run record runs/dryrun/<sha256 of this script>.json exists, passed, was made on rehearsal hardware and pins exactly the
+# current hashes of this script and every helper (scripts/wan_resume_dryrun.py --check). The record is made by the SAME script with
+# REHEARSAL=1 on a 2080 Ti / A6000 / h200 1g slice, no ledger (scratch sweep / free / refusals, Wan staged to this job's scratch folder,
+# memcheck, the reuse check and its refusal, restore PASS from the staged folder + the staged-source check, MISMATCH / COULD_NOT_RUN,
+# fork copy 0 / 6 / 3, update9 could-not-run, the verdict's refusal; trainer legs A1 / A2 / F1-F4 listed NOT rehearsed):
+#   sbatch -w saxa --gres=gpu:h200_1g.18gb:1 --cpus-per-task=4 --mem=48G --time=0:30:00 -J wan-resdry -o logs2/%x-%j.out \
+#          --export=ALL,REHEARSAL=1 slurm/wan_resume_control.sh
 cd $HOME/mini-reality-view
 export PYTHONUNBUFFERED=1 PYTHONPATH=$PWD HF_HOME=$PWD/hf HF_HUB_OFFLINE=1 TMPDIR=$PWD/tmp
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MALLOC_ARENA_MAX=2
@@ -37,14 +45,26 @@ mkdir -p $TMPDIR logs2
 PY=.venv/bin/python; J=${SLURM_JOB_ID:-manual}; LEDGER=runs/wan_s1_ledger.jsonl
 MANIFEST=${MANIFEST:-data/wan_manifest_v1.json}; export MRV_MANIFEST=$MANIFEST
 MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}
-OLD=${OLD:-3757188}
+OLD=${OLD:-3757188}; REHEARSAL=${REHEARSAL:-0}
+STAGE=$($PY -m mrv.wan_scratch path $J)   # C1: /disk/scratch/$USER/mrv_stage_<job>
+if [ "$REHEARSAL" = 1 ]; then  # off-ledger dry run: no pin check (Neon verifies the record), no heartbeat, no trainer
+  nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
+  sha256sum slurm/wan_resume_control.sh scripts/wan_restore_check2.py scripts/wan_resume_summary.py scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py \
+            scripts/wan_resume_reuse_check.py scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_resume_dryrun.py mrv/wan_hw.py scripts/wan_tests.py
+  echo "REHEARSAL start $(date -u) on $(hostname) job $J (off-ledger) stage=$STAGE"
+  $PY scripts/wan_resume_dryrun.py --gpu_check || { echo "REHEARSAL refused: not rehearsal hardware (2080 Ti / A6000 / h200 1g only; Fable 18:30 rule)"; exit 2; }
+  $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }
+  trap '$PY -m mrv.wan_scratch rm "$STAGE"' EXIT
+  $PY scripts/wan_resume_dryrun.py --make --stage $STAGE --manifest $MANIFEST --reuse_job ${REUSE_JOB:-3757463}; RC=$?
+  echo "REHEARSAL done $(date -u) rc=$RC"; exit $RC
+fi
 [ -s "$MANIFEST" ] || { echo "MANIFEST $MANIFEST missing"; exit 2; }
 for f in scripts/wan_restore_check2.py scripts/wan_resume_summary.py scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py scripts/wan_resume_reuse_check.py \
-         scripts/wan_fork_copy.py mrv/wan_scratch.py; do
+         scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_resume_dryrun.py mrv/wan_hw.py; do
   grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "RESUME_CONTROL refused: $f not pinned in council/FREEZE-s1.md"; exit 2; }
 done
+$PY scripts/wan_resume_dryrun.py --check || { echo "RESUME_CONTROL refused: no matching off-ledger dry-run record (run REHEARSAL=1 first)"; exit 2; }
 [ -s runs/wan_ctest_resB_$OLD/log.jsonl ] || { echo "old leg B log runs/wan_ctest_resB_$OLD/log.jsonl missing (update-9 reference)"; exit 2; }
-STAGE=$($PY -m mrv.wan_scratch path $J)   # C1: /disk/scratch/$USER/mrv_stage_<job>
 O=runs/wan_resume_control_$J; mkdir -p $O
 REUSE_JOB=${REUSE_JOB:-}; AB=${REUSE_JOB:-$J}
 A1=runs/wan_ctest_ctlA1_$AB; A2=runs/wan_ctest_ctlA2_$AB

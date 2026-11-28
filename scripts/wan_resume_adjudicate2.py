@@ -22,6 +22,9 @@ Numbers fixed BEFORE any fork exists (Fable 19:24). ALL six must hold:
                unrounded): A1 is NOT the highest and NOT tied for the highest.
 If all four forks PASS the frozen tolerance vs A1, no adjudication is needed: the plain-PASS path (scripts/wan_resume_control_verdict2.py,
 the frozen checker appends the PASS itself) stays as signed and this tool refuses.
+Neon pin-verify 21:38 item 3: a restore that did not run (ran not true / COULD_NOT_RUN), a restore record from another script or for
+another file, A1's step-8 file no longer matching step8.sha256, and any missing G2 log record are INPUT gaps -> INVALID (never
+FAIL_RESTORE); a NaN / inf tensor skips the printed-ratio cross-check (it cannot agree) and reads FAIL_RESTORE through G3.
 Any miss -> nothing appended; Astra's / Fable's label is printed: INVALID (input missing / unpinned / crashed / replay void),
 FAIL_RESTORE (G1-G3), FAIL (G4: a restart changes the computation), DIAGNOSE (G5 / G6 miss and A1 uniquely farthest) or
 INCONCLUSIVE (every other G5 / G6 miss). Exit 0 = appended; 1 = refused (label printed).
@@ -168,12 +171,40 @@ def g6(five):
     return True, []
 
 
+def tooling_gaps(F):
+    """input gaps that must read INVALID, never FAIL_RESTORE (Neon pin-verify 21:38 item 3). Pure."""
+    gaps = []
+    rst = F.get("restore")
+    if not isinstance(rst, dict):
+        gaps.append("no restore record")
+    else:
+        if rst.get("ran") is not True or rst.get("status") == "COULD_NOT_RUN":
+            gaps.append(f"the restore check did not run (ran {rst.get('ran')!r}, status {rst.get('status')!r})")
+        if rst.get("restore_check_sha256") != F.get("restore_sha"):
+            gaps.append("the restore record was not produced by the pinned scripts/wan_restore_check2.py")
+        if not F.get("a1_8_sha") or rst.get("ckpt_sha256") != F.get("a1_8_sha"):
+            gaps.append("the restore record is for another file than A1's step-8 file")
+    if not F.get("a1_8_sha") or F.get("step8_sha") != F.get("a1_8_sha"):
+        gaps.append("A1's step-8 file does not match its line in step8.sha256 (input changed or unlisted)")
+    for k, nm in (("ref9", "old leg B's update-9 record"), ("a1_16", "A1's straight update-16 record")):
+        if F.get(k) is None:
+            gaps.append(f"{nm} missing")
+    for k, u in (("forks9", 9), ("forks16", 16)):
+        miss = [f for f in FORKS if (F.get(k) or {}).get(f) is None]
+        if miss:
+            gaps.append(f"update-{u} record missing in {miss}")
+    return gaps
+
+
 def decide(F):
     """F: facts (see gather). -> (label, ok, why). Pure."""
     if F.get("missing"):
         return "INVALID", False, ["input missing or crashed: " + "; ".join(F["missing"])]
     if F.get("unpinned"):
         return "INVALID", False, [f"not pinned in {F.get('freeze')}: {F['unpinned']}"]
+    gaps = tooling_gaps(F)
+    if gaps:
+        return "INVALID", False, ["input gap (nothing compared): " + "; ".join(gaps)]
     if F.get("existing_pass"):
         return "REFUSED", False, ["a resume_test PASS already exists for this gate key (at most one; repeat call refused)"]
     if F.get("plain_pass"):
@@ -224,6 +255,15 @@ def worst_ratios(A, B, rel=REL, abs_=ABS):
     return worst(A["trainable"], B["trainable"]), worst(ma, mb)
 
 
+def ratio_crosscheck_ok(w, ad, pw, pa):
+    """the unrounded recomputation agrees with the frozen checker's 3-decimal print. Neon item 3 (2): with a NaN / inf tensor the
+    recomputed ratio is inf while the checker's sorted print can be finite: no cross-check then (the non-finite value reads
+    FAIL_RESTORE through G3, never INVALID through this comparison)"""
+    if not all(fin(x) for x in (w, ad, pw, pa)):
+        return True
+    return abs(round(w, 3) - pw) <= 1e-9 and abs(round(ad, 3) - pa) <= 1e-9
+
+
 def frozen_check(a_ck, b_ck):
     r = subprocess.run([sys.executable, "scripts/wan_resume_check.py", a_ck, b_ck], capture_output=True, text=True,
                        env={**os.environ, "PYTHONPATH": os.getcwd()})
@@ -259,6 +299,7 @@ def gather(a):
     F["forks16"] = {f: log_record(f"{R}/wan_ctest_ctl{f}_{J}/log.jsonl", 16) for f in FORKS}
     F["ref9"] = log_record(f"{R}/wan_ctest_resB_{a.old}/log.jsonl", 9)
     F["a1_16"] = log_record(f"{R}/wan_ctest_ctlA1_{AB}/log.jsonl", 16)
+    F["missing"] += [g for g in tooling_gaps(F) if "missing" in g]   # Neon item 3: missing G2 logs are input gaps (INVALID)
     # G3 / G5: the frozen checker on the ten pairs (subprocess), unrounded ratios, non-finite, copies from the control log
     import torch
     cks = {k: torch.load(v, map_location="cpu", weights_only=False) for k, v in ck.items()}
@@ -274,7 +315,7 @@ def gather(a):
         F["checks"][k] = c
         w, ad = worst_ratios(cks[x], cks[y])
         pw = (c.get("worst_weight_ratio") or [[0.0]])[0][0]; pa = (c.get("worst_adam_ratio") or [[0.0]])[0][0]
-        if abs(round(w, 3) - pw) > 1e-9 or abs(round(ad, 3) - pa) > 1e-9:
+        if not ratio_crosscheck_ok(w, ad, pw, pa):
             F["missing"].append(f"{k}: recomputed ratios ({w}, {ad}) disagree with the frozen checker's print ({pw}, {pa})")
         F["ratios"][k] = (w, ad); F["ratios_printed"][k] = (pw, pa)
     F["fork_checks"] = {f: F["checks"].get(f"A1-{f}", {"error": "missing"}) for f in FORKS}
@@ -297,7 +338,7 @@ def gather(a):
     # G4: the pinned comparator, re-run on the replay job
     with tempfile.TemporaryDirectory() as td:
         r = subprocess.run([sys.executable, "scripts/wan_det_compare.py", "--job", str(RJ), "--root", R, "--freeze", a.freeze, "--gate_key", a.gate_key,
-                            "--out", f"{td}/compare.json"], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+                            "--old", str(a.old), "--out", f"{td}/compare.json"], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
         if os.path.exists(f"{td}/compare.json"):
             F["replay_reading"] = json.load(open(f"{td}/compare.json")).get("reading")
         else:

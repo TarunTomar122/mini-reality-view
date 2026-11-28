@@ -133,10 +133,15 @@ def sidecar_ok(sc, trainer_pin, launcher_sha):
     return not why, why
 
 
-def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True, restore_failed=False, restore_tooling=False):
+def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True, restore_failed=False, restore_tooling=False, pins_ok=True, u9_tooling=False):
     """eq: {9: {"S_D1", "S_D2", "D1_D2"}, 16: {...}} raw-byte equality; sidecars: launcher records of every leg;
     restore_failed: a restore record EXISTS and is not a PASS for S's step-8 file (the job then stops before D1 / D2, so their
-    sidecars are missing) -> FAIL_RESTORE takes precedence over the missing-leg reading (Neon F1b)"""
+    sidecars are missing) -> FAIL_RESTORE takes precedence over the missing-leg reading (Neon F1b).
+    Order (Neon pin-verify 21:38 item 1): pins first (unpinned tooling decides nothing), then the restore record's own tooling /
+    mismatch, then an op refused (NOT_REPEATABLE: a post-restore D1 / D2 refusal leaves no update-9 record, which must NOT read as
+    INVALID), then a missing update-9 record after a passing restore (u9_tooling: INVALID), then crashes / switches."""
+    if not pins_ok:
+        return "INVALID", "pins: the comparator / launcher / restore check or the frozen trainer is not pinned in FREEZE-s1.md (see pins)"
     if restore_tooling:
         return "INVALID", "tooling: the restore check could not run / is not the pinned v2 / is for another file (nothing was compared)"
     if restore_failed:
@@ -144,6 +149,8 @@ def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True, re
     refused = [s.get("refused_op") for s in sidecars if s.get("status") == "DET_OP_REFUSED"]
     if refused:
         return "NOT_REPEATABLE", f"an op refused deterministic mode: {refused} (unresolved)"
+    if u9_tooling:
+        return "INVALID", "tooling: the restore passed but a restart's / the reference leg's update-9 record (or S's step-8 file) is missing"
     if any(s.get("exit_code") != 0 for s in sidecars):  # Fable 18:30 signed: a crash never gets a result label
         return "INVALID", "tooling: a launcher leg crashed or is missing (see sidecars); nothing concluded"
     if not setup_ok:
@@ -204,7 +211,8 @@ def main(argv=None):
     pins = {f: RC.pinned(a.freeze, sha(f), f) for f in PINNED}
     trainer_pin = pin_of(a.freeze, TRAINER)
     side_chk = {k: sidecar_ok(v, trainer_pin, sha("scripts/wan_det_launch.py")) for k, v in side.items()}
-    setup_ok = all(pins.values()) and bool(trainer_pin) and all(ok for ok, _ in side_chk.values())
+    pins_ok = all(pins.values()) and bool(trainer_pin)
+    setup_ok = pins_ok and all(ok for ok, _ in side_chk.values())
     import torch
     cache = {}
     load = lambda f: cache.setdefault(f, torch.load(f, map_location="cpu", weights_only=False))
@@ -225,8 +233,7 @@ def main(argv=None):
     # guard F3: the frozen update9_report calls a MISSING fork / reference update-9 record a failure. After a PASSING restore the
     # restarts were due, so a missing record means a leg died or a log is gone: nothing compared -> tooling (INVALID), never FAIL_RESTORE
     u9_missing = any(str(w).startswith("missing update-") or (str(w).startswith("reference update-") and "missing" in str(w)) for w in u9.get("why") or [])
-    if restore_pass and (u9_missing or not s8_sha):
-        restore_tooling = True
+    u9_tooling = restore_pass and (u9_missing or not s8_sha)   # kept apart from the restore record's tooling: an op refusal decides first
     restore_ok = restore_pass and bool(u9.get("ok"))
     res = {"job": J, "label": "deterministic replay", "S_ckpt_8_sha256": s8_sha, "pins": pins, "trainer_pin": trainer_pin,
            "sidecars": side, "sidecar_checks": {k: {"ok": ok, "why": w} for k, (ok, w) in side_chk.items()},
@@ -253,8 +260,9 @@ def main(argv=None):
         res["at"][step] = pr
         eq[step] = {k: v["equal"] for k, v in pr.items()}
     restore_failed = rst_exists and not restore_tooling and not restore_pass  # Neon F1b: the check RAN and found a mismatch
-    v, why = reading(eq, [side[k] for k in ("smoke",) + LEGS], st_ok, setup_ok, restore_ok, restore_failed, restore_tooling)
-    res.update(reading=v, why=why, setup_ok=setup_ok, restore_ok=restore_ok, structural_ok=st_ok, restore_tooling=restore_tooling, gate_registry_written=False,
+    v, why = reading(eq, [side[k] for k in ("smoke",) + LEGS], st_ok, setup_ok, restore_ok, restore_failed, restore_tooling, pins_ok, u9_tooling)
+    res.update(reading=v, why=why, setup_ok=setup_ok, pins_ok=pins_ok, restore_ok=restore_ok, structural_ok=st_ok,
+               restore_tooling=restore_tooling or u9_tooling, restore_record_tooling=restore_tooling, u9_tooling=u9_tooling, gate_registry_written=False,
                note="nothing is written to the gate registry; the production-mode FAIL stays; the council decides any record")
     out = a.out or f"{D}/compare.json"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)

@@ -32,6 +32,9 @@ p.add_argument("--global_batch", type=int, default=8, help="windows per generato
 p.add_argument("--micro", type=int, default=1, help="windows per forward pass (accumulation = global_batch / micro)")
 p.add_argument("--substeps", default="1000,857,667,400"); p.add_argument("--t_commit", type=float, default=0.0)
 p.add_argument("--stop_at_exit", type=int, default=0)
+p.add_argument("--shared_exit", type=int, default=0, help="1 = ONE exit substep drawn per window, shared by its planes (council 16:39 Q4)")
+p.add_argument("--lead_in", type=int, default=0, help="gradient-free own planes (full substeps, committed clean, no loss) before the scored planes")
+p.add_argument("--wan", default="", help="Wan folder to build from (the job's staged /disk/scratch copy); default the checkpoint's recipe id")
 p.add_argument("--critic_steps", type=int, default=5); p.add_argument("--critic_fresh", type=int, default=1)
 p.add_argument("--real_passes", type=int, default=1, choices=[1, 2], help="2 = guidance (cond + uncond real-score forwards)")
 p.add_argument("--roles", default="both", choices=["shared", "separate", "both"])
@@ -81,7 +84,7 @@ def build_student():
     ck = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False); del raw
     CFG = ck["cfg"]
     prompt = torch.load(CFG["prompt_embed"], map_location="cpu") if CFG.get("prompt_embed") else None
-    m = WC.build(CFG["wan"], rank=CFG["rank"], tok_ticks=CFG["tok_ticks"], use_tokens=CFG["use_tokens"], dtype=torch.bfloat16, device=dev,
+    m = WC.build(a.wan or CFG["wan"], rank=CFG["rank"], tok_ticks=CFG["tok_ticks"], use_tokens=CFG["use_tokens"], dtype=torch.bfloat16, device=dev,
                  prompt=prompt, grad_ckpt=False, seed=CFG.get("seed", 0))
     m.load_trainable(ck["trainable"])
     return m, (32, 64, WC.SLOTS[CFG["tok_ticks"]], WC.N_VIEWS, WC.TOK_P, WC.TOK_DIM), ck_sha
@@ -131,19 +134,30 @@ def run_mode(mode, student, geom):
         cw = WK.CausalWan(student)
         real_fwd, fake_fwd = real_m, fake_m
 
+    LEAD = a.lead_in
+    NP = LEAD + PL
+
     def inputs(g):
-        extra = torch.randn(B, 24, PL, HH, WW, generator=g).to(dev)
-        tok = torch.randn(B, PL, S, V, P, D, generator=g).half().to(dev) if student.use_tokens else None
-        ray = torch.randn(B, PL, S, V, P, 6, generator=g).to(dev) if student.use_tokens else None
+        extra = torch.randn(B, 24, NP, HH, WW, generator=g).to(dev)
+        tok = torch.randn(B, NP, S, V, P, D, generator=g).half().to(dev) if student.use_tokens else None
+        ray = torch.randn(B, NP, S, V, P, 6, generator=g).to(dev) if student.use_tokens else None
         return extra, tok, ray, torch.ones(B, dtype=torch.bool, device=dev)
 
+    def scored(inp):
+        """the scored planes' inputs (the lead-in planes only feed the cache)"""
+        extra, tok, ray, keep = inp
+        return extra[:, :, LEAD:], (tok[:, LEAD:] if tok is not None else None), (ray[:, LEAD:] if ray is not None else None), keep
+
     def rollout(inp, g, grad):
-        """own-history window with the cache; returns [B,16,PL,H,W] (graph through each plane's sampled substep if grad)"""
+        """own-history window with the cache: LEAD gradient-free lead-in planes (all substeps, committed clean, no output), then PL
+        scored planes; returns [B,16,PL,H,W] (graph through each scored plane's exit substep if grad). --shared_exit: one exit per window"""
         extra, tok, ray, keep = inp
         cw.reset(); outs = []
-        for pl in range(PL):
+        e_win = rng.randrange(len(SUB))
+        for pl in range(NP):
+            lead = pl < LEAD
             z = torch.randn(B, 16, 1, HH, WW, generator=g).to(dev)
-            e = rng.randrange(len(SUB)); xe = None
+            e = -1 if lead else (e_win if a.shared_exit else rng.randrange(len(SUB))); xe = None
             sl = slice(pl, pl + 1)
             for k, tk in enumerate(SUB):
                 s_k, s_n = tk / 1000.0, (SUB[k + 1] / 1000.0 if k + 1 < len(SUB) else 0.0)
@@ -155,11 +169,12 @@ def run_mode(mode, student, geom):
                     if a.stop_at_exit:
                         break
                 z = (z + (s_n - s_k) * v).detach()
-            final = xe.detach() if a.stop_at_exit else z
+            final = xe.detach() if (a.stop_at_exit and not lead) else z
             with torch.no_grad(), torch.autocast(AC, dtype=AMP, enabled=AMP != torch.float32):
                 cw.commit(final, extra[:, :, sl], torch.full((B,), a.t_commit, device=dev), tok[:, sl] if tok is not None else None,
                           ray[:, sl] if ray is not None else None, keep)
-            outs.append(xe if grad else final)
+            if not lead:
+                outs.append(xe if grad else final)
         return torch.cat(outs, 2)
 
     def renoise(x0, g):
@@ -189,8 +204,8 @@ def run_mode(mode, student, geom):
             x0w = P_.run("student_rollout_grad", lambda: rollout(inp, g, True))
             xt, tt, _eps = renoise(x0w.detach(), g)
             with torch.no_grad():
-                rv = P_.run("real_score_fwd", lambda: sum(bidir(real_fwd, xt, tt, inp, uncond=(i == 1)) for i in range(a.real_passes)))
-                fv = P_.run("fake_score_fwd_nograd", lambda: bidir(fake_fwd, xt, tt, inp))
+                rv = P_.run("real_score_fwd", lambda: sum(bidir(real_fwd, xt, tt, scored(inp), uncond=(i == 1)) for i in range(a.real_passes)))
+                fv = P_.run("fake_score_fwd_nograd", lambda: bidir(fake_fwd, xt, tt, scored(inp)))
             direction = (fv - rv).detach()
             # PLACEHOLDER (no S2 loss chosen): a scalar shaped like a score-difference step, only to drive the student backward
             P_.run("student_bwd", lambda x=x0w, d=direction: ((x.float() * d).mean() / ACC).backward())
@@ -216,7 +231,7 @@ def run_mode(mode, student, geom):
                         last = P_.run("critic_rollout_nograd", lambda: rollout(inp, g, False))
                 xt, tt, eps = renoise(last, g)
                 # PLACEHOLDER: flow-matching-shaped scalar for the critic, only to drive its backward
-                P_.run("critic_fwd_bwd", lambda: ((bidir(fake_fwd, xt, tt, inp) - (eps - last)).pow(2).mean() / ACC).backward())
+                P_.run("critic_fwd_bwd", lambda: ((bidir(fake_fwd, xt, tt, scored(inp)) - (eps - last)).pow(2).mean() / ACC).backward())
                 if CUDA:
                     overall = max(overall, torch.cuda.max_memory_allocated() / 1e9)
             P_.run("critic_opt", lambda: f_opt.step())
@@ -243,7 +258,9 @@ try:
     student.train()
     out = {"device": torch.cuda.get_device_name() if CUDA else dev, "ckpt": a.ckpt or "tiny", "ckpt_sha16": CK_SHA, "planes": a.planes,
            "global_batch": a.global_batch, "micro": a.micro, "accumulation": ACC, "substeps": SUB, "t_commit": a.t_commit,
-           "stop_at_exit": bool(a.stop_at_exit), "critic_steps": a.critic_steps, "critic_fresh": bool(a.critic_fresh), "real_passes": a.real_passes,
+           "stop_at_exit": bool(a.stop_at_exit), "shared_exit": bool(a.shared_exit), "lead_in": a.lead_in, "wan": a.wan or None,
+           "guidance": 1.0 if a.real_passes == 1 else "cond + uncond", "inputs": "hybrid (guide + tokens); guide-only not timed (cheaper)",
+           "critic_steps": a.critic_steps, "critic_fresh": bool(a.critic_fresh), "real_passes": a.real_passes,
            "window": WK.WINDOW, "dtype": a.dtype, "plane_tokens": (geom[0] // 2) * (geom[1] // 2), "modes": {},
            "code_sha": {"wan_causal": sha("mrv/wan_causal.py"), "timing": sha(__file__)},
            "note": "PLACEHOLDER losses only (no S2 loss, warm start or critic detail chosen): cost / memory of the full cycle"}

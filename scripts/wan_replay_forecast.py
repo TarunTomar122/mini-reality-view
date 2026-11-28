@@ -12,8 +12,9 @@ Billed = everything after the outer heartbeat starts (the CPU test suite runs BE
                   --start_s given): best / typical / worst = min / median / max, each applied to all four processes
   updates       : best = the fastest measured per-update wall (production_loop.wall_s, logged e2e_s), typical = the slowest
                   measured, worst = max(slowest, the overfit's ~3.0 s + 0.05) (strict deterministic mode may be slower)
-  restore       : measured restore seconds (control / replay job logs "== HH:MM:SS restore" -> next "== " line; the dry run's restore
-                  PASS step wall_s; --restore_s): min / median / max
+  restore       : measured restore seconds: control / replay job logs ("== HH:MM:SS restore" -> next "== " line); stand-alone
+                  restore-check job logs (logs2/restore-dry-*.out: py.sbatch 'start' -> 'end' around a RESTORE_CHECK that ran); restore
+                  records carrying their own timing; the dry run's restore PASS step wall_s; --restore_s: min / median / max
 GO only if typical <= 1.0 (Astra's hard cap) AND worst <= 7.5 - ledger (mrv.wan_plan.Ledger over runs/wan_s1_ledger.jsonl, blank lines
 skipped). --time suggestion = 1.15 x worst + the test suite + 10 min, never above 1:40. Any component with no measurement -> NO-GO.
 Exit 0 GO, 1 NO-GO, 3 NO-GO (cannot forecast).
@@ -64,6 +65,39 @@ def log_phase_seconds(job_log, name="restore"):
         if m.group(4) == name:
             t = lambda x: int(x.group(1)) * 3600 + int(x.group(2)) * 60 + int(x.group(3))
             return (t(lines[i + 1]) - t(m)) % 86400
+    return None
+
+
+def restore_log_seconds(log):
+    """a stand-alone restore-check job log (slurm/py.sbatch: 'start <date> on <host>' ... 'RESTORE_CHECK PASS|MISMATCH ...' ...
+    'end <date> rc=<n>'): seconds from start to end, only when the check RAN (a COULD_NOT_RUN crash is not a restore time)"""
+    if not log or not os.path.exists(log):
+        return None
+    t0 = t1 = None; ran = False
+    for line in open(log, errors="replace"):
+        m = re.search(r"(\d\d):(\d\d):(\d\d)", line)
+        if line.startswith("start ") and m and t0 is None:
+            t0 = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        elif line.startswith("RESTORE_CHECK PASS") or line.startswith("RESTORE_CHECK MISMATCH"):
+            ran = True
+        elif line.startswith("end ") and m and t0 is not None:
+            t1 = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    return (t1 - t0) % 86400 if ran and t0 is not None and t1 is not None else None
+
+
+def restore_record_seconds(path):
+    """a restore.json with its own timing (wall_s / seconds / t_start + t_end), if the writer recorded one"""
+    try:
+        j = json.load(open(path))
+    except Exception:  # noqa: BLE001
+        return None
+    if j.get("ran") is False:
+        return None
+    for k in ("wall_s", "seconds", "elapsed_s"):
+        if isinstance(j.get(k), (int, float)):
+            return float(j[k])
+    if isinstance(j.get("t_start"), (int, float)) and isinstance(j.get("t_end"), (int, float)):
+        return float(j["t_end"] - j["t_start"])
     return None
 
 
@@ -118,6 +152,16 @@ def gather(a):
             for s_ in j.get("steps") or []:
                 if str(s_.get("name", "")).startswith("restore PASS") and isinstance(s_.get("wall_s"), (int, float)):
                     rst.append(s_["wall_s"]); src["restores"].append(f"{p}: {s_['name'][:40]} {s_['wall_s']} s")
+    for pat in a.restore_logs:
+        for p in sorted(glob.glob(pat)):
+            v = restore_log_seconds(p)
+            if v is not None:
+                rst.append(v); src["restores"].append(f"{p}: start -> end around a RESTORE_CHECK that ran = {v} s")
+    for pat in a.restore_records:
+        for p in sorted(glob.glob(pat)):
+            v = restore_record_seconds(p)
+            if v is not None:
+                rst.append(v); src["restores"].append(f"{p}: {v} s")
     for s in a.restore_s:
         rst.append(s); src["restores"].append(f"--restore_s {s}")
     stage_bytes = a.stage_gb * 1e9 if a.stage_gb else None
@@ -168,6 +212,9 @@ def main(argv=None):
     p.add_argument("--start_s", nargs="*", type=float, default=[])
     p.add_argument("--job_logs", nargs="*", default=["logs2/wan-resctl-*.out", "logs2/wan-det-*.out"])
     p.add_argument("--dryrun_records", nargs="*", default=["runs/dryrun/*.json"])
+    p.add_argument("--restore_logs", nargs="*", default=["logs2/restore-dry-*.out"], help="stand-alone restore-check job logs (py.sbatch)")
+    p.add_argument("--restore_records", nargs="*", default=["runs/restore_dryrun/restore.json", "runs/wan_resume_control_*/restore.json",
+                                                            "runs/wan_det_resume_*/restore.json"])
     p.add_argument("--restore_s", nargs="*", type=float, default=[])
     p.add_argument("--manifest", default="data/wan_manifest_v1.json"); p.add_argument("--stage_gb", type=float, default=0.0)
     p.add_argument("--misc_s", type=float, default=120.0, help="memcheck, sweep, free check, two copy checks, final hashes (assumed)")

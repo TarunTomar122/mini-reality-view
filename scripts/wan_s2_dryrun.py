@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = "slurm/wan_s2_timing.sh"
 HELPERS = (SCRIPT, "scripts/wan_s2_step_timing.py", "scripts/wan_s2_forecast.py", "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py",
            "mrv/wan_causal.py", "mrv/wan_scratch.py", "scripts/wan_tests.py", "scripts/wan_tests_r2.py", "slurm/wan_cpu_tests.sh",
-           "scripts/wan_test_record.py", "mrv/wan_hw.py")
+           "scripts/wan_test_record.py", "mrv/wan_hw.py", "mrv/wan_dmd.py", "mrv/wan_s2data.py")   # + the real S2 losses and data loader
 from mrv.wan_hw import ALLOWED, gpu_class, detect_gpu   # noqa: E402  (shared with scripts/wan_resume_dryrun.py)
 NOT_REHEARSED_ALWAYS = ("batch 8 / 16 full cycle", "lead-in 2 at full size", "5 planes / 5 critic updates / 4 substeps at full size")
 # the real job's configuration list and settings (slurm/wan_s2_timing.sh defaults), used for the wall-forecast rehearsal

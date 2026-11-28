@@ -1,17 +1,25 @@
-"""S2 groundwork: time ONE FULL S2 update cycle on the H200 slice from an S1 checkpoint (council 15:30: Fable item 1, Neon P1).
-NOT training and NO loss choice: every scalar backpropagated here is a PLACEHOLDER with the right graph shape (council has not
-chosen the S2 loss, the warm start or the critic details); the point is the cost and peak memory of each part.
+"""S2 groundwork: time ONE FULL S2 update cycle on the H200 slice from an S1 checkpoint (council 15:30: Fable item 1, Neon P1), with
+the REAL S2 losses on REAL S1 data (Astra 17:30 precondition, council/review-20261128-1730-astra.md line 15). The losses, the
+rollout and the roles are mrv/wan_dmd.py, the same code scripts/wan_s2_cpu_cycle.py checks on CPU; real windows come from
+mrv/wan_s2data.py (S1 train drives, every opened file hashed against the read-only manifest, mid-stream windows of
+lead_in + planes latents, hybrid inputs, pre-assembled into a pool at set-up). Not training: the weights do not matter for cost.
 
 One generator update at a global batch of --global_batch windows (= --micro windows per pass x accumulation):
   1 student own-rollout window with the K/V cache (mrv/wan_causal.py): --planes (5) latent planes, --substeps (4, Fable's sigma
     1.0 / 0.857 / 0.667 / 0.4), gradient through ONE sampled substep per plane (the rest no_grad), history K/V detached, final
     latent re-encoded at --t_commit (0 = clean) and appended once (--stop_at_exit 1: the plane stops at its sampled substep,
     Self-Forcing style; default 0 = all four substeps, the conservative price);
-  2 frozen real-score forward(s) on the re-noised window (S1 weights, bidirectional; --real_passes 2 = guidance, cond + uncond);
+  2 frozen real-score forward(s) on the re-noised window (S1 weights, bidirectional; --guidance 1.0 = one conditional forward;
+    --real_passes 2 = cond + uncond, v_uncond + w (v_cond - v_uncond));
   3 fake-score (critic) forward on the same input, no grad;
-  4 student backward of a placeholder shaped like a score-difference step, accumulated; student AdamW step;
+  4 DMD generator loss (arXiv:2311.18828 eq. 7-8 / DMD2 / Self-Forcing): g = (x0_fake - x0_real) / mean|x - x0_real|,
+    L = 0.5 mean((x - sg(x - g))^2), backward accumulated; student AdamW step;
 then --critic_steps (5) critic updates, each at the same global batch: (--critic_fresh 1) a fresh no-grad student rollout,
-re-noise, fake-score forward + backward of a flow-matching-shaped placeholder, AdamW step on the critic.
+re-noise, fake-score flow-matching loss mean((v_fake - (eps - x))^2) (the S1 objective on the detached rollout), backward, AdamW
+step on the critic. Re-noise: one sigma per window, u ~ U[--dmd_tmin 0.02, --dmd_tmax 0.98] shifted by --dmd_shift (default the
+checkpoint's S1 shift, 2.0); the plan leaves these open, so they are flags (mrv/wan_dmd.py docstring states why).
+Data (--data): real (default unless --tiny 1) = --data_pool windows from the first --data_drives sorted train drives that have a
+window long enough for the largest configuration, read with --manifest; synthetic = the old torch.randn inputs (cost only).
 Roles (--roles): "shared" = ONE frozen trunk, the student's own trainable tensors, a frozen copy of them for the real score
 and a separate trainable copy for the critic (torch.func.functional_call, stock attention via CausalWan.bidirectional());
 "separate" = full deep copies of the model for the real score and the critic; "both" runs shared then separate, each with its
@@ -26,8 +34,9 @@ Council 21:30 fixes (Neon W2 / M1b / S1, Fable 21:30 (a)4):
     process (Wan built once), in the given order; the JSON is rewritten after EVERY layout, so a time-limit kill keeps every
     finished result (USR1 / TERM are caught: the record says "stopped"). The old single-config flags still work;
   - gradient check: besides presence, student gradients must be NONZERO on every rep >= 1 (the critic has stepped at least once,
-    so the placeholder direction is no longer identically zero); a layout with fewer than 2 reps cannot exercise it and reads
-    gradient_isolation_ok False.
+    so the DMD direction is no longer identically zero: at rep 0 critic == real score); a layout with fewer than 2 reps cannot
+    exercise it and reads gradient_isolation_ok False. Also checked per rep: critic gradients nonzero after every critic update,
+    real-score gradients empty after both phases, every DMD / critic loss finite (losses recorded per row).
 Also recorded: process import seconds and model build seconds (the wall forecast's model-load measurement), per-layout wall.
 Exit 0 = every layout ran or OOMed with gradients isolated; 4 = a layout raised a non-OOM error or failed the gradient check;
 143 = stopped by a signal (finished layouts are in the JSON). --fault_inject (off-ledger only) reaches the OOM / error paths on purpose.
@@ -37,7 +46,7 @@ Ledger: --ledger (default runs/wan_s2_ledger.jsonl, the S2 budget, never the S1 
 """
 import time
 _T_PROC0 = time.time()
-import argparse, copy, gc, hashlib, json, os, random, signal, sys
+import argparse, gc, hashlib, json, os, random, signal, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     import torch
@@ -90,6 +99,14 @@ if __name__ == "__main__":
     p.add_argument("--wan", default="", help="Wan folder to build from (the job's staged /disk/scratch copy); default the checkpoint's recipe id")
     p.add_argument("--critic_steps", type=int, default=5); p.add_argument("--critic_fresh", type=int, default=1)
     p.add_argument("--real_passes", type=int, default=1, choices=[1, 2], help="2 = guidance (cond + uncond real-score forwards)")
+    p.add_argument("--guidance", type=float, default=1.0, help="real-score guidance w (PLAN: 1.0 = one conditional forward; != 1 needs --real_passes 2)")
+    p.add_argument("--dmd_tmin", type=float, default=0.02); p.add_argument("--dmd_tmax", type=float, default=0.98)
+    p.add_argument("--dmd_shift", type=float, default=None, help="re-noise shift (default: the checkpoint's S1 shift; 2.0 for --tiny)")
+    p.add_argument("--data", default=None, choices=["real", "synthetic"], help="default real (synthetic with --tiny 1)")
+    p.add_argument("--manifest", default="data/wan_manifest_v1.json", help="read-only data manifest (--data real)")
+    p.add_argument("--lists", default="data/temporal_lists.json"); p.add_argument("--cache", default="data/wan_cache_v1")
+    p.add_argument("--tokens", default="data/wan_tok_v1"); p.add_argument("--guides", default="data/guides_v1"); p.add_argument("--enc", default="data/enc_tpv10")
+    p.add_argument("--data_drives", type=int, default=2); p.add_argument("--data_pool", type=int, default=16)
     p.add_argument("--roles", default="both", choices=list(ROLES))
     p.add_argument("--reps", type=int, default=2); p.add_argument("--warm", type=int, default=1)
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"]); p.add_argument("--device", default="cuda")
@@ -104,6 +121,9 @@ if __name__ == "__main__":
         raise SystemExit("torch is required to time the S2 cycle")
     if a.global_batch % a.micro:
         raise SystemExit("--global_batch must be a multiple of --micro")
+    a.data = a.data or ("synthetic" if a.tiny else "real")
+    if a.tiny and a.data == "real":
+        raise SystemExit("--tiny 1 uses toy token widths: --data synthetic only (the real-data CPU check is scripts/wan_s2_cpu_cycle.py)")
     CONFIGS = parse_configs(a.configs, a.micro) if a.configs else [(a.global_batch, a.lead_in, a.roles)]
     FAULT = {}   # "<config name>/<layout>" -> "oom" | "error"
     if a.fault_inject:
@@ -114,7 +134,7 @@ if __name__ == "__main__":
             if kind_ not in ("oom", "error") or "/" not in where_:
                 raise SystemExit("--fault_inject items must be 'oom:<config name>/<layout>' or 'error:<config name>/<layout>'")
             FAULT[where_] = kind_
-    from mrv import wan_cond as WC, wan_causal as WK, wan_plan as WP
+    from mrv import wan_cond as WC, wan_causal as WK, wan_plan as WP, wan_dmd as DMD, wan_s2data as SD
     _T_IMPORTED = time.time()
     dev = a.device
     CUDA = dev.startswith("cuda")
@@ -144,7 +164,7 @@ def build_student():
         m.proj = WC.TokenProjector(1, d_tok=8, d=16, d_out=WC.TEXT_DIM, n_views=2)
         for n_, q in m.named_parameters():
             q.requires_grad_(n_.startswith("proj.") or ".patch_embedding.extra." in n_ or n_.endswith(".attn2.gate") or ".attn1." in n_)
-        return m.to(dev), (8, 8, 1, 2, 3, 8), None
+        return m.to(dev), (8, 8, 1, 2, 3, 8), None, {"shift": 2.0, "tok_ticks": "last", "use_tokens": True}
     if not a.ckpt:
         raise SystemExit("--ckpt (an S1 checkpoint) is required unless --tiny 1")
     import io
@@ -155,7 +175,16 @@ def build_student():
     m = WC.build(a.wan or CFG["wan"], rank=CFG["rank"], tok_ticks=CFG["tok_ticks"], use_tokens=CFG["use_tokens"], dtype=torch.bfloat16, device=dev,
                  prompt=prompt, grad_ckpt=False, seed=CFG.get("seed", 0))
     m.load_trainable(ck["trainable"])
-    return m, (32, 64, WC.SLOTS[CFG["tok_ticks"]], WC.N_VIEWS, WC.TOK_P, WC.TOK_DIM), ck_sha
+    return m, (32, 64, WC.SLOTS[CFG["tok_ticks"]], WC.N_VIEWS, WC.TOK_P, WC.TOK_DIM), ck_sha, CFG
+
+
+DATA, SHIFT = None, None   # set in main(): the input provider (real pool / synthetic) and the re-noise shift
+
+
+def make_spec(lead_in):
+    """the S2 cycle settings of one configuration (mrv/wan_dmd.py)"""
+    return DMD.Spec(SUB, a.t_commit, a.stop_at_exit, a.shared_exit, lead_in, a.planes, a.guidance, a.real_passes, a.dmd_tmin, a.dmd_tmax,
+                    SHIFT, AMP, AC)
 
 
 class Parts:
@@ -208,143 +237,79 @@ def run_mode(mode, student, geom, gb, lead_in, reps, warm):
 
 
 def _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder):
-    HH, WW, S, V, P, D = geom
+    """one layout: the REAL S2 cycle (mrv/wan_dmd.py: DMD generator loss, flow-matching critic loss, roles) on DATA (real S1
+    windows or synthetic), timed per part"""
     B, PL = a.micro, a.planes
     ACC = gb // a.micro
+    NP = lead_in + PL
     names = [n for n, q in student.named_parameters() if q.requires_grad]
     S_TR = [q for n, q in student.named_parameters() if q.requires_grad]
     s_opt = torch.optim.AdamW(S_TR, lr=1e-5)
-    if mode == "shared":  # one trunk; per-role trainable tensors, substituted with functional_call
-        real_p = {n: q.detach().clone() for n, q in student.named_parameters() if q.requires_grad}
-        fake_p = {n: torch.nn.Parameter(q.detach().clone()) for n, q in student.named_parameters() if q.requires_grad}
-        f_opt = torch.optim.AdamW(list(fake_p.values()), lr=1e-5)
-        cw0 = holder["cw"]
-
-        def real_fwd(*args):
-            with cw0.bidirectional():
-                return torch.func.functional_call(student, real_p, args)
-
-        def fake_fwd(*args):
-            with cw0.bidirectional():
-                return torch.func.functional_call(student, fake_p, args)
-    else:  # separate full copies (copied with the stock processors, before the causal wrapper is installed below)
-        holder["cw"].uninstall()
-        real_m = copy.deepcopy(student).requires_grad_(False)
-        fake_m = copy.deepcopy(student)
-        for (n, q), (_, q0) in zip(fake_m.named_parameters(), student.named_parameters()):
-            q.requires_grad_(q0.requires_grad)
-        f_opt = torch.optim.AdamW([q for q in fake_m.parameters() if q.requires_grad], lr=1e-5)
-        holder["cw"] = WK.CausalWan(student)
-        real_fwd, fake_fwd = real_m, fake_m
+    R = DMD.build_roles(student, holder, mode, WK)   # all three roles resident (shared trunk or separate copies)
+    f_opt = torch.optim.AdamW(R["critic_params"], lr=1e-5)
     cw = holder["cw"]
-
-    LEAD = lead_in
-    NP = LEAD + PL
+    spec = make_spec(lead_in)
+    crit_params, real_params = R["critic_params"], R["real_params"]
 
     def inputs(g):
-        extra = torch.randn(B, 24, NP, HH, WW, generator=g).to(dev)
-        tok = torch.randn(B, NP, S, V, P, D, generator=g).half().to(dev) if student.use_tokens else None
-        ray = torch.randn(B, NP, S, V, P, 6, generator=g).to(dev) if student.use_tokens else None
-        return extra, tok, ray, torch.ones(B, dtype=torch.bool, device=dev)
-
-    def scored(inp):
-        """the scored planes' inputs (the lead-in planes only feed the cache)"""
-        extra, tok, ray, keep = inp
-        return extra[:, :, LEAD:], (tok[:, LEAD:] if tok is not None else None), (ray[:, LEAD:] if ray is not None else None), keep
-
-    def rollout(inp, g, grad):
-        """own-history window with the cache: LEAD gradient-free lead-in planes (all substeps, committed clean, no output), then PL
-        scored planes; returns [B,16,PL,H,W] (graph through each scored plane's exit substep if grad). --shared_exit: one exit per window"""
-        extra, tok, ray, keep = inp
-        cw.reset(); outs = []
-        e_win = rng.randrange(len(SUB))
-        for pl in range(NP):
-            lead = pl < LEAD
-            z = torch.randn(B, 16, 1, HH, WW, generator=g).to(dev)
-            e = -1 if lead else (e_win if a.shared_exit else rng.randrange(len(SUB))); xe = None
-            sl = slice(pl, pl + 1)
-            for k, tk in enumerate(SUB):
-                s_k, s_n = tk / 1000.0, (SUB[k + 1] / 1000.0 if k + 1 < len(SUB) else 0.0)
-                with torch.set_grad_enabled(grad and k == e), torch.autocast(AC, dtype=AMP, enabled=AMP != torch.float32):
-                    v = cw.step(z, extra[:, :, sl], torch.full((B,), tk, device=dev), tok[:, sl] if tok is not None else None,
-                                ray[:, sl] if ray is not None else None, keep).float()
-                if k == e:
-                    xe = z - s_k * v
-                    if a.stop_at_exit:
-                        break
-                z = (z + (s_n - s_k) * v).detach()
-            final = xe.detach() if (a.stop_at_exit and not lead) else z
-            with torch.no_grad(), torch.autocast(AC, dtype=AMP, enabled=AMP != torch.float32):
-                cw.commit(final, extra[:, :, sl], torch.full((B,), a.t_commit, device=dev), tok[:, sl] if tok is not None else None,
-                          ray[:, sl] if ray is not None else None, keep)
-            if not lead:
-                outs.append(xe if grad else final)
-        return torch.cat(outs, 2)
-
-    def renoise(x0, g):
-        s_ = torch.rand(B, generator=g).to(dev).clamp(0.02, 0.98)
-        eps = torch.randn(x0.shape, generator=g).to(dev)
-        s5 = s_.view(-1, 1, 1, 1, 1)
-        return (1 - s5) * x0 + s5 * eps, s_ * 1000.0, eps
-
-    def bidir(fn, x, t, inp, uncond=False):
-        extra, tok, ray, keep = inp
-        if uncond:
-            extra, keep = torch.zeros_like(extra), torch.zeros_like(keep)
-        with torch.autocast(AC, dtype=AMP, enabled=AMP != torch.float32):
-            return fn(x, extra, t, tok, ray, keep).float()
+        return DATA.batch(B, g, dev, NP)[0]
 
     rows = []
     for r in range(warm + reps):
         g = torch.Generator().manual_seed(a.seed * 1000 + r)
         P_ = Parts(); t_all = time.time()
+        L_ = {"dmd": [], "critic": []}
         # ---------------------------------------------------------------- generator update (accumulated to the global batch)
         s_opt.zero_grad(set_to_none=True); f_opt.zero_grad(set_to_none=True)  # isolation is checked from a clean start
         for _ in range(ACC):
-            inp = inputs(g)
-            x0w = P_.run("student_rollout_grad", lambda: rollout(inp, g, True))
+            inp = P_.run("data", lambda: inputs(g))
+            x0w = P_.run("student_rollout_grad", lambda: DMD.rollout(cw, inp, spec, g, rng, True, dev))
             fk = FAULT.get(f"{config_name(gb, lead_in, ROLE_OF[0])}/{mode}")
             if fk:  # rehearsal / tests only (--fault_inject): raised while the causal processors are in use
                 raise (torch.cuda.OutOfMemoryError if fk == "oom" else RuntimeError)(f"injected {fk} (--fault_inject)")
-            xt, tt, _eps = renoise(x0w.detach(), g)
-            with torch.no_grad():
-                rv = P_.run("real_score_fwd", lambda: sum(bidir(real_fwd, xt, tt, scored(inp), uncond=(i == 1)) for i in range(a.real_passes)))
-                fv = P_.run("fake_score_fwd_nograd", lambda: bidir(fake_fwd, xt, tt, scored(inp)))
-            direction = (fv - rv).detach()
-            # PLACEHOLDER (no S2 loss chosen): a scalar shaped like a score-difference step, only to drive the student backward
-            P_.run("student_bwd", lambda x=x0w, d=direction: ((x.float() * d).mean() / ACC).backward())
-            x0w = xt = rv = fv = direction = None
-        crit_params = list(fake_p.values()) if mode == "shared" else [q for q in fake_m.parameters() if q.requires_grad]
-        real_params = list(real_p.values()) if mode == "shared" else list(real_m.parameters())
-        # Neon 21:30 M1b: at rep 0 the critic equals the real score, so the direction is exactly zero; from rep 1 on (the critic has
-        # taken >= 1 AdamW step on fp32 trainables) the student gradients must be NONZERO, not only present
+            # DMD (mrv/wan_dmd.py): real and fake score forwards under no_grad on the re-noised DETACHED rollout, then the
+            # stop-gradient MSE whose gradient w.r.t. the rollout is (x0_fake - x0_real) / mean|x - x0_real| / N
+            loss, st = DMD.generator_loss(x0w, DMD.scored(inp, lead_in), R["real_fwd"], R["fake_fwd"], spec, g, P_.run)
+            P_.run("student_bwd", lambda l=loss: (l / ACC).backward())
+            L_["dmd"].append(st["dmd_loss"])
+            x0w = loss = inp = None
+        # Neon 21:30 M1b: at rep 0 the critic equals the real score, so the DMD direction is exactly zero; from rep 1 on (the critic
+        # has taken >= 1 AdamW step on fp32 trainables) the student gradients must be NONZERO, not only present
         nz = (any(q.grad is not None and bool(q.grad.abs().sum() > 0) for q in S_TR) if (r >= 1 and a.critic_steps >= 1) else None)
         iso = {"generator_step_left_critic_grads_empty": all(q.grad is None for q in crit_params),
+               "generator_step_left_real_grads_empty": all(q.grad is None for q in real_params),
                "student_grads_reached": any(q.grad is not None for q in S_TR),
                "student_grads_nonzero": nz}
         P_.run("student_opt", lambda: s_opt.step())
         s_opt.zero_grad(set_to_none=True)
-        # ---------------------------------------------------------------- critic updates
-        last = None
+        # ---------------------------------------------------------------- critic updates (flow matching on fresh own rollouts)
+        last = None; crit_nz = True
         for _c in range(a.critic_steps):
             f_opt.zero_grad(set_to_none=True)
             for _ in range(ACC):
-                inp = inputs(g)
+                inp = P_.run("data", lambda: inputs(g))
                 if a.critic_fresh or last is None:
                     with torch.no_grad():
-                        last = P_.run("critic_rollout_nograd", lambda: rollout(inp, g, False))
-                xt, tt, eps = renoise(last, g)
-                # PLACEHOLDER: flow-matching-shaped scalar for the critic, only to drive its backward
-                P_.run("critic_fwd_bwd", lambda: ((bidir(fake_fwd, xt, tt, scored(inp)) - (eps - last)).pow(2).mean() / ACC).backward())
+                        last = P_.run("critic_rollout_nograd", lambda: DMD.rollout(cw, inp, spec, g, rng, False, dev))
+
+                def _cstep(inp=inp, last=last):
+                    lc, _ = DMD.critic_loss(last, DMD.scored(inp, lead_in), R["fake_fwd"], spec, g)
+                    (lc / ACC).backward()
+                    return float(lc.detach())
+                L_["critic"].append(P_.run("critic_fwd_bwd", _cstep))
+            crit_nz = crit_nz and any(q.grad is not None and bool(q.grad.abs().sum() > 0) for q in crit_params)
             P_.run("critic_opt", lambda: f_opt.step())
         iso.update(critic_step_left_student_grads_empty=all(q.grad is None for q in S_TR),
-                   critic_got_grads=any(q.grad is not None and q.grad.abs().sum() > 0 for q in crit_params),
-                   real_score_never_has_grads=all(q.grad is None and not q.requires_grad for q in real_params))
+                   critic_got_grads=(crit_nz if a.critic_steps else None),
+                   real_score_never_has_grads=all(q.grad is None and not q.requires_grad for q in real_params),
+                   losses_finite=DMD.finite(*(L_["dmd"] + L_["critic"])))
         iso["ok"] = all(v for v in iso.values() if v is not None)
         row = {"rep": r, "cycle_s": round(time.time() - t_all, 3), "parts_s": {k: round(v, 3) for k, v in P_.t.items()},
                "peak_gb": {k: round(v, 2) for k, v in P_.peak.items()}, "reserved_gb": {k: round(v, 2) for k, v in P_.res.items()},
                "overall_peak_gb": round(overall_peak(P_.peak), 2) if CUDA else None,
                "overall_reserved_gb": round(overall_peak(P_.res), 2) if CUDA else None,
+               "losses": {"dmd_mean": sum(L_["dmd"]) / max(1, len(L_["dmd"])), "critic_mean": sum(L_["critic"]) / max(1, len(L_["critic"])),
+                          "critic_first": L_["critic"][0] if L_["critic"] else None, "critic_last": L_["critic"][-1] if L_["critic"] else None},
                "warm": r < warm, "appends_last_window": cw.appends()[0], "gradient_isolation": iso}
         rows.append(row); print(f"S2_CYCLE {mode} b{gb} lead{lead_in} rep {r}", row, flush=True)
     timed = [x for x in rows if not x["warm"]] or rows
@@ -407,25 +372,42 @@ def _on_signal(signum, _frame):
 
 
 def main():
+    global DATA, SHIFT
     for s_ in (signal.SIGUSR1, signal.SIGTERM):
         signal.signal(s_, _on_signal)
     LEDGER.start()
     out = None
     try:
         t_b = time.time()
-        student, geom, CK_SHA = build_student()
+        student, geom, CK_SHA, CFG_ = build_student()
         student.train()
         build_s = time.time() - t_b
+        SHIFT = float(a.dmd_shift if a.dmd_shift is not None else CFG_.get("shift", 2.0))
+        make_spec(0)   # validates guidance / passes / timestep range before any data is read
+        NMAX = max(li for _, li, _ in CONFIGS) + a.planes
+        t_d = time.time()
+        if a.data == "real":   # Astra 17:30: real S1 windows (hashed against the manifest), pre-assembled before any timed part
+            DATA = SD.real_pool(NMAX, CFG_["tok_ticks"], bool(CFG_["use_tokens"]), a.data_drives, a.data_pool, a.seed,
+                                roots={"cache": a.cache, "tokens": a.tokens, "guides": a.guides, "enc": a.enc}, lists=a.lists,
+                                manifest=a.manifest, log=lambda m: print(m, flush=True))
+            if tuple(DATA.geom) != tuple(geom):
+                raise SystemExit(f"real windows have geometry {DATA.geom}, the model expects {geom}")
+        else:
+            DATA = SD.Synthetic(NMAX, *geom, use_tokens=student.use_tokens)
+        data_s = time.time() - t_d
         out = {"device": torch.cuda.get_device_name() if CUDA else dev, "ckpt": a.ckpt or "tiny", "ckpt_sha16": CK_SHA, "planes": a.planes,
                "micro": a.micro, "substeps": SUB, "t_commit": a.t_commit,
                "stop_at_exit": bool(a.stop_at_exit), "shared_exit": bool(a.shared_exit), "wan": a.wan or None,
-               "guidance": 1.0 if a.real_passes == 1 else "cond + uncond", "inputs": "hybrid (guide + tokens); guide-only not timed (cheaper)",
+               "guidance": a.guidance, "inputs": "hybrid (guide + tokens); guide-only not timed (cheaper)",
                "critic_steps": a.critic_steps, "critic_fresh": bool(a.critic_fresh), "real_passes": a.real_passes, "reps": a.reps, "warm": a.warm,
                "window": WK.WINDOW, "dtype": a.dtype, "plane_tokens": (geom[0] // 2) * (geom[1] // 2),
-               "load": {"import_s": round(_T_IMPORTED - _T_PROC0, 1), "build_s": round(build_s, 1)},
+               "load": {"import_s": round(_T_IMPORTED - _T_PROC0, 1), "build_s": round(build_s, 1), "data_s": round(data_s, 1)},
+               "data": a.data, "data_info": DATA.info, "s2_spec": make_spec(0).record(),
                "config_order": [config_name(*c) for c in CONFIGS], "fault_inject": a.fault_inject or None, "configs": [], "complete": False, "stopped": None,
-               "code_sha": {"wan_causal": sha("mrv/wan_causal.py"), "timing": sha(__file__)},
-               "note": "PLACEHOLDER losses only (no S2 loss, warm start or critic detail chosen): cost / memory of the full cycle"}
+               "code_sha": {"wan_causal": sha("mrv/wan_causal.py"), "wan_dmd": sha("mrv/wan_dmd.py"), "wan_s2data": sha("mrv/wan_s2data.py"),
+                            "timing": sha(__file__)},
+               "note": "real S2 losses (DMD generator, flow-matching critic; mrv/wan_dmd.py) on " + ("REAL S1 windows" if a.data == "real" else
+                       "SYNTHETIC inputs (cost only)") + "; not training (the checkpoint's weights do not matter for cost)"}
         dump(out, a.out)   # the load measurement survives even a kill inside the first layout
         single = not a.configs
         for gb, li, roles in CONFIGS:

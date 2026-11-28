@@ -536,7 +536,7 @@ with _tf.TemporaryDirectory() as td:
 check("S2 dry-run (Neon M1a): the record binds the script, timing, forecast, wall forecast, itself, the causal wrapper, scratch, BOTH test suites, the CPU "
       "test job + record tool and the hardware helper", set(S2D.HELPERS) == {"slurm/wan_s2_timing.sh", "scripts/wan_s2_step_timing.py", "scripts/wan_s2_forecast.py",
       "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py", "mrv/wan_causal.py", "mrv/wan_scratch.py", "scripts/wan_tests.py", "scripts/wan_tests_r2.py",
-      "slurm/wan_cpu_tests.sh", "scripts/wan_test_record.py", "mrv/wan_hw.py"})
+      "slurm/wan_cpu_tests.sh", "scripts/wan_test_record.py", "mrv/wan_hw.py", "mrv/wan_dmd.py", "mrv/wan_s2data.py"})
 check("S2 dry-run rule (ii): on a 1g slice the tiny timing runs 'shared' and lists the separate layout NOT_REHEARSED; on an A6000 both layouts run",
       S2D.rehearsal_layouts("h200_1g")[0] == "shared" and "separate" in S2D.rehearsal_layouts("h200_1g")[1][0] and S2D.rehearsal_layouts("a6000") == ("both", []))
 _dsrc = open("scripts/wan_s2_dryrun.py").read()
@@ -625,5 +625,139 @@ check("resume dry-run: binds the control script, restore check v2, summary, verd
       "helper and wan_tests.py; the six trainer legs are listed NOT rehearsed", set(RDR.HELPERS) == {"slurm/wan_resume_control.sh", "scripts/wan_restore_check2.py",
       "scripts/wan_resume_summary.py", "scripts/wan_resume_control_verdict2.py", "mrv/wan_resume_ctl.py", "scripts/wan_resume_reuse_check.py", "scripts/wan_fork_copy.py",
       "mrv/wan_scratch.py", "scripts/wan_resume_dryrun.py", "mrv/wan_hw.py", "scripts/wan_tests.py"} and len(RDR.TRAINER_LEGS) == 6)
+# ---- S2 real losses + real data + CPU cycle (Astra 17:30 precondition: "a Neon-verified CPU cycle with real data, losses and role isolation")
+_spd = _ilu.spec_from_file_location("wan_dmd_nt", "mrv/wan_dmd.py"); DMDn = _ilu.module_from_spec(_spd); _spd.loader.exec_module(DMDn)
+_dd = DMDn.__doc__
+check("S2 losses (mrv/wan_dmd.py): the docstring cites DMD 2311.18828 eq. 7-8, DMD2 2405.14867, Self-Forcing 2506.08009, the stop-gradient MSE, the "
+      "flow-matching critic target eps - x in the S1 parametrisation, and the open choices (timestep range / shift) as flags",
+      all(k in _dd for k in ("2311.18828", "2405.14867", "2506.08009", "eq. 7", "eq. 8", "0.5 * mean( (x - sg(x - g))^2 )", "(eps - x)", "x_s = (1 - s) x0 + s eps",
+                              "--dmd_tmin", "--dmd_shift", "v_uncond + w (v_cond - v_uncond)")))
+check("S2 losses: sigma_shift = the S1 / Wan shift formula (u=0.5, shift 2 -> 2/3; shift 1 = identity)",
+      abs(DMDn.sigma_shift(0.5, 2.0) - 2 / 3) < 1e-12 and DMDn.sigma_shift(0.3, 1.0) == 0.3)
+_tsrc2 = open("scripts/wan_s2_step_timing.py").read()
+check("S2 timing: the PLACEHOLDER losses are gone; the cycle calls mrv/wan_dmd.py (rollout, DMD generator loss, critic loss, roles) and the real-data pool; "
+      "--data defaults to real (synthetic only with --tiny 1); losses recorded per row and their finiteness is part of the gradient verdict",
+      "PLACEHOLDER" not in _tsrc2 and "placeholder" not in _tsrc2 and all(k in _tsrc2 for k in ("DMD.generator_loss(", "DMD.critic_loss(", "DMD.rollout(cw, inp, spec, g, rng, True",
+      "DMD.build_roles(", "SD.real_pool(", 'a.data = a.data or ("synthetic" if a.tiny else "real")', "losses_finite=DMD.finite(")))
+_s2sh = open("slurm/wan_s2_timing.sh").read()
+check("S2 timing slurm: the billed run passes --data real --manifest $MANIFEST --guidance 1.0 and hashes the two new modules",
+      "--guidance 1.0 --data real --manifest $MANIFEST" in _s2sh and "mrv/wan_dmd.py mrv/wan_s2data.py" in _s2sh)
+_cyc = open("slurm/wan_s2_cpu_cycle.sh").read()
+_cpus = [int(l.split("=")[1]) for l in _cyc.splitlines() if l.startswith("#SBATCH --cpus-per-task=")]
+check("S2 CPU cycle slurm: no GPU requested and CUDA hidden, <= 8 CPUs, relative log path logs2/%x-%j.out, no ledger / heartbeat, real data with the manifest",
+      "--gres" not in _cyc and "CUDA_VISIBLE_DEVICES=" in _cyc and _cpus and max(_cpus) <= 8 and "-o logs2/%x-%j.out" in _cyc and "beat" not in _cyc
+      and "--ledger" not in _cyc and "--data real --manifest $MANIFEST" in _cyc and "scripts/wan_s2_cpu_cycle.py" in _cyc)
+if _torch is None:
+    print("SKIP S2 losses / data / CPU cycle torch checks (torch unavailable here)")
+else:
+    from mrv import wan_dmd as DMD, wan_s2data as S2D_, wan_cond as _WC
+    _g = _torch.Generator().manual_seed(5)
+    _x = _torch.randn(2, 16, 3, 4, 8, generator=_g, dtype=_torch.float64)
+    _sig = _torch.tensor([0.3, 0.8], dtype=_torch.float64); _eps = _torch.randn(_x.shape, generator=_g, dtype=_torch.float64)
+    _xt = DMD.add_noise(_x, _sig, _eps)
+    _vr, _vf = _torch.randn(_x.shape, generator=_g, dtype=_torch.float64), _torch.randn(_x.shape, generator=_g, dtype=_torch.float64)
+    _x0r, _x0f = DMD.x0_from_v(_xt, _vr, _sig), DMD.x0_from_v(_xt, _vf, _sig)
+    # independent route: scores from x0 predictions (a = 1 - s, b = s), DMD eq. 7 x eq. 8's weight w = b^2 / a * CS / ||x - x0_real||_1
+    _a5, _b5 = (1 - _sig).view(-1, 1, 1, 1, 1), _sig.view(-1, 1, 1, 1, 1)
+    _score = lambda x0: -(_xt - _a5 * x0) / _b5 ** 2
+    _CS = _x[0].numel()
+    _w = _b5 ** 2 / _a5 * _CS / (_x - _x0r).abs().sum(dim=(1, 2, 3, 4), keepdim=True)
+    _eq7 = _w * _a5 * (_score(_x0f) - _score(_x0r))
+    _xg = _x.clone().requires_grad_(True)
+    _L, _st = DMD.dmd_loss(_xg, _x0r, _x0f); _L.backward()
+    check("S2 DMD: the implemented direction x a_s equals DMD eq. 7 with eq. 8's weight (scores from the flow x0 predictions; the reference DMD2 / "
+          "Self-Forcing code drops a_s = 1 - s), and d L / d x = g / N exactly (stop-gradient MSE); the loss value is 0.5 mean(g^2)",
+          _torch.allclose(DMD.dmd_direction(_x, _x0r, _x0f) * _a5, _eq7, rtol=1e-10, atol=1e-12)
+          and _torch.allclose(_xg.grad, DMD.dmd_direction(_x, _x0r, _x0f) / _x.numel(), rtol=1e-10, atol=1e-15)
+          and abs(_st["dmd_loss"] - 0.5 * float((DMD.dmd_direction(_x, _x0r, _x0f) ** 2).mean())) < 1e-12)
+    check("S2 DMD: x0 from v inverts the S1 noising (v = eps - x0 -> x0 back); fake == real -> direction exactly 0",
+          _torch.allclose(DMD.x0_from_v(_xt, _eps - _x, _sig), _x, atol=1e-12) and bool((DMD.dmd_direction(_x, _x0r, _x0r) == 0).all()))
+    _v = _torch.randn(_x.shape, generator=_g)
+    check("S2 critic: the flow-matching loss is the S1 trainer's objective mean((v - (eps - x0))^2) on the (detached) rollout",
+          abs(float(DMD.critic_flow_loss(_v, _x.float(), _eps.float())) - float(((_v.double() - (_eps - _x)) ** 2).mean())) < 1e-5)
+    check("S2 guidance: w = 1 is the conditional forward; guidance != 1 with one real pass refuses; a timestep range outside (0, 1) refuses",
+          _torch.allclose(DMD.guided(_vr, _vf, 1.0), _vr, atol=1e-12) and _raises(lambda: DMD.Spec(guidance=1.5, real_passes=1)) and _raises(lambda: DMD.Spec(tmin=0.0)))
+    _spx = DMD.Spec(shift=2.0); _ss = DMD.sample_sigma(_torch.Generator().manual_seed(1), 4000, _spx)
+    check("S2 re-noise: one sigma per window from U[0.02, 0.98] shifted by the S1 shift (2.0): range [shift(0.02), shift(0.98)], = wan_cond.sigma_shift",
+          float(_ss.min()) >= DMD.sigma_shift(0.02, 2.0) - 1e-6 and float(_ss.max()) <= DMD.sigma_shift(0.98, 2.0) + 1e-6
+          and abs(DMD.sigma_shift(0.37, 2.0) - float(_WC.sigma_shift(_torch.tensor(0.37), 2.0))) < 1e-7)
+    with _tf.TemporaryDirectory() as td:
+        _roots, _lists, _man = S2D_.make_standin(td, n_ticks=40)
+        _pool = S2D_.real_pool(7, "last", True, 2, 6, 0, roots=_roots, lists=_lists, manifest=_man, log=lambda m: None)
+        _C, _T, _ = S2D_.load_drives(_pool.info["drives"], {k: S2D_.WS.norm(v) for k, v in _roots.items()}, None, verify=False, log=lambda m: None)
+        _inp, _ds = _pool.batch(1, _torch.Generator().manual_seed(3), "cpu", 5)
+        _w5 = S2D_.window(_C, _T, tuple(_ds[0]), 5, "last")
+        _sc, _si, _j0 = _ds[0]; _st0 = _C[_sc]["streams"][_si]; _last = _st0["pos0"] + 4 * _j0
+        check("S2 data (stand-in in the real file format): geometry (32, 64, 1 slot, 6 views, 777 patches, 384) = the S1 model's; a 5-latent batch from the "
+              "7-latent pool equals the trainer-style 5-latent window; extra = [guide latent | folded source planes] (24); tokens = the newest tick of each group; "
+              "every opened file hashed against the manifest",
+              _pool.geom == (32, 64, 1, 6, 777, 384) and _inp[0].shape == (1, 24, 5, 32, 64) and _torch.equal(_inp[0][0], _w5["extra"])
+              and _torch.equal(_inp[1][0], _w5["tok"]) and _torch.equal(_w5["extra"][:16], _st0["guide"][:, _j0:_j0 + 5].float())
+              and _torch.equal(_w5["tok"][0, 0], _T[_sc]["tokens"][_last].half()) and _pool.info["manifest_verified"] is True
+              and len(_pool.info["files"]) == 4 and all(len(v.get("sha256", "")) == 64 for v in _pool.info["files"].values()))
+        _f = f"{_roots['tokens']}/{_pool.info['drives'][0]}.pt"; _b = bytearray(open(_f, "rb").read()); _b[-1] ^= 1; open(_f, "wb").write(bytes(_b))
+        check("S2 data repro: one flipped byte in a token cache after the manifest -> refused (sha256 != manifest)",
+              _raises(lambda: S2D_.real_pool(7, "last", True, 2, 6, 0, roots=_roots, lists=_lists, manifest=_man, log=lambda m: None)))
+        check("S2 data repro: --data real without a manifest -> refused", _raises(lambda: S2D_.real_pool(7, roots=_roots, lists=_lists, manifest="", log=lambda m: None)))
+        json.dump({"train": ["scene-standin-a"], "dev": ["scene-standin-a"]}, open(f"{td}/bad.json", "w"))
+        check("S2 data repro: a train list overlapping dev -> refused", _raises(lambda: S2D_.real_pool(7, roots=_roots, lists=f"{td}/bad.json", manifest=_man, log=lambda m: None)))
+        check("S2 data repro: no window long enough (a 40-latent window from 40 ticks) -> refused",
+              _raises(lambda: S2D_.real_pool(40, roots=_roots, lists=_lists, manifest="", allow_no_manifest=True, log=lambda m: None)))
+    _spc = _ilu.spec_from_file_location("wan_s2_cpu_cycle", "scripts/wan_s2_cpu_cycle.py"); CYC = _ilu.module_from_spec(_spc); _spc.loader.exec_module(CYC)
+    with _tf.TemporaryDirectory() as td:
+        _r = _sp.run([sys.executable, "scripts/wan_s2_cpu_cycle.py", "--data", "standin", "--out", f"{td}/c.json"], capture_output=True, text=True,
+                     env={**os.environ, "PYTHONPATH": os.getcwd()})
+        cj = json.load(open(f"{td}/c.json")) if os.path.exists(f"{td}/c.json") else {}
+        _need = {"losses_finite", "gen_step_student_grads_present", "gen_step_student_grads_nonzero", "gen_step_critic_grads_empty", "gen_step_real_grads_empty",
+                 "critic_step_critic_grads_nonzero", "critic_step_student_grads_empty", "critic_step_real_grads_empty", "critic_params_changed",
+                 "real_score_params_unchanged", "real_score_never_requires_grad", "one_append_per_plane", "real_inputs_reach_the_model",
+                 "cycle0_dmd_direction_exactly_zero_(critic_equals_real)", "causal_processors_restored"}
+        _lay = cj.get("layouts", {})
+        check("S2 CPU cycle (stand-in data, local logic test): exit 0, one 'CPU_CYCLE PASS' line; both layouts (all roles resident) pass every check; lead-in 1; "
+              "2 x (1 generator + 5 fresh critic updates); shared and separate give the same losses; code shas + data hashes recorded; marked NOT evidence",
+              _r.returncode == 0 and _r.stdout.count("CPU_CYCLE PASS") == 1 and set(_lay) == {"shared", "separate"}
+              and all(_need <= set(v["checks"]) and all(v["checks"].values()) for v in _lay.values())
+              and all(len(v["losses"]["dmd"]) == 2 and len(v["losses"]["critic"]) == 10 for v in _lay.values())
+              and _lay["shared"]["losses"] == _lay["separate"]["losses"] and cj["spec"]["lead_in"] == 1 and cj.get("evidence") is False
+              and cj["code_sha16"].get("mrv/wan_dmd.py") and cj["data_info"]["manifest_verified"] is True, (_r.returncode, _r.stdout[-300:], _r.stderr[-300:]))
+        _orig_gl, _orig_br = DMD.generator_loss, DMD.build_roles
+
+        def _leaky(x, inp_s, real_fwd, fake_fwd, spec, g, T=DMD._plain):
+            l_, st_ = _orig_gl(x, inp_s, real_fwd, fake_fwd, spec, g, T)
+            vf_ = DMD.score_v(fake_fwd, x.detach(), _torch.full((x.shape[0],), 0.5), inp_s, spec)   # the critic forward WITH a graph
+            return l_ + 0.0 * vf_.sum(), st_
+
+        def _real_is_critic(student, holder, layout, wk):
+            R_ = _orig_br(student, holder, layout, wk)
+            R_.update(real_fwd=R_["fake_fwd"], real_params=R_["critic_params"], real_named=list(enumerate(R_["critic_params"])))
+            return R_
+        for nm_, attr, fn_, want in (("the generator step builds a graph through the critic", "generator_loss", _leaky, "gen_step_critic_grads_empty"),
+                                     ("the real score is the critic (shared tensors)", "build_roles", _real_is_critic, "real_score_params_unchanged")):
+            setattr(DMD, attr, fn_)
+            try:
+                with _cl.redirect_stdout(_io.StringIO()) as _o:
+                    rc_ = CYC.main(["--data", "standin", "--layouts", "shared", "--out", f"{td}/m.json"])
+            finally:
+                DMD.generator_loss, DMD.build_roles = _orig_gl, _orig_br
+            mj = json.load(open(f"{td}/m.json"))
+            check(f"S2 CPU cycle repro: {nm_} -> CPU_CYCLE FAIL naming {want}", rc_ == 1 and "CPU_CYCLE FAIL" in _o.getvalue()
+                  and mj["layouts"]["shared"]["checks"].get(want) is False, (rc_, _o.getvalue()[-300:]))
+        _r = _sp.run([sys.executable, "scripts/wan_s2_cpu_cycle.py", "--data", "real", "--manifest", f"{td}/none.json", "--out", f"{td}/r.json"],
+                     capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        check("S2 CPU cycle repro: --data real with a missing manifest -> exit 2 'could not run' (never PASS)", _r.returncode == 2 and "CPU_CYCLE FAIL could not run" in _r.stdout)
+        _r = _sp.run([sys.executable, "scripts/wan_s2_step_timing.py", "--tiny", "1", "--device", "cpu", "--dtype", "fp32", "--shared_exit", "1", "--stop_at_exit", "1",
+                      "--critic_steps", "2", "--reps", "2", "--warm", "0", "--planes", "2", "--substeps", "1000,400", "--configs", "2:1:shared", "--out", f"{td}/t.json"],
+                     capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        tj = json.load(open(f"{td}/t.json")) if os.path.exists(f"{td}/t.json") else {}
+        _rw = (tj.get("configs") or [{}])[0].get("modes", {}).get("shared", {}).get("rows", [])
+        check("S2 timing (tiny, synthetic): real losses recorded and finite per row (DMD 0 at rep 0, > 0 at rep 1), critic gradients nonzero, real-score "
+              "gradients empty after the generator step; the spec (guidance 1.0, shift 2.0, 0.02-0.98) and data kind recorded",
+              _r.returncode == 0 and len(_rw) == 2 and _rw[0]["losses"]["dmd_mean"] == 0.0 and _rw[1]["losses"]["dmd_mean"] > 0
+              and all(x["gradient_isolation"]["losses_finite"] and x["gradient_isolation"]["critic_got_grads"] and x["gradient_isolation"]["generator_step_left_real_grads_empty"] for x in _rw)
+              and tj.get("data") == "synthetic" and tj["s2_spec"]["guidance"] == 1.0 and tj["s2_spec"]["dmd_shift"] == 2.0 and tj["s2_spec"]["dmd_tmin"] == 0.02,
+              _r.stderr[-300:])
+        _r = _sp.run([sys.executable, "scripts/wan_s2_step_timing.py", "--tiny", "1", "--data", "real", "--device", "cpu", "--out", f"{td}/x.json"], capture_output=True, text=True,
+                     env={**os.environ, "PYTHONPATH": os.getcwd()})
+        check("S2 timing repro: --tiny 1 --data real (toy token widths) refuses", _r.returncode != 0 and "--data synthetic only" in (_r.stdout + _r.stderr))
 print(f"WAN_TESTS_R2 FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

@@ -4,9 +4,10 @@
 export MRV_ALLOC_T0=$(date +%s.%N)
 # ===== HARD CAP: 1.0 slice-h = the --time=1:00:00 above (Neon 21:30: now enforced by Slurm, and re-checked at start: a command-line
 # ===== --time above 1:00:00 is refused unbilled). The billed part must FORECAST <= 50 min (Fable 21:30 (a)4) or the job refuses unbilled.
-# S2 full-cycle timing in an idle slice (council/review-20261128-1730-astra.md, -1730-fable.md, -1630-swap-*.md; Fable-approved; Astra
-# 17:30's precondition (a Neon-verified cycle with real data, losses and role isolation) is NOT met by this script's placeholder losses
-# and synthetic inputs: billed use needs her word or that precondition, Fable 21:30 (a)3). The S2 ledger ONLY (runs/wan_s2_ledger.jsonl,
+# S2 full-cycle timing in an idle slice (council/review-20261128-1730-astra.md, -1730-fable.md, -1630-swap-*.md; Fable-approved). The
+# cycle now runs the REAL S2 losses (mrv/wan_dmd.py: DMD generator, flow-matching critic) on REAL S1 windows (--data real: 2 train
+# drives read from Lustre, every opened file hashed against $MANIFEST, pre-assembled before timing); Astra 17:30's precondition also
+# needs the Neon-verified CPU cycle (slurm/wan_s2_cpu_cycle.sh PASS) before billed use, Fable 21:30 (a)3. The S2 ledger ONLY (runs/wan_s2_ledger.jsonl,
 # one outer heartbeat, kind alloc_s2_timing), NEVER ahead of an S1 job that is verified and ready.
 # Weights do not matter for cost: the overfit checkpoint (runs/wan_ctest_overfit_3757187/ckpt.pt). Converged settings, passed
 # explicitly: 5 scored planes, 4 substeps (1.0 / 0.857 / 0.667 / 0.4), ONE exit per window shared by its planes, stop at the exit,
@@ -23,7 +24,7 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 # > 50 min or not computable -> refuse); sweep, exists, >= 150 GB free.
 # Exit: 0 = every configuration ran (OOM layouts are results); 2 = refused unbilled; 3 = staging failed or the forecast had no usable
 # record; 4 = a layout errored / failed its gradient check (timing exit 4); 143 = stopped at the time limit (finished layouts kept).
-# Stage (council/shm-r1-fable.md C1-C5, mrv.wan_scratch): only the Wan folder (inputs are synthetic), staged to
+# Stage (council/shm-r1-fable.md C1-C5, mrv.wan_scratch): only the Wan folder (the 2 data drives are read + hashed in place), staged to
 # /disk/scratch/$USER/mrv_stage_<job> with the frozen staging code; exact cleanup; folder + receipt printed after every process.
 # REHEARSAL=1 (off-ledger, no heartbeat; refuses unless the GPU is a 2080 Ti, an A6000 or an h200 1g slice: never 3g / full H200):
 #   sbatch -w saxa --gres=gpu:h200_1g.18gb:1 --cpus-per-task=4 --mem=48G -J wan-s2dry -o logs2/%x-%j.out --export=ALL,REHEARSAL=1 slurm/wan_s2_timing.sh
@@ -45,7 +46,7 @@ O=runs/wan_s2_timing_$J
 [ -s "$MANIFEST" ] || { echo "MANIFEST $MANIFEST missing"; exit 2; }
 [ -s "$CKPT" ] || { echo "checkpoint $CKPT missing"; exit 2; }
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
-sha256sum slurm/wan_s2_timing.sh scripts/wan_s2_step_timing.py scripts/wan_s2_forecast.py scripts/wan_s2_wall_forecast.py scripts/wan_s2_dryrun.py \
+sha256sum slurm/wan_s2_timing.sh scripts/wan_s2_step_timing.py mrv/wan_dmd.py mrv/wan_s2data.py scripts/wan_s2_forecast.py scripts/wan_s2_wall_forecast.py scripts/wan_s2_dryrun.py \
           scripts/wan_test_record.py mrv/wan_causal.py mrv/wan_scratch.py $CKPT
 if [ "$REHEARSAL" = 1 ]; then  # off-ledger: no heartbeat, tiny settings on the real model, rehearsal hardware only
   echo "S2 REHEARSAL start $(date -u) on $(hostname) job $J stage=$STAGE (off-ledger)"
@@ -89,7 +90,8 @@ $PY -m mrv.wan_scratch stage --manifest $MANIFEST --stage $STAGE --wan_only --ou
 $PY -m mrv.wan_scratch report "$STAGE"
 echo "== $(date -u +%H:%M:%S) timing (one process): $CONFIGS"
 run_fg $PY scripts/wan_s2_step_timing.py --ckpt $CKPT --wan $STAGE/wan --planes 5 --substeps 1000,857,667,400 --t_commit 0 --stop_at_exit 1 --shared_exit 1 \
-   --critic_steps 5 --critic_fresh 1 --real_passes 1 --micro 1 --ledger $LEDGER --configs "$CONFIGS" --reps $REPS --warm $WARM --out $O/timing.json
+   --critic_steps 5 --critic_fresh 1 --real_passes 1 --guidance 1.0 --data real --manifest $MANIFEST --micro 1 --ledger $LEDGER --configs "$CONFIGS" \
+   --reps $REPS --warm $WARM --out $O/timing.json
 TRC=$?
 echo "== $(date -u +%H:%M:%S) timing exit $TRC"
 $PY -m mrv.wan_scratch report "$STAGE"

@@ -14,6 +14,11 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 # REUSE_JOB=<job> (e.g. 3757463): skip A1 / A2 and reuse that job's runs/wan_ctest_ctl{A1,A2}_<job>: their step-8 files must match
 #   runs/wan_resume_control_<job>/step8.sha256, their step-16 files (ckpt_16.pt, ckpt.pt) must be at update 16 under the same gate
 #   key with an update-16 log record; their hashes are recorded; then R + F1..F4 (+ U9) run in this allocation (~55 min).
+# Stage (council/shm-r1-fable.md C1-C5): node-local /disk/scratch/$USER/mrv_stage_<job> via mrv.wan_scratch (/dev/shm on saxa
+# is wiped every few minutes): leftovers swept by exact name (job not in squeue), >= 150 GB free or exit 2 unbilled, --mem stays
+# 170G, cleanup removes ONLY that folder (reds-v1 lives beside it), folder + receipt printed after every process, every trainer
+# process after this job's first must report a WARM stage (cold -> stage vanished -> INVALID, exit 3). Fork copies are checked by
+# scripts/wan_fork_copy.py (exit 6 = differs, 3 = could not run).
 # Same staging (one stage-in, re-hashed on reuse by every later trainer process of this job), MICRO=1 GRAD_CKPT=0 (the re-time
 # selection; the trainer refuses anything else), manifest and gate key as the signed setting; ONE outer heartbeat charges the
 # whole allocation to the S1 ledger (kind alloc_resume_control). The verdict (frozen checker on every pair, uncapped summary,
@@ -34,11 +39,12 @@ MANIFEST=${MANIFEST:-data/wan_manifest_v1.json}; export MRV_MANIFEST=$MANIFEST
 MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}
 OLD=${OLD:-3757188}
 [ -s "$MANIFEST" ] || { echo "MANIFEST $MANIFEST missing"; exit 2; }
-for f in scripts/wan_restore_check2.py scripts/wan_resume_summary.py scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py scripts/wan_resume_reuse_check.py; do
+for f in scripts/wan_restore_check2.py scripts/wan_resume_summary.py scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py scripts/wan_resume_reuse_check.py \
+         scripts/wan_fork_copy.py mrv/wan_scratch.py; do
   grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "RESUME_CONTROL refused: $f not pinned in council/FREEZE-s1.md"; exit 2; }
 done
 [ -s runs/wan_ctest_resB_$OLD/log.jsonl ] || { echo "old leg B log runs/wan_ctest_resB_$OLD/log.jsonl missing (update-9 reference)"; exit 2; }
-STAGE=/dev/shm/mrv_$J
+STAGE=$($PY -m mrv.wan_scratch path $J)   # C1: /disk/scratch/$USER/mrv_stage_<job>
 O=runs/wan_resume_control_$J; mkdir -p $O
 REUSE_JOB=${REUSE_JOB:-}; AB=${REUSE_JOB:-$J}
 A1=runs/wan_ctest_ctlA1_$AB; A2=runs/wan_ctest_ctlA2_$AB
@@ -50,14 +56,17 @@ else  # reuse: A1 / A2 of job $REUSE_JOB must be exactly what that job wrote (st
 fi
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
 sha256sum scripts/train_wan_teacher.py scripts/wan_resume_check.py scripts/wan_restore_check2.py scripts/wan_resume_summary.py \
-          scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py slurm/wan_resume_control.sh $MANIFEST
+          scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py scripts/wan_fork_copy.py mrv/wan_scratch.py slurm/wan_resume_control.sh $MANIFEST
 echo "start $(date -u) on $(hostname) resume control micro=$MICRO grad_ckpt=$GRAD_CKPT manifest=$MANIFEST stage=$STAGE reuse=${REUSE_JOB:-no}"
 $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }   # BEFORE the billed heartbeat (Neon 17:30)
-$PY -m mrv.wan_stage memcheck --manifest $MANIFEST --no_dev || { echo "memory request too small for the stage-in"; exit 9; }
+$PY -m mrv.wan_stage memcheck --manifest $MANIFEST --no_dev || { echo "memory request too small for the stage-in"; exit 9; }   # C4: --mem stays 170G
+$PY -m mrv.wan_scratch sweep                                        # C2: leftovers of jobs no longer in squeue, exact names only
+[ -e "$STAGE" ] && { echo "$STAGE exists before this job staged: refusing"; exit 2; }
+$PY -m mrv.wan_scratch free --min_gb 150 || { echo "RESUME_CONTROL refused (unbilled): < 150 GB free on /disk/scratch"; exit 2; }   # C3
 export WAN_LEDGER_OUTER=1
 $PY -m mrv.wan_plan beat $LEDGER alloc_resume_control & BEAT=$!
 stop_beat() { kill -TERM $BEAT 2>/dev/null; wait $BEAT 2>/dev/null; }
-cleanup() { stop_beat; [ -n "$STAGE" ] && rm -rf "$STAGE"; }
+cleanup() { stop_beat; $PY -m mrv.wan_scratch rm "$STAGE"; }   # C2: exactly this job's folder, by name check
 trap cleanup EXIT
 TPID=
 on_sig() {
@@ -71,16 +80,25 @@ run_fg() { "$@" & TPID=$!; local rc; while :; do wait $TPID; rc=$?; kill -0 $TPI
 T="$PY scripts/train_wan_teacher.py --ledger $LEDGER --manifest $MANIFEST --micro $MICRO --grad_ckpt $GRAD_CKPT --stage_dir $STAGE --keep_stage 1"
 C="--resume_test --kind resume_test --steps 16 --save_every 8 --val_every 0"   # the frozen resume-test recipe (slurm/wan_teacher.sh)
 step() { echo "== $(date -u +%H:%M:%S) $*"; }
+NPROC=0
+staged() {  # staged RUN_DIR NAME: C5 after every trainer process (folder, wan/, receipt); after this job's first process: warm only
+  NPROC=$((NPROC + 1)); $PY -m mrv.wan_scratch report "$STAGE"
+  if [ $NPROC -gt 1 ]; then
+    $PY -m mrv.wan_scratch cold $1; local c=$?
+    [ $c -eq 0 ] || { echo "RESUME_CONTROL INVALID (stage vanished or unreadable): $2 did not reuse $STAGE (cold rc $c)"; exit 3; }
+  fi
+}
 if [ -z "$REUSE_JOB" ]; then
-  step A1; run_fg $T --out $A1 $C --save_at 8,16 || { echo "RESUME_CONTROL A1 failed"; exit 4; }
-  step A2; run_fg $T --out $A2 $C --save_at 8,16 || { echo "RESUME_CONTROL A2 failed"; exit 4; }
+  step A1; run_fg $T --out $A1 $C --save_at 8,16 || { echo "RESUME_CONTROL A1 failed"; exit 4; }; staged $A1 A1
+  step A2; run_fg $T --out $A2 $C --save_at 8,16 || { echo "RESUME_CONTROL A2 failed"; exit 4; }; staged $A2 A2
   sha256sum $A1/ckpt_8.pt $A2/ckpt_8.pt | tee $O/step8.sha256
 else
   cp runs/wan_resume_control_$REUSE_JOB/step8.sha256 $O/step8.sha256
 fi
+[ -s $A1/ckpt_8.pt ] || { echo "RESUME_CONTROL INVALID (tooling): $A1/ckpt_8.pt missing"; exit 3; }
 S8=$(sha256sum $A1/ckpt_8.pt | cut -d' ' -f1)
 step restore; run_fg $PY scripts/wan_restore_check2.py restore --ckpt $A1/ckpt_8.pt --wan $STAGE/wan --out $O/restore.json
-RST=$?
+RST=$?; $PY -m mrv.wan_scratch report "$STAGE"
 case $RST in
   0) ;;
   5) echo "RESUME_CONTROL FAIL_RESTORE: the restore ran and is not bitwise (see $O/restore.json); forks not run"; exit 5 ;;
@@ -88,9 +106,10 @@ case $RST in
   *) echo "RESUME_CONTROL INVALID (tooling): the restore check exited $RST (see $O/restore.json); forks not run"; exit 3 ;;
 esac
 for i in 1 2 3 4; do
-  F=runs/wan_ctest_ctlF${i}_$J; mkdir -p $F; cp $A1/ckpt_8.pt $F/ckpt.pt
-  [ "$(sha256sum $F/ckpt.pt | cut -d' ' -f1)" = "$S8" ] || { echo "fork $i copy differs from A1/ckpt_8.pt"; exit 6; }
-  step F$i; run_fg $T --out $F $C --save_at 16 --resume || { echo "RESUME_CONTROL fork $i failed"; exit 4; }
+  F=runs/wan_ctest_ctlF${i}_$J
+  $PY scripts/wan_fork_copy.py --src $A1/ckpt_8.pt --want $S8 --dst $F/ckpt.pt --name F$i; CP=$?
+  [ $CP -eq 0 ] || { [ $CP -eq 6 ] && { echo "RESUME_CONTROL fork $i copy differs from A1/ckpt_8.pt"; exit 6; }; echo "RESUME_CONTROL INVALID (tooling): fork $i copy could not run"; exit 3; }
+  step F$i; run_fg $T --out $F $C --save_at 16 --resume || { echo "RESUME_CONTROL fork $i failed"; exit 4; }; staged $F F$i
 done
 step update9
 $PY scripts/wan_restore_check2.py update9 --ckpt $A1/ckpt_8.pt --forks F1=runs/wan_ctest_ctlF1_$J F2=runs/wan_ctest_ctlF2_$J F3=runs/wan_ctest_ctlF3_$J \

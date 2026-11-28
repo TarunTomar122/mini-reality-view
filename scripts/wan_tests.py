@@ -1310,8 +1310,8 @@ check("resume control: --save_at is outside the recipe and the gate key (numbere
 _rcs = open("slurm/wan_resume_control.sh").read()
 check("resume control slurm: the exact frozen resume-test recipe, step-8 files kept, restore before forks, forks resume a sha-checked COPY",
       'C="--resume_test --kind resume_test --steps 16 --save_every 8 --val_every 0"' in _rcs and "$C --save_at 8,16" in _rcs
-      and _rcs.index("wan_restore_check2.py restore") < _rcs.index("for i in 1 2 3 4") and "cp $A1/ckpt_8.pt $F/ckpt.pt" in _rcs
-      and '"$S8" ] ||' in _rcs and "$C --save_at 16 --resume" in _rcs and "exit 5 ;;" in _rcs)
+      and _rcs.index("wan_restore_check2.py restore") < _rcs.index("for i in 1 2 3 4")
+      and "scripts/wan_fork_copy.py --src $A1/ckpt_8.pt --want $S8 --dst $F/ckpt.pt" in _rcs and "$C --save_at 16 --resume" in _rcs and "exit 5 ;;" in _rcs)
 check("resume control slurm: one outer heartbeat on the S1 ledger, staging reused, no --gates anywhere in the allocation, refuses unpinned files",
       "beat $LEDGER alloc_resume_control" in _rcs and "--stage_dir $STAGE --keep_stage 1" in _rcs and "--gates" not in _rcs
       and "not pinned in council/FREEZE-s1.md" in _rcs and "MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}" in _rcs)
@@ -1480,7 +1480,7 @@ check("det slurm: tests BEFORE the billed heartbeat; strict 2-update smoke with 
       "SHA-verified copies of S's step-8 file (--save_at 9,16); refused op stops cleanly; nothing passed to the gate registry; pins required",
       _dsh.index("scripts/wan_tests.py") < _dsh.index("mrv.wan_plan beat") and "leg smoke 1 $SM --steps 2 --save_at 2" in _dsh
       and "leg S 0 $S --steps 16 --save_at 8,9,16" in _dsh and "leg D$n 0 $F --steps 16 --save_at 9,16 --resume" in _dsh
-      and "cp $S/ckpt_8.pt $F/ckpt.pt" in _dsh and '"$S8" ] ||' in _dsh and "exit 11; fi" in _dsh and " --gates " not in _dsh
+      and "scripts/wan_fork_copy.py --src $S/ckpt_8.pt --want $S8 --dst $F/ckpt.pt" in _dsh and "exit 11; fi" in _dsh and " --gates " not in _dsh
       and "not pinned in council/FREEZE-s1.md" in _dsh and 'C="--resume_test --kind resume_test --save_every 8 --val_every 0"' in _dsh
       and "beat $LEDGER alloc_det_resume" in _dsh and 'SDPA=${SDPA:-default}' in _dsh)
 check("det compare: the frozen checker runs WITHOUT --gates and nothing is written to the gate registry",
@@ -1692,6 +1692,13 @@ if _torch is not None:
         open(f"{td}/wan_ctest_detD2_{J9}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "OTHER", "lr": 1e-4 * 9 / 500}) + "\n")
         rc_r, cj = _run()
         check("det F1 repro: D2's update-9 batch hash differs -> FAIL_RESTORE", cj["reading"] == "FAIL_RESTORE" and not cj["update9"]["ok"], cj.get("reading"))
+        open(f"{td}/wan_ctest_detD2_{J9}/log.jsonl", "w").write("")
+        rc_r, cj = _run()
+        check("guard F3 repro (det compare): restore PASS, D2's log has NO update-9 record -> INVALID (tooling), not FAIL_RESTORE",
+              cj["reading"] == "INVALID" and cj["restore_tooling"], (cj.get("reading"), cj.get("why")))
+        os.rename(f"{td}/wan_ctest_resB_3757188/log.jsonl", f"{td}/refB.bak"); rc_r, cj = _run()
+        check("guard F3 repro (det compare): the reference leg B update-9 record missing -> INVALID", cj["reading"] == "INVALID", cj.get("reading"))
+        os.rename(f"{td}/refB.bak", f"{td}/wan_ctest_resB_3757188/log.jsonl")
         open(f"{td}/wan_ctest_detD2_{J9}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "b9", "lr": 1e-4 * 9 / 500}) + "\n")
         _write_sidecars(deterministic_warn_only=True); rc_r, cj = _run()
         check("det F3 repro: a leg ran with warn_only True -> INVALID", cj["reading"] == "INVALID", cj.get("reading"))
@@ -1774,6 +1781,7 @@ if _torch is not None:
         _torch.save(_mk(8), f"{td}/wan_ctest_ctlA1_{JA}/ckpt_8.pt")
         for i in range(1, 5):
             os.makedirs(f"{td}/wan_ctest_ctlF{i}_{JF}"); _torch.save(K16v, f"{td}/wan_ctest_ctlF{i}_{JF}/ckpt.pt")
+            _torch.save(K16v, f"{td}/wan_ctest_ctlF{i}_{JF}/ckpt_16.pt")   # the fork's own update-16 output (--save_at 16)
         for k in ("A", "B"):
             os.makedirs(f"{td}/wan_ctest_res{k}_3757188"); _torch.save(K16v, f"{td}/wan_ctest_res{k}_3757188/ckpt.pt")
         Dv = f"{td}/wan_resume_control_{JF}"; os.makedirs(Dv)
@@ -1804,9 +1812,10 @@ if _torch is not None:
               and "adjudicated" not in gl[0], (vj["verdict"], vj["why"], gl))
         if os.path.exists(f"{td}/gates.jsonl"):
             os.remove(f"{td}/gates.jsonl")
-        os.rename(f"{td}/wan_ctest_ctlF4_{JF}/ckpt.pt", f"{td}/F4.bak")   # fork 4 crashed / timed out after a PASSING restore: no update-16 file
+        os.rename(f"{td}/wan_ctest_ctlF4_{JF}/ckpt_16.pt", f"{td}/F4.bak")   # fork 4 crashed / timed out after a PASSING restore: no update-16 file
+        # (its F4/ckpt.pt, the step-8 copy placed before the fork started, is still there: guard non-blocking item)
         rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18}, okU9)
-        check("Neon 18:41 F1 repro (verdict v2): restore PASS but fork 4 crashed (no ckpt.pt) -> INVALID (tooling), never FAIL_RESTORE, nothing appended",
+        check("Neon 18:41 F1 repro (verdict v2): restore PASS but fork 4 crashed (no ckpt_16.pt; its pre-copied ckpt.pt present) -> INVALID (tooling), never FAIL_RESTORE, nothing appended",
               vj["verdict"] == "INVALID" and vj["tooling"] and not os.path.exists(f"{td}/gates.jsonl"), (vj["verdict"], vj["why"]))
         os.remove(f"{Dv}/update9.json")
         json.dump({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18}, open(f"{Dv}/restore.json", "w"))
@@ -1815,7 +1824,31 @@ if _torch is not None:
             VD2b.main(["--job", JF, "--ab_job", JA, "--root", R_, "--freeze", fzv, "--gates", f"{td}/gates.jsonl"])
         vj = json.load(open(f"{Dv}/verdict.json"))
         check("Neon 18:41 F1 repro (verdict v2): restore PASS, fork crashed, no update9.json -> INVALID (tooling)", vj["verdict"] == "INVALID", (vj["verdict"], vj["why"]))
-        os.rename(f"{td}/F4.bak", f"{td}/wan_ctest_ctlF4_{JF}/ckpt.pt")
+        os.rename(f"{td}/F4.bak", f"{td}/wan_ctest_ctlF4_{JF}/ckpt_16.pt")
+        # guard F3: the frozen update9_report lists a MISSING update-9 record as a failure (no "ran" field) -> INVALID, never FAIL_RESTORE
+        for _w in (["missing update-9 records: ['F3']"], ["reference update-9 record missing"]):
+            rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18},
+                            {"ok": False, "why": _w, "restore_check_sha256": v2sha})
+            check(f"guard F3 repro (verdict v2): update-9 record {_w[0][:30]!r} (frozen report, no ran field) -> INVALID (tooling), not FAIL_RESTORE",
+                  vj["verdict"] == "INVALID" and vj["tooling"] and not os.path.exists(f"{td}/gates.jsonl"), (vj["verdict"], vj["why"]))
+        rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18},
+                        {"ok": False, "ran": True, "status": "MISMATCH", "why": ["forks disagree on the update-9 batch hash: ['a', 'b']"], "restore_check_sha256": v2sha})
+        check("guard F3 (verdict v2): a real update-9 disagreement (all records present) still reads FAIL_RESTORE", vj["verdict"] == "FAIL_RESTORE", vj["verdict"])
+        # guard F3 (restore check v2 update9): a fork without an update-9 record -> ran false, exit 3
+        for i in range(1, 5):
+            open(f"{td}/wan_ctest_ctlF{i}_{JF}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "b9", "lr": 1e-4 * 9 / 500}) + "\n" if i != 3 else "")
+        os.makedirs(f"{td}/refB", exist_ok=True); open(f"{td}/refB/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "b9", "lr": 1e-4 * 9 / 500}) + "\n")
+        _u9cmd = [sys.executable, "scripts/wan_restore_check2.py", "update9", "--ckpt", f"{td}/c8.pt", "--forks"] + [f"F{i}={td}/wan_ctest_ctlF{i}_{JF}" for i in range(1, 5)] \
+                 + ["--ref_log", f"{td}/refB/log.jsonl", "--out", f"{td}/u9.json"]
+        _r = _sp.run(_u9cmd, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        _j = json.load(open(f"{td}/u9.json")) if os.path.exists(f"{td}/u9.json") else {}
+        check("guard F3 repro (restore check v2 update9): fork F3 logged no update 9 -> ran false / COULD_NOT_RUN, exit 3 (was MISMATCH exit 5)",
+              _r.returncode == 3 and _j.get("ran") is False and _j.get("status") == "COULD_NOT_RUN", (_r.returncode, _j.get("status"), _j.get("why")))
+        open(f"{td}/wan_ctest_ctlF3_{JF}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "OTHER", "lr": 1e-4 * 9 / 500}) + "\n")
+        _r = _sp.run(_u9cmd, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        _j = json.load(open(f"{td}/u9.json"))
+        check("guard F3 (restore check v2 update9): all records present, F3's batch hash differs -> MISMATCH exit 5", _r.returncode == 5 and _j.get("status") == "MISMATCH",
+              (_r.returncode, _j.get("status")))
         os.rename(f"{td}/wan_ctest_ctlA1_{JA}/ckpt_8.pt", f"{td}/A18.bak")    # A1's step-8 file gone: a None sha must never 'match'
         rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha}, okU9)
         check("Neon 18:41 F1 repro (verdict v2): A1's ckpt_8.pt missing and a restore record without ckpt_sha256 (None == None) -> INVALID",
@@ -1858,9 +1891,10 @@ check("dry-run rule: REHEARSAL=1 runs tests + scripts/wan_det_dryrun.py --make a
       and "exit $RC" in _dsh[_dsh.index('if [ "$REHEARSAL" = 1 ]'):_dsh.index("for f in scripts/wan_det_launch.py")])
 check("dry-run rule: the real run checks the record (wan_det_dryrun.py --check, exit 2) after the pin check and BEFORE the billed heartbeat / any leg",
       _dsh.index("for f in scripts/wan_det_launch.py") < _dsh.index("$PY scripts/wan_det_dryrun.py --check") < _dsh.index("mrv.wan_plan beat") < _dsh.index("leg smoke 1")
-      and "scripts/wan_det_dryrun.py scripts/wan_det_smoke_model.py; do" in _dsh)
-check("dry-run rule (iv): S/ckpt_8.pt is checked at the moment of use (before its sha and before each restart copy)",
-      _dsh.count("[ -s $S/ckpt_8.pt ]") == 2 and _dsh.index("[ -s $S/ckpt_8.pt ]") < _dsh.index("S8=$(sha256sum"))
+      and "scripts/wan_det_dryrun.py scripts/wan_det_smoke_model.py \\" in _dsh and "scripts/wan_fork_copy.py mrv/wan_scratch.py; do" in _dsh)
+check("dry-run rule (iv): S/ckpt_8.pt is checked at the moment of use (before its sha; before each restart copy inside scripts/wan_fork_copy.py)",
+      _dsh.count("[ -s $S/ckpt_8.pt ]") == 1 and _dsh.index("[ -s $S/ckpt_8.pt ]") < _dsh.index("S8=$(sha256sum")
+      and "missing or empty at the moment of use" in open("scripts/wan_fork_copy.py").read())
 check("dry-run rule: the record pins the script and every helper it calls",
       set(DRY.HELPERS) >= {"slurm/wan_det_resume.sh", "scripts/wan_det_launch.py", "scripts/wan_det_compare.py", "scripts/wan_restore_check2.py", "scripts/wan_det_dryrun.py"})
 with _tf.TemporaryDirectory() as td:
@@ -1879,5 +1913,201 @@ with _tf.TemporaryDirectory() as td:
     check("dry-run rule: a passing record for exactly the current hashes -> accepted", DRY.check(td)[0])
     _r = _sp.run([sys.executable, "scripts/wan_det_dryrun.py", "--check", "--out_dir", f"{td}/none"], capture_output=True, text=True)
     check("dry-run rule: --check without a record exits 2 with REFUSED", _r.returncode == 2 and "REFUSED" in _r.stdout, _r.stdout[-200:])
+# ---- /disk/scratch staging (council/shm-r1-fable.md C1-C7, signed by Fable) + guard F4a / F4b (council/det-fix-verify-guard.md)
+from mrv import wan_scratch as SC
+import argparse, collections as _co
+with _tf.TemporaryDirectory() as td:
+    root = os.path.realpath(td) + "/scratch_u"; os.makedirs(f"{root}/reds-v1/seq"); open(f"{root}/reds-v1/seq/f.png", "w").write("x")
+    for d in ("mrv_stage_111", "mrv_stage_222", "mrv_stage_s1", "mrv_probe_5", "mrv_other_1"):
+        os.makedirs(f"{root}/{d}"); open(f"{root}/{d}/f", "w").write("x")
+    os.symlink(f"{root}/reds-v1", f"{root}/mrv_stage_333")
+    check("C1: the job's stage folder is <scratch root>/mrv_stage_<job id>", SC.stage_path(4242, root) == f"{root}/mrv_stage_4242")
+    for nm_, bad in (("the parent", root), ("the parent with a slash", root + "/"), ("the sibling dataset reds-v1", f"{root}/reds-v1"),
+                     ("a wildcard", f"{root}/mrv_stage_*"), ("a character class", f"{root}/mrv_stage_[0-9]"), ("a relative climb", f"{root}/mrv_stage_111/../reds-v1"),
+                     ("a nested path", f"{root}/mrv_stage_111/sub"), ("another name", f"{root}/mrv_other_1"), ("a prefix-only name", f"{root}/mrv_stage_"),
+                     ("a symlink named like a stage (-> reds-v1)", f"{root}/mrv_stage_333"), ("a relative path", "mrv_stage_111"),
+                     ("another root", "/tmp/mrv_stage_111"), ("an empty string", ""), ("a variable left unexpanded", f"{root}/mrv_stage_$J")):
+        rc_, msg_ = SC.rm(bad, root)
+        check(f"C2 repro: rm refuses {nm_} (exit 2, nothing touched)", rc_ == 2 and "REFUSED" in msg_, (rc_, msg_))
+    check("C2: after every refusal reds-v1, the other folders and the symlink target are intact",
+          os.path.exists(f"{root}/reds-v1/seq/f.png") and all(os.path.exists(f"{root}/{d}/f") for d in ("mrv_stage_111", "mrv_stage_222", "mrv_stage_s1", "mrv_probe_5", "mrv_other_1")))
+    rc_, msg_ = SC.rm(f"{root}/mrv_stage_111", root)
+    check("C2: rm of exactly <root>/mrv_stage_111 removes that folder only", rc_ == 0 and not os.path.exists(f"{root}/mrv_stage_111")
+          and os.path.exists(f"{root}/reds-v1/seq/f.png") and os.path.exists(f"{root}/mrv_stage_222/f"), msg_)
+    check("C2: rm of an absent exact folder is a no-op success", SC.rm(f"{root}/mrv_stage_999", root)[0] == 0)
+    os.makedirs(f"{root}/mrv_stage_111"); os.makedirs(f"{root}/mrv_stage_444")
+    out_ = SC.sweep(root, ids={"222", "444"})
+    check("C2: sweep removes only mrv_stage_<id> whose job is NOT in squeue (111); keeps live jobs (222, 444), mrv_stage_s1, probes, reds-v1, "
+          "other names, and refuses the symlink (333)", not os.path.exists(f"{root}/mrv_stage_111") and all(os.path.exists(f"{root}/{d}") for d in
+          ("mrv_stage_222", "mrv_stage_444", "mrv_stage_s1", "mrv_probe_5", "mrv_other_1", "reds-v1/seq/f.png")) and os.path.islink(f"{root}/mrv_stage_333")
+          and any("REFUSED" in m for _, m in out_), out_)
+    os.makedirs(f"{root}/mrv_stage_555")
+    check("C2: squeue did not answer -> nothing swept", SC.sweep(root, ids=None)[0][0] is None and os.path.exists(f"{root}/mrv_stage_555"))
+    check("C2: the job's own folder is never swept (--keep)", not SC.sweep(root, ids=set(), keep=["555"]) or os.path.exists(f"{root}/mrv_stage_555"))
+    _r = _sp.run([sys.executable, "-m", "mrv.wan_scratch", "rm", root], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd(), "MRV_SCRATCH_ROOT": root})
+    check("C2 CLI repro: python -m mrv.wan_scratch rm <the parent> -> exit 2, parent intact", _r.returncode == 2 and os.path.exists(f"{root}/reds-v1/seq/f.png"), _r.stdout)
+    # C3: free space
+    _U = _co.namedtuple("_U", "total used free")
+    ok_, rec_ = SC.free_check(root, 150, usage=lambda p: _U(2000e9, 1900e9, 100e9))
+    check("C3 repro: 100 GB free < 150 GB -> refused", not ok_ and rec_["free_gb"] == 100.0, rec_)
+    ok_, rec_ = SC.free_check(root, 150, usage=lambda p: _U(2000e9, 1800e9, 200e9))
+    check("C3: 200 GB free -> ok", ok_, rec_)
+    _tb = SC.tree_bytes; SC.tree_bytes = lambda p: 60e9
+    try:
+        ok_, rec_ = SC.free_check(root, 150, reuse=f"{root}/mrv_stage_s1", usage=lambda p: _U(2000e9, 1900e9, 100e9))
+        check("C3: 100 GB free + 60 GB already in the job's own reusable folder -> ok", ok_ and rec_["reusable_gb"] == 60.0, rec_)
+        ok_, rec_ = SC.free_check(root, 150, reuse=f"{root}/reds-v1", usage=lambda p: _U(2000e9, 1900e9, 100e9))
+        check("C3 repro: another folder (reds-v1) never counts as reusable -> refused", not ok_ and rec_["reusable_gb"] == 0.0, rec_)
+    finally:
+        SC.tree_bytes = _tb
+    _r = _sp.run([sys.executable, "-m", "mrv.wan_scratch", "free", "--min_gb", "1e12"], capture_output=True, text=True,
+                 env={**os.environ, "PYTHONPATH": os.getcwd(), "MRV_SCRATCH_ROOT": root})
+    check("C3 CLI repro: free below the minimum -> exit 2 with SCRATCH_FREE FAIL", _r.returncode == 2 and "SCRATCH_FREE FAIL" in _r.stdout, _r.stdout)
+    # C5: the stage state each leg's trainer saw
+    os.makedirs(f"{td}/legW"); os.makedirs(f"{td}/legC")
+    open(f"{td}/legW/log.jsonl", "w").write(json.dumps({"startup": {"stage_cold": False}}) + "\n" + json.dumps({"update": 1}) + "\n")
+    open(f"{td}/legC/log.jsonl", "w").write(json.dumps({"startup": {"stage_cold": False}}) + "\n" + json.dumps({"startup": {"stage_cold": True}}) + "\n")
+    check("C5: leg_cold reads the LAST startup record (warm False, cold True, none None)",
+          SC.leg_cold(f"{td}/legW") is False and SC.leg_cold(f"{td}/legC") is True and SC.leg_cold(f"{td}/nothing") is None)
+    _rc = lambda d: _sp.run([sys.executable, "-m", "mrv.wan_scratch", "cold", d], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()}).returncode
+    check("C5 CLI: cold exits 0 warm / 4 cold / 3 no startup record", (_rc(f"{td}/legW"), _rc(f"{td}/legC"), _rc(f"{td}/nothing")) == (0, 4, 3))
+    os.makedirs(f"{root}/mrv_stage_777/wan"); json.dump({"job": "777", "manifest_sha": "m", "files": {"a": 1, "b": 2}}, open(f"{root}/mrv_stage_777/STAGED.json", "w"))
+    r_ = SC.report(f"{root}/mrv_stage_777")
+    check("C5: report shows the folder, its wan/ and the receipt", r_["exists"] and r_["wan"] and r_["receipt"] == {"job": "777", "manifest_sha": "m", "files": 2}, r_)
+    # C7 pass lines
+    _p1 = {"cold": True, "hash_equals_manifest": True, "files": 900, "total_files": 900, "mb_s": 70.0, "mem": {"peak": 120e9, "oom_kill": 0}, "mem_request": 170 * (1 << 30)}
+    _p2 = {"cold": False, "files": 0, "total_files": 900, "reused_files": 900, "recopied_after_rehash": 0, "rehash_s": 200.0, "mem": {"peak": 125e9, "oom_kill": 0}}
+    check("C7: the signed pass lines pass a good rehearsal", SC.rehearsal_verdict(_p1, _p2)[0])
+    for nm_, a1, a2 in (("stage-in 50 MB/s", {"mb_s": 50.0}, {}), ("re-hash 6 min", {}, {"rehash_s": 360.0}), ("one file re-copied", {}, {"recopied_after_rehash": 1, "files": 1}),
+                        ("process 2 cold", {}, {"cold": True}), ("an OOM kill", {}, {"mem": {"peak": 125e9, "oom_kill": 1}}),
+                        ("peak above the request", {}, {"mem": {"peak": 190e9, "oom_kill": 0}}), ("OOM count unreadable", {"mem": {"peak": 1e9}}, {"mem": {"peak": 1e9}})):
+        check(f"C7 repro: {nm_} -> FAIL", not SC.rehearsal_verdict({**_p1, **a1}, {**_p2, **a2})[0])
+# shell sources: replay + control on scratch, production chain, probe, rehearsal
+_dsh = open("slurm/wan_det_resume.sh").read(); _rcs = open("slurm/wan_resume_control.sh").read()
+for nm_, sh_, kind in (("det replay", _dsh, "DET_RESUME"), ("resume control", _rcs, "RESUME_CONTROL")):
+    check(f"C1/C2/C3 ({nm_}): stage from mrv.wan_scratch path, no /dev/shm stage, sweep + exists-refusal + >= 150 GB check after memcheck and BEFORE the "
+          "billed heartbeat; cleanup removes the folder through the name-checked rm (no rm -rf of a variable)",
+          "STAGE=$($PY -m mrv.wan_scratch path $J)" in sh_ and "STAGE=/dev/shm" not in sh_ and "rm -rf" not in sh_
+          and sh_.index("mrv.wan_stage memcheck") < sh_.index("$PY -m mrv.wan_scratch sweep") < sh_.index("$PY -m mrv.wan_scratch free --min_gb 150")
+          < sh_.index("mrv.wan_plan beat") and 'cleanup() { stop_beat; $PY -m mrv.wan_scratch rm "$STAGE"; }' in sh_ and f"{kind} refused (unbilled)" in sh_)
+check("C5 (det replay): folder + receipt printed after every leg and the restore; every leg after smoke must be warm, else INVALID exit 3",
+      _dsh.count('$PY -m mrv.wan_scratch report "$STAGE"') >= 2 and 'if [ "$name" != smoke ]' in _dsh and "$PY -m mrv.wan_scratch cold $out" in _dsh
+      and "DET_RESUME INVALID (stage vanished" in _dsh)
+check("C5 (resume control): folder + receipt after every trainer process; after the job's first process every one must be warm",
+      "staged $A1 A1" in _rcs and "staged $A2 A2" in _rcs and "staged $F F$i" in _rcs and "if [ $NPROC -gt 1 ]" in _rcs and "RESUME_CONTROL INVALID (stage vanished" in _rcs)
+check("guard F4b: both scripts run the restart copy check through the ONE helper scripts/wan_fork_copy.py (6 -> exit 6, else INVALID exit 3)",
+      "scripts/wan_fork_copy.py --src $S/ckpt_8.pt --want $S8" in _dsh and "scripts/wan_fork_copy.py --src $A1/ckpt_8.pt --want $S8" in _rcs
+      and "sha256sum $F/ckpt.pt" not in _dsh and "sha256sum $F/ckpt.pt" not in _rcs and all("[ $CP -eq 6 ]" in x for x in (_dsh, _rcs)))
+with _tf.TemporaryDirectory() as td:
+    open(f"{td}/src.pt", "wb").write(b"step8" * 1000); want_ = WS.sha256_file(f"{td}/src.pt")
+    _fc = lambda *a_: _sp.run([sys.executable, "scripts/wan_fork_copy.py", *a_], capture_output=True, text=True)
+    r0 = _fc("--src", f"{td}/src.pt", "--want", want_, "--dst", f"{td}/D1/ckpt.pt", "--name", "D1")
+    open(f"{td}/src2.pt", "wb").write(b"step8" * 1000 + b"x")
+    r6 = _fc("--src", f"{td}/src2.pt", "--want", want_, "--dst", f"{td}/D2/ckpt.pt", "--name", "D2")
+    r3 = _fc("--src", f"{td}/missing.pt", "--want", want_, "--dst", f"{td}/D3/ckpt.pt", "--name", "D3")
+    check("guard F4b repro: the copy helper exits 0 on a true copy, 6 with the label on a differing source, 3 on a missing source",
+          r0.returncode == 0 and WS.sha256_file(f"{td}/D1/ckpt.pt") == want_ and r6.returncode == 6 and "D2 copy differs from" in r6.stdout and r3.returncode == 3,
+          (r0.returncode, r6.returncode, r3.returncode))
+_drs = open("scripts/wan_det_dryrun.py").read()
+check("guard F4b: the rehearsal drives the REAL helper (scripts/wan_fork_copy.py) into exit 6 and requires the printed label (no sha re-implementation)",
+      '"scripts/wan_fork_copy.py", "--src", f"{D}/D1/ckpt.pt", "--want", want' in _drs and '(6,), fc)' in _drs and '"copy differs from" in steps[-1]["tail"]' in _drs
+      and "!= want" not in _drs)
+check("guard (non-blocking): the rehearsal's restore steps pass --wan <stage>/wan like the real run and require the staged folder to be used",
+      _drs.count('"--wan", wan') == 3 and 'rj.get("wan_source") == "staged folder"' in _drs)
+check("guard (non-blocking): the rehearsal record binds scripts/wan_tests.py, the copy helper and the scratch module",
+      {"scripts/wan_tests.py", "scripts/wan_fork_copy.py", "mrv/wan_scratch.py"} <= set(DRY.HELPERS))
+# guard F4a: a smoke exit 11 (op refused) must FAIL the record, name the op, and make the real run refuse
+with _tf.TemporaryDirectory() as td:
+    _old_run, _env0 = DRY.run, os.environ.get("MRV_SCRATCH_ROOT")
+    os.environ["MRV_SCRATCH_ROOT"] = os.path.realpath(td) + "/root"; os.makedirs(os.environ["MRV_SCRATCH_ROOT"])
+    def _fake_run(cmd, env_extra=None):
+        if "scripts/wan_det_launch.py" in cmd:
+            json.dump({"refused_op": "aten::index_add_ (cuda)", "attention_dispatch": {}}, open(cmd[cmd.index("--sidecar") + 1], "w"))
+            return 11, "DET_OP_REFUSED aten::index_add_", 0.1
+        return 0, "", 0.0
+    try:
+        DRY.run = _fake_run
+        with _cl.redirect_stdout(_io.StringIO()) as _o:
+            rc_ = DRY.make(f"{td}/dry", f"{td}/none.pt", f"{td}/none.sha", stage=os.environ["MRV_SCRATCH_ROOT"] + "/mrv_stage_1")
+        rec_ = json.load(open(DRY.record_path(f"{td}/dry")))
+        sm_ = next(x for x in rec_["steps"] if x["name"].startswith("strict smoke"))
+        check("guard F4a repro: smoke exit 11 (op refused under strict mode) -> the step and the record FAIL, the op is named, make exits 1",
+              rc_ == 1 and not sm_["ok"] and sm_["expect_rc"] == [0] and not rec_["ok"] and rec_["refused_op"] == "aten::index_add_ (cuda)"
+              and "refused op aten::index_add_" in _o.getvalue(), (rc_, sm_.get("ok"), rec_.get("refused_op")))
+        ok_, why_ = DRY.check(f"{td}/dry")
+        check("guard F4a repro: the real run then refuses (record not ok, the failed smoke step named)", not ok_ and "strict smoke" in why_, why_)
+    finally:
+        DRY.run = _old_run
+        if _env0 is None:
+            os.environ.pop("MRV_SCRATCH_ROOT", None)
+        else:
+            os.environ["MRV_SCRATCH_ROOT"] = _env0
+# production chain (slurm/wan_teacher.sh frozen): --stage_dir forwarded after the script's own; argparse keeps the last
+_tsh = open("slurm/wan_teacher.sh").read(); _tsrc = open("scripts/train_wan_teacher.py").read()
+check("production: the frozen wan_teacher.sh puts the sbatch script arguments AFTER its own --stage_dir in MODE=train, and the trainer's "
+      "--stage_dir is a plain store option used only for STAGE",
+      'T="$PY scripts/train_wan_teacher.py --ledger $LEDGER --manifest $MANIFEST --micro $MICRO --grad_ckpt $GRAD_CKPT --stage_dir $STAGE --keep_stage 1"' in _tsh
+      and 'train)  run_fg $T --out runs/wan_s1' in _tsh and '--resume "$@" --production; rc=$? ;;' in _tsh
+      and 'p.add_argument("--stage_dir", default="", help=' in _tsrc and _tsrc.count("a.stage_dir") == 1 and "stage_dir" not in WP.GATE_RECIPE_KEYS
+      and '"stage_dir"' not in _tsrc[_tsrc.index("RECIPE = {k: getattr(a, k)"):_tsrc.index("CFG = {")])
+_ap = argparse.ArgumentParser(); _ap.add_argument("--stage_dir", default=""); _ap.add_argument("--resume", action="store_true")
+check("production: argparse keeps the LAST --stage_dir", _ap.parse_args(["--stage_dir", "/dev/shm/mrv_1", "--resume", "--stage_dir", "/disk/scratch/u/mrv_stage_s1"]).stage_dir
+      == "/disk/scratch/u/mrv_stage_s1")
+_r = _sp.run(["bash", "slurm/wan_s1_submit.sh", "--dry"], capture_output=True, text=True, env={**os.environ, "MICRO": "1", "GRAD_CKPT": "0", "MEM": "170G", "SCRATCH_USER": "u"})
+_lines = [l for l in _r.stderr.splitlines() if l.startswith("sbatch ")]
+_tr = [l for l in _lines if "slurm/wan_teacher.sh" in l]
+check("production chain (--dry): two train jobs (wan-s1, wan-s1b), each afterok its prep with --kill-on-invalid-dep=yes, MODE=train, --mem 170G, "
+      "`slurm/wan_teacher.sh --stage_dir /disk/scratch/u/mrv_stage_s1` (forwarded, last); prep 2 afterany train 1; ONE cleanup afterany the last train",
+      _r.returncode == 0 and len(_tr) == 2 and all(l.endswith("slurm/wan_teacher.sh --stage_dir /disk/scratch/u/mrv_stage_s1") and "--kill-on-invalid-dep=yes" in l
+      and "-d afterok:DRY_" in l and "MODE=train" in l and "--mem=170G" in l for l in _tr) and "-J wan-s1 " in _tr[0] and "-J wan-s1b " in _tr[1]
+      and "-d afterany:DRY_wan-s1 " in _lines[2] and _lines[-1].startswith("sbatch -w saxa") and "ACTION=clean,STAGE=/disk/scratch/u/mrv_stage_s1" in _lines[-1]
+      and "-d afterany:DRY_wan-s1b " in _lines[-1] and len(_lines) == 5, (_r.returncode, _lines, _r.stdout[-300:]))
+_r = _sp.run(["bash", "slurm/wan_s1_submit.sh", "--dry"], capture_output=True, text=True, env={k: v for k, v in os.environ.items() if k not in ("MICRO", "GRAD_CKPT")})
+check("production chain: refuses without MICRO / GRAD_CKPT", _r.returncode == 2)
+_sj = open("slurm/wan_scratch_job.sh").read()
+check("production prep / clean job: prep sweeps, removes the folder only if it has no receipt, requires 150 GB (own folder counted); clean removes exactly $STAGE "
+      "through the name-checked rm", "$PY -m mrv.wan_scratch sweep" in _sj and '[ ! -f "$STAGE/STAGED.json" ]' in _sj
+      and '$PY -m mrv.wan_scratch free --min_gb 150 --reuse "$STAGE"' in _sj and '$PY -m mrv.wan_scratch rm "$STAGE"; exit $?' in _sj and "rm -rf" not in _sj)
+_pb = open("slurm/scratch_probe.sh").read(); _sr = open("slurm/stage_rehearsal.sh").read()
+check("C6: scratch probe every 5 s on /disk/scratch/$USER/mrv_probe_<job> with a /dev/shm twin; logs RemoveIPC, loginctl show-user, sessions, the "
+      "account's /dev/shm files; removes its scratch folder via the name-checked rm", "P=/disk/scratch/$USER/mrv_probe_$J" in _pb and "sleep 5" in _pb
+      and "RemoveIPC" in _pb and "loginctl show-user $USER" in _pb and "list-sessions" in _pb and "find /dev/shm -maxdepth 1 -user $USER" in _pb
+      and '$PY -m mrv.wan_scratch rm "$P"' in _pb)
+check("C7: stage rehearsal: CPU only, off-ledger (no heartbeat), memcheck + sweep + free before staging, two processes of the frozen staging code, "
+      "job sampler, verdict on the signed pass lines, exact cleanup, siblings compared", "--gres" not in _sr.split("sbatch", 1)[1].split("\n")[0]
+      and "mrv.wan_plan beat" not in _sr and _sr.index("memcheck") < _sr.index("wan_scratch sweep") < _sr.index("free --min_gb 150") < _sr.index("for n in 1 2")
+      and "mrv.wan_scratch stage --manifest $MANIFEST --stage $STAGE --out $O/p$n.json" in _sr and "rehearsal_verdict" in _sr and "mrv.wan_stage sample" in _sr
+      and "cmp -s $O/siblings_before.txt $O/siblings_after.txt" in _sr and "rm -rf" not in _sr)
+with _tf.TemporaryDirectory() as td:  # C7 functional: process 1 cold, process 2 re-hashes and reuses every file (same job id)
+    td = os.path.realpath(td); root = f"{td}/scr"; os.makedirs(root)
+    for k in ("cache", "tokens"):
+        os.makedirs(f"{td}/{k}")
+    os.makedirs(f"{td}/wan/transformer")
+    files, wanf = {}, {}
+    for sc in ("scene-a", "scene-b", "scene-d"):
+        for k in ("cache", "tokens"):
+            for ext in ("pt", "json"):
+                f = f"{td}/{k}/{sc}.{ext}"; open(f, "wb").write((sc + k + ext).encode() * 50)
+                files[WS.norm(f)] = {"sha256": WS.sha256_file(f), "size": os.path.getsize(f), "mtime": os.stat(f).st_mtime}
+    open(f"{td}/wan/transformer/config.json", "w").write("{}")
+    wanf["transformer/config.json"] = {"sha256": WS.sha256_file(f"{td}/wan/transformer/config.json"), "size": 2}
+    json.dump({"version": WS.MANIFEST_VERSION, "files": files, "roots": {"cache": f"{td}/cache", "tokens": f"{td}/tokens"}, "use_tokens": True,
+               "split": {"train": ["scene-a", "scene-b"], "dev": ["scene-d"]}, "wan": {"dir": f"{td}/wan", "files": wanf}}, open(f"{td}/man.json", "w"))
+    _env = {**os.environ, "PYTHONPATH": os.getcwd(), "MRV_SCRATCH_ROOT": root, "SLURM_JOB_ID": "4242"}
+    _env.pop("SLURM_MEM_PER_NODE", None)
+    _st = lambda n, *x: _sp.run([sys.executable, "-m", "mrv.wan_scratch", "stage", "--manifest", f"{td}/man.json", "--stage", f"{root}/mrv_stage_4242",
+                                 "--out", f"{td}/p{n}.json", *x], capture_output=True, text=True, env=_env)
+    r1 = _st(1); r2 = _st(2)
+    p1 = json.load(open(f"{td}/p1.json")) if os.path.exists(f"{td}/p1.json") else {}; p2 = json.load(open(f"{td}/p2.json")) if os.path.exists(f"{td}/p2.json") else {}
+    check("C7 functional: process 1 stages the production set (3 drives x 4 files + Wan) cold with every hash equal; process 2 re-hashes and reuses all "
+          "(0 copied, 0 re-copied, cold false); df / memory recorded", r1.returncode == 0 and r2.returncode == 0 and p1.get("cold") is True and p1.get("files") == 13
+          and p1.get("total_files") == 13 and p1.get("hash_equals_manifest") and p2.get("cold") is False and p2.get("files") == 0 and p2.get("reused_files") == 13
+          and p2.get("recopied_after_rehash") == 0 and "df_after_free_gb" in p2 and "mem" in p2, (r1.stderr[-300:], p1.get("cold"), p2.get("reused_files")))
+    r3 = _st(3, "--wan_only")
+    p3 = json.load(open(f"{td}/p3.json")) if os.path.exists(f"{td}/p3.json") else {}
+    check("dry-run staging: --wan_only stages just the Wan folder", r3.returncode == 0 and p3.get("total_files") == 1 and p3.get("drives") == 0, (r3.stderr[-300:], p3.get("total_files")))
+    _r = _sp.run([sys.executable, "-m", "mrv.wan_scratch", "stage", "--manifest", f"{td}/man.json", "--stage", f"{td}/elsewhere", "--out", f"{td}/px.json"],
+                 capture_output=True, text=True, env=_env)
+    check("C1/C2: staging refuses a folder outside <root>/mrv_stage_<job>", _r.returncode != 0 and not os.path.exists(f"{td}/elsewhere"), _r.stderr[-200:])
 print(f"WAN_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

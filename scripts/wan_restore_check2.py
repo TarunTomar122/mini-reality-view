@@ -18,7 +18,7 @@ holds transformer/config.json and vae/config.json; otherwise the recipe's repo i
 folder is a hashed copy of that snapshot; base weights do not enter the trainable / optimizer / RNG comparison). The source used
 and a listing of the candidate folder are recorded.
 Exit 0 = ran, equal; 5 = ran, a mismatch (FAIL_RESTORE); 3 = COULD NOT RUN (tooling: checkpoint / model not loadable, any
-exception before the comparison) -> "ran": false, callers read INVALID, never FAIL_RESTORE. The JSON record goes to --out.
+exception before the comparison, update9: a fork's or the reference leg's update-9 record missing (guard F3)) -> "ran": false, callers read INVALID, never FAIL_RESTORE. The JSON record goes to --out.
   python scripts/wan_restore_check2.py restore --ckpt runs/wan_ctest_ctlA1_<job>/ckpt_8.pt --out runs/wan_resume_control_<job>/restore.json
   python scripts/wan_restore_check2.py update9 --forks F1=<dir> F2=<dir> F3=<dir> F4=<dir> --ref_log runs/wan_ctest_resB_3757188/log.jsonl \
          --ckpt <A1 ckpt_8.pt> --out runs/wan_resume_control_<job>/update9.json
@@ -61,6 +61,12 @@ def could_not_run(stage, e, extra=None):
             **(extra or {})})
 
 
+def records_missing(rep):
+    """guard F3: mrv.wan_resume_ctl.update9_report (frozen) lists a missing fork / reference update-9 record in `why` as if it
+    were a disagreement; a missing record means the comparison could NOT run"""
+    return any(str(w).startswith("missing update-") or (str(w).startswith("reference update-") and "missing" in str(w)) for w in rep.get("why") or [])
+
+
 def loadable(p):
     return bool(p) and os.path.isfile(os.path.join(p, "transformer", "config.json")) and os.path.isfile(os.path.join(p, "vae", "config.json"))
 
@@ -98,6 +104,8 @@ def _main():
             rep = RC.update9_report({k: os.path.join(v, "log.jsonl") for k, v in forks.items()}, a.ref_log, lr9)
         except Exception as e:  # noqa: BLE001
             could_not_run("update-9 report", e)
+        if records_missing(rep):  # guard F3: the frozen report calls a MISSING record a failure; nothing was compared -> could not run
+            rep.update(ran=False, stage="update-9 record missing (a fork or the reference leg logged no update 9)")
         finish(rep)
 
     import numpy as np

@@ -222,6 +222,11 @@ def main(argv=None):
         A8 = load(s8)["args"]
         lr9 = float(A8["lr"]) * min(1.0, 9 / float(A8["warmup"]))
         u9 = RC.update9_report({k: f"{dirs[k]}/log.jsonl" for k in ("D1", "D2")}, f"{R}/wan_ctest_resB_{a.old}/log.jsonl", lr9)
+    # guard F3: the frozen update9_report calls a MISSING fork / reference update-9 record a failure. After a PASSING restore the
+    # restarts were due, so a missing record means a leg died or a log is gone: nothing compared -> tooling (INVALID), never FAIL_RESTORE
+    u9_missing = any(str(w).startswith("missing update-") or (str(w).startswith("reference update-") and "missing" in str(w)) for w in u9.get("why") or [])
+    if restore_pass and (u9_missing or not s8_sha):
+        restore_tooling = True
     restore_ok = restore_pass and bool(u9.get("ok"))
     res = {"job": J, "label": "deterministic replay", "S_ckpt_8_sha256": s8_sha, "pins": pins, "trainer_pin": trainer_pin,
            "sidecars": side, "sidecar_checks": {k: {"ok": ok, "why": w} for k, (ok, w) in side_chk.items()},

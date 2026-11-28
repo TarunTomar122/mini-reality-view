@@ -30,6 +30,11 @@ def sha(f):
     return hashlib.sha256(open(f, "rb").read()).hexdigest()
 
 
+def u9_records_missing(rep):
+    """guard F3: the frozen update9_report lists a missing fork / reference update-9 record as a failure; it is a could-not-run"""
+    return any(str(w).startswith("missing update-") or (str(w).startswith("reference update-") and "missing" in str(w)) for w in rep.get("why") or [])
+
+
 def frozen_check(a_ck, b_ck, gates=""):
     cmd = [sys.executable, "scripts/wan_resume_check.py", a_ck, b_ck] + (["--gates", gates] if gates else [])
     r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
@@ -71,13 +76,17 @@ def main(argv=None):
         tooling.append("restore record not produced by the pinned restore check v2")
     elif a1_8_sha is None or rst.get("ckpt_sha256") != a1_8_sha:  # Neon 18:41 F1: None != None is False
         tooling.append("A1's ckpt_8.pt missing, or the restore record is for another file")
-    forks_present = all(os.path.exists(f"{R}/wan_ctest_ctlF{i}_{J}/ckpt.pt") for i in range(1, 5))
+    # guard (non-blocking): each fork's OWN update-16 output (--save_at 16 -> ckpt_16.pt), not F*/ckpt.pt, which is the step-8 copy
+    # placed before the fork starts
+    forks_present = all(os.path.exists(f"{R}/wan_ctest_ctlF{i}_{J}/ckpt_16.pt") for i in range(1, 5))
     if not tooling and rst.get("ok") and rst.get("ran") is not False and not forks_present:
         # Neon 18:41 F1: the restore passed but a fork crashed / timed out before update 16: nothing to compare -> INVALID, never FAIL_RESTORE
         tooling.append("restore passed but not all four forks reached update 16 (a fork crashed or the job ended)")
     if forks_present and (not os.path.exists(f"{D}/update9.json") or u9.get("ran") is False or u9.get("status") == "COULD_NOT_RUN"
                           or u9.get("restore_check_sha256") != sha(RESTORE)):
         tooling.append("update-9 check missing or could not run")
+    elif forks_present and u9_records_missing(u9):  # guard F3: a missing update-9 record is "could not compare", never FAIL_RESTORE
+        tooling.append(f"update-9 record missing: {[w for w in u9.get('why') or [] if 'missing' in str(w)]}")
     restore_ok = not tooling and bool(rst.get("ok"))
     update9_ok = not tooling and bool(u9.get("ok"))
     present = {k: os.path.exists(v) for k, v in ck.items()}

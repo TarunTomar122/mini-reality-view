@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-28 16:49 UTC — tick: causal suite (53 checks) passes on the cluster; a duplicate MP4 job seen
+- causal-tests 3757448 (cluster CPU job): WAN_CAUSAL_TESTS FAILS=0, 53 PASS.
+- ovf-vid2 3757455 (2080 Ti, submitted 16:46 from this account, not by this thread; same slurm/overfit_clips_video.sh, identical sha256 to the repo) re-renders the finished overfit MP4 — redundant, off the S1 ledger; left running; the side-chat thread was told the MP4 is already done (pulled/overfit/overfit_clips.mp4 is the 16:27 copy).
+- Slice idle: resume control being built (builder) -> Neon verify -> pin -> submit.
+
 ## 2026-11-28 16:42 UTC — Astra AMENDS the resume criterion: no production on a rank-adjudicated PASS
 - council/s1-resume-r1-sign-astra.md: plain PASS only if the restore / input checks clear and all four forks pass the frozen checker vs A1; after any tolerance miss the frozen FAIL stays; A1 uniquely farthest -> update-9 diagnosis; every other rank incl. ties -> INCONCLUSIVE. Reason: the 1-in-5 rate holds only if restart is exact; it bounds nothing about a faulty restart passing. Neon verification + hash pins before the job.
 - The control still runs (it yields the straight-vs-straight noise and the bitwise restore evidence the next decision needs); the builder drops the outlier rule (no adjudicated PASS of any kind). If even straight runs miss the frozen tolerance while restore + inputs are bitwise, the next council question is the tolerance itself (or deterministic kernels = a trainer edit / new gate key, ~4 slice-h of re-run gates).

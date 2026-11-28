@@ -130,8 +130,12 @@ def sidecar_ok(sc, trainer_pin, launcher_sha):
     return not why, why
 
 
-def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True):
-    """eq: {9: {"S_D1", "S_D2", "D1_D2"}, 16: {...}} raw-byte equality; sidecars: launcher records of every leg"""
+def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True, restore_failed=False):
+    """eq: {9: {"S_D1", "S_D2", "D1_D2"}, 16: {...}} raw-byte equality; sidecars: launcher records of every leg;
+    restore_failed: a restore record EXISTS and is not a PASS for S's step-8 file (the job then stops before D1 / D2, so their
+    sidecars are missing) -> FAIL_RESTORE takes precedence over the missing-leg reading (Neon F1b)"""
+    if restore_failed:
+        return "FAIL_RESTORE", "the restore check ran and did not pass for S's step-8 file (D1 / D2 not run)"
     refused = [s.get("refused_op") for s in sidecars if s.get("status") == "DET_OP_REFUSED"]
     if refused:
         return "NOT_REPEATABLE", f"an op refused deterministic mode: {refused} (unresolved)"
@@ -234,7 +238,8 @@ def main(argv=None):
         pr = {f"{x}_{y}": bit_equal(cks[x], cks[y]) for x, y in PAIRS}
         res["at"][step] = pr
         eq[step] = {k: v["equal"] for k, v in pr.items()}
-    v, why = reading(eq, [side[k] for k in ("smoke",) + LEGS], st_ok, setup_ok, restore_ok)
+    restore_failed = os.path.exists(f"{D}/restore.json") and not restore_pass  # Neon F1b
+    v, why = reading(eq, [side[k] for k in ("smoke",) + LEGS], st_ok, setup_ok, restore_ok, restore_failed)
     res.update(reading=v, why=why, setup_ok=setup_ok, restore_ok=restore_ok, structural_ok=st_ok, gate_registry_written=False,
                note="nothing is written to the gate registry; the production-mode FAIL stays; the council decides any record")
     out = a.out or f"{D}/compare.json"

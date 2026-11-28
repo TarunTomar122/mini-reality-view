@@ -1661,6 +1661,13 @@ if _torch is not None:
               and cj["update9"]["ok"] and not any("gates" in f_ for f_ in os.listdir(td)), (cj.get("reading"), cj.get("why"), cj.get("sidecar_checks")))
         _write_restore(ok=False); rc_r, cj = _run()
         check("det F1 repro: restore record not PASS -> FAIL_RESTORE", rc_r == 1 and cj["reading"] == "FAIL_RESTORE", cj.get("reading"))
+        for _k in ("D1", "D2"):  # Neon F1b: the job stops before D1 / D2 on a restore mismatch -> their sidecars are absent
+            os.rename(f"{D_}/det_{_k}.json", f"{D_}/det_{_k}.json.bak")
+        rc_r, cj = _run()
+        check("det F1b repro (Neon): restore record not PASS and D1 / D2 never ran (sidecars absent) -> FAIL_RESTORE, not NOT_REPEATABLE",
+              rc_r == 1 and cj["reading"] == "FAIL_RESTORE", (cj.get("reading"), cj.get("why")))
+        for _k in ("D1", "D2"):
+            os.rename(f"{D_}/det_{_k}.json.bak", f"{D_}/det_{_k}.json")
         _write_restore(ck="0" * 64); rc_r, cj = _run()
         check("det F1 repro: a restore PASS for ANOTHER file than S's ckpt_8.pt -> FAIL_RESTORE", cj["reading"] == "FAIL_RESTORE", cj.get("reading"))
         _write_restore()

@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-28 15:48 UTC — owner request (relayed from the side chat): MP4 of overfit clips, off the S1 ledger
+- New scripts/overfit_clips_video.py + slurm/overfit_clips_video.sh (not frozen, not a gate): render the drives of 3 overfit training clips (scene-0684, scene-0402, scene-0192) from tick 0 with the overfit checkpoint via scripts/wan_rollout.py --ledger '' (no S1 charge), then cut exactly each clip's 20 ticks, key beside each frame, labelled "memorised training clip", 10 fps -> runs/overfit_vid/overfit_clips.mp4. Note: the rollout windows are not aligned to the training clips' windows. Job ovf-vid 3757312 on a 2080 Ti (fp16; the A6000 request was not available).
+
 ## 2026-11-28 15:45 UTC — OVERFIT GATE PASS (3757187, exit 0, signed thresholds, no adjudication); resume test 3757188 running
 - runs/wan_ctest_overfit_3757187/overfit.json: status PASS; fixed-noise loss ratio 0.103 (bar 0.25); car F1 on the 8 training clips: hybrid 0.797 vs Wan round trip 0.807 (bar 0.80 x 0.807 = 0.646; counts TP 420 / FP 95 / FN 119), tokens-only 0.074, no inputs 0.004 (hybrid > none + 0.02); gate record appended to runs/wan_gates/gates.jsonl under gate key 6a01139c7338c56b. Job 2 h 18 min (staging 19.5 min, 2,000 updates ~3.0 s each incl. evals, sampling + scoring ~13 min).
 - Reading (as pre-registered): conditional memorisation works — the wiring from the 6 cameras through guide + tokens to Wan is live; the model leans almost entirely on the guide in this zero-dropout gate (tokens alone 0.074). Says nothing yet about dev drives, smoothness or the token path under dropout (the 24 h panel decides those).

@@ -2053,15 +2053,56 @@ check("production: the frozen wan_teacher.sh puts the sbatch script arguments AF
 _ap = argparse.ArgumentParser(); _ap.add_argument("--stage_dir", default=""); _ap.add_argument("--resume", action="store_true")
 check("production: argparse keeps the LAST --stage_dir", _ap.parse_args(["--stage_dir", "/dev/shm/mrv_1", "--resume", "--stage_dir", "/disk/scratch/u/mrv_stage_s1"]).stage_dir
       == "/disk/scratch/u/mrv_stage_s1")
-_r = _sp.run(["bash", "slurm/wan_s1_submit.sh", "--dry"], capture_output=True, text=True, env={**os.environ, "MICRO": "1", "GRAD_CKPT": "0", "MEM": "170G", "SCRATCH_USER": "u"})
+_subenv = {**os.environ, "MICRO": "1", "GRAD_CKPT": "0", "MEM": "170G", "SCRATCH_USER": "u"}
+_r = _sp.run(["bash", "slurm/wan_s1_submit.sh", "--dry"], capture_output=True, text=True, env=_subenv)
 _lines = [l for l in _r.stderr.splitlines() if l.startswith("sbatch ")]
 _tr = [l for l in _lines if "slurm/wan_teacher.sh" in l]
-check("production chain (--dry): two train jobs (wan-s1, wan-s1b), each afterok its prep with --kill-on-invalid-dep=yes, MODE=train, --mem 170G, "
-      "`slurm/wan_teacher.sh --stage_dir /disk/scratch/u/mrv_stage_s1` (forwarded, last); prep 2 afterany train 1; ONE cleanup afterany the last train",
-      _r.returncode == 0 and len(_tr) == 2 and all(l.endswith("slurm/wan_teacher.sh --stage_dir /disk/scratch/u/mrv_stage_s1") and "--kill-on-invalid-dep=yes" in l
-      and "-d afterok:DRY_" in l and "MODE=train" in l and "--mem=170G" in l for l in _tr) and "-J wan-s1 " in _tr[0] and "-J wan-s1b " in _tr[1]
-      and "-d afterany:DRY_wan-s1 " in _lines[2] and _lines[-1].startswith("sbatch -w saxa") and "ACTION=clean,STAGE=/disk/scratch/u/mrv_stage_s1" in _lines[-1]
-      and "-d afterany:DRY_wan-s1b " in _lines[-1] and len(_lines) == 5, (_r.returncode, _lines, _r.stdout[-300:]))
+check("resume-r2 (3)(i)(ii) production chain (--dry, default): ONE train job (wan-s1) afterok its prep, --kill-on-invalid-dep=yes, --no-requeue, "
+      "MODE=train, --mem 170G, `slurm/wan_teacher.sh --stage_dir /disk/scratch/u/mrv_stage_s1` (forwarded, last); an audit job -d after:<train>; "
+      "ONE cleanup afterany train + audit; no wan-s1b",
+      _r.returncode == 0 and len(_tr) == 1 and _tr[0].endswith("slurm/wan_teacher.sh --stage_dir /disk/scratch/u/mrv_stage_s1") and "--kill-on-invalid-dep=yes" in _tr[0]
+      and "--no-requeue" in _tr[0] and "-d afterok:DRY_wan-s1-prep" in _tr[0] and "MODE=train" in _tr[0] and "--mem=170G" in _tr[0] and "-J wan-s1 " in _tr[0]
+      and "wan-s1b" not in _r.stderr and "-d after:DRY_wan-s1 " in _lines[2] and "slurm/wan_stage_audit.sh" in _lines[2] and "TRAIN_JOB=DRY_wan-s1," in _lines[2]
+      and "--gres" not in _lines[2] and "ACTION=clean,STAGE=/disk/scratch/u/mrv_stage_s1" in _lines[-1] and "-d afterany:DRY_wan-s1:DRY_wan-s1-audit " in _lines[-1]
+      and len(_lines) == 4, (_r.returncode, _lines))
+# Fable 19:30 (a5): the continuation needs Astra's SIGNED artefact (fixed name, exact last line, sha pinned), never "a file with the word"
+_CSL = "COUNTERSIGNED (resume adjudication): yes"
+def _cs_run(setup):
+    with _tf.TemporaryDirectory() as td:
+        os.makedirs(f"{td}/slurm"); os.makedirs(f"{td}/council"); _sh_.copy("slurm/wan_s1_submit.sh", f"{td}/slurm/wan_s1_submit.sh")
+        open(f"{td}/council/FREEZE-s1.md", "w").write("```\n```\n")
+        setup(td)
+        r = _sp.run(["bash", f"{td}/slurm/wan_s1_submit.sh", "--jobs", "2", "--dry"], capture_output=True, text=True, env=_subenv)
+        return r, [l for l in r.stderr.splitlines() if l.startswith("sbatch ")]
+def _pin(td, rel):
+    open(f"{td}/council/FREEZE-s1.md", "w").write(f"```\n{WS.sha256_file(f'{td}/{rel}')}  {rel}\n```\n")
+def _good(td, pin=True):
+    open(f"{td}/council/astra-countersign-resume.md", "w").write("# Astra countersign, resume r2\nRead: council/resume-r2-fable.md, the adjudicator record.\n" + _CSL + "\n")
+    if pin:
+        _pin(td, "council/astra-countersign-resume.md")
+_cases = (("no countersign file", lambda td: None),
+          ("Fable's resume-r2 file (contains the word 'countersign') copied to the fixed name", lambda td: (open(f"{td}/council/astra-countersign-resume.md", "w").write(
+              "astra_countersign pending ... re-presented to Astra, who may countersign or overrule\nPLAN: the continuation waits for Astra's countersign.\n"),
+              _pin(td, "council/astra-countersign-resume.md"))),
+          ("the signed line present but not last", lambda td: (open(f"{td}/council/astra-countersign-resume.md", "w").write(_CSL + "\nlater note\n"), _pin(td, "council/astra-countersign-resume.md"))),
+          ("the signed line with trailing spaces", lambda td: (open(f"{td}/council/astra-countersign-resume.md", "w").write(_CSL + "  \n"), _pin(td, "council/astra-countersign-resume.md"))),
+          ("'COUNTERSIGNED (resume adjudication): no'", lambda td: (open(f"{td}/council/astra-countersign-resume.md", "w").write("COUNTERSIGNED (resume adjudication): no\n"),
+                                                                    _pin(td, "council/astra-countersign-resume.md"))),
+          ("the right file, NOT pinned in FREEZE-s1.md", lambda td: _good(td, pin=False)),
+          ("the right file edited after it was pinned", lambda td: (_good(td), open(f"{td}/council/astra-countersign-resume.md", "a").write("\n" + _CSL + "\n"))),
+          ("a symlink to a pinned file", lambda td: (open(f"{td}/council/real.md", "w").write(_CSL + "\n"), _pin(td, "council/real.md"),
+                                                     os.symlink(f"{td}/council/real.md", f"{td}/council/astra-countersign-resume.md"))))
+for nm_, setup in _cases:
+    _r, _l = _cs_run(setup)
+    check(f"Fable 19:30 (a5) repro: --jobs 2 with {nm_} -> refused (exit 2), nothing submitted", _r.returncode == 2 and not _l and "S1_SUBMIT refused" in _r.stdout, (_r.returncode, _r.stdout[-200:]))
+_r, _l = _cs_run(_good)
+_t2 = [l for l in _l if "slurm/wan_teacher.sh" in l]
+check("Fable 19:30 (a5): with council/astra-countersign-resume.md ending in the exact signed line AND pinned -> --jobs 2 adds wan-s1b (prep afterany wan-s1, "
+      "--no-requeue, its own audit); cleanup after the last train + audit", _r.returncode == 0 and "countersign verified" in _r.stdout and len(_t2) == 2 and "-J wan-s1b " in _t2[1]
+      and all("--no-requeue" in l for l in _t2) and "-d afterany:DRY_wan-s1 " in _l[3] and "-d afterany:DRY_wan-s1b:DRY_wan-s1b-audit " in _l[-1] and len(_l) == 7, (_r.stdout, _l))
+_subsrc = open("slurm/wan_s1_submit.sh").read()
+check("resume-r2 (4): the submit notes state the 85 % rule is read on the WHOLE-JOB peak (cached stage pages counted), --mem stays 170G",
+      "85 % rule is read LITERALLY on the WHOLE-JOB peak" in _subsrc and "cached file pages" in _subsrc and "--mem stays 170G" in _subsrc)
 _r = _sp.run(["bash", "slurm/wan_s1_submit.sh", "--dry"], capture_output=True, text=True, env={k: v for k, v in os.environ.items() if k not in ("MICRO", "GRAD_CKPT")})
 check("production chain: refuses without MICRO / GRAD_CKPT", _r.returncode == 2)
 _sj = open("slurm/wan_scratch_job.sh").read()
@@ -2109,5 +2150,9 @@ with _tf.TemporaryDirectory() as td:  # C7 functional: process 1 cold, process 2
     _r = _sp.run([sys.executable, "-m", "mrv.wan_scratch", "stage", "--manifest", f"{td}/man.json", "--stage", f"{td}/elsewhere", "--out", f"{td}/px.json"],
                  capture_output=True, text=True, env=_env)
     check("C1/C2: staging refuses a folder outside <root>/mrv_stage_<job>", _r.returncode != 0 and not os.path.exists(f"{td}/elsewhere"), _r.stderr[-200:])
+# resume r2 tests (adjudicator, audit, fork forecast, stage verdict, restore off Lustre) kept in their own file while the replay ran
+_r2 = _sp.run([sys.executable, "scripts/wan_tests_r2.py"], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+check("resume r2 suite (scripts/wan_tests_r2.py) -> WAN_TESTS_R2 FAILS=0", _r2.returncode == 0 and "WAN_TESTS_R2 FAILS=0" in _r2.stdout,
+      [l for l in _r2.stdout.splitlines() if l.startswith("FAIL")][:5] or _r2.stderr[-300:])
 print(f"WAN_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

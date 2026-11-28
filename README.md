@@ -36,8 +36,11 @@ Where the new **Wan 2.1 (1.3B)** pipeline stands right now:
   checkpointing, training runs at **2.7 s/update** (~21.7k updates fit in the 24 h budget, well above the 12k floor).
 - **Overfit wiring check (PASS):** trained 2,000 updates on 8 fixed clips. Loss dropped to **10.3%** of start (bar 25%)
   and car placement hit **0.797** against the **0.807** compressor ceiling (0.004 with inputs switched off).
-- **S1 full training (next):** the stop-and-resume check is running now, and full Stage-1 training on all ~130+ drives
-  starts automatically right behind it.
+- **Stop-and-resume check (FAILED, under investigation):** 8 + 8 training updates with a restart did not match 16 straight
+  updates within the strict per-number tolerance (some tiny adapter weights and optimiser moments differ by a few millionths).
+  Two straight runs already differ slightly at update 1, which points to ordinary GPU rounding rather than a resume bug, but
+  that is not yet proven. A control job (two straight runs, an exact reload check and four restarts from one saved state) is
+  running; full Stage-1 training on the ~130 usable drives stays on hold until it clears.
 - **S2 / S3 (after S1):** make it causal (past-only KV cache) and fast (4 steps, then 2 steps + tiny decoder) for live use.
 
 ![First motion from Wan 2.1 1.3B on four memorised training clips after 2,000 updates: model render from the six cameras (left) vs game answer key (right), 10 fps](docs/figs/wan_s1_overfit_clips.gif)

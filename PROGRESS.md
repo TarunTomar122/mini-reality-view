@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-28 19:19 UTC — tick: rehearsal time limits; probes
+- Old replay rehearsal 3757615 hit its 30-min limit (USR1 / time) still in the CPU suite + first Wan load (Lustre model loads take up to ~8 min each tonight) — void and superseded anyway. The new rehearsal (several model loads) was resubmitted with a 1:30 limit (off-ledger; 3757645 cancelled, new id in the next entry / logs).
+- Stage rehearsal 3757644: scratch free-space check PASS (922 GB free), process 1 staging cold. Scratch probe 3757643: 0 losses on /disk/scratch so far; its /dev/shm twin already lost its file once (19:16:18). The first /dev/shm probe 3757582 has now seen 6 wipes.
+
 ## 2026-11-28 19:16 UTC — RESTORE IS EXACT (off-ledger dry run 3757580): resume adds no error; the frozen tolerance is below the GPU's run-to-run noise
 - restore-dry 3757580 (h200_1g.18gb, off the S1 ledger; scripts/wan_restore_check2.py at 7669102, not yet pinned -> diagnostic evidence): A1's step-8 file restored in a fresh process is BITWISE identical by name: 643 tensors, Adam slots / steps, saved name order (the to_k / to_q same-shape swap risk checked: order_equal True; 635 tensors share shapes in 7 groups), param groups, all four RNG states (torch / cuda / python / numpy), step 8; Wan loaded from the recipe repo id (offline cache; the staged folder did not exist on that job). RESTORE_CHECK PASS.
 - Together with Neon's A1-vs-A2 reading (two straight runs, no restart: 17.2x weights / 17.9x Adam, the same size as the failed A-vs-B 18.1x / 15.5x): the resume path is exact; the failure of the frozen per-tensor tolerance is ordinary GPU run-to-run nondeterminism, not a resume defect.

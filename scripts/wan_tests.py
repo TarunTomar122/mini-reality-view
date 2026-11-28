@@ -1484,7 +1484,7 @@ check("det slurm: tests BEFORE the billed heartbeat; strict 2-update smoke with 
       and "not pinned in council/FREEZE-s1.md" in _dsh and 'C="--resume_test --kind resume_test --save_every 8 --val_every 0"' in _dsh
       and "beat $LEDGER alloc_det_resume" in _dsh and 'SDPA=${SDPA:-default}' in _dsh)
 check("det compare: the frozen checker runs WITHOUT --gates and nothing is written to the gate registry",
-      '[sys.executable, "scripts/wan_resume_check.py", a_ck, b_ck]' in _dcs and '"--gates"' not in _dcs and "gate_append" not in _dcs
+      '[sys.executable, "scripts/wan_resume_check.py", a_ck, b_ck, "--expect_step", str(expect_step)]' in _dcs and '"--gates"' not in _dcs and "gate_append" not in _dcs
       and '"deterministic replay (no --gates)"' in _dcs)
 _spec2 = _ilu.spec_from_file_location("wan_det_compare", "scripts/wan_det_compare.py"); DCMP = _ilu.module_from_spec(_spec2); _spec2.loader.exec_module(DCMP)
 _ok = {"status": "ok", "exit_code": 0}
@@ -1498,7 +1498,7 @@ for nm_, eq_, sc_, st_, want in (("S == D1 == D2 at 9 and 16", {9: _T, 16: _T}, 
                                   True, "NOT_REPEATABLE"),
                                  ("a leg missing", {9: _T, 16: _T}, [_ok, _ok, _ok, {"status": "missing", "exit_code": -1}], True, "NOT_REPEATABLE"),
                                  ("step-9 files missing", {16: _T}, [_ok] * 4, True, "NOT_REPEATABLE"),
-                                 ("bitwise but a frozen structural check failed", {9: _T, 16: _T}, [_ok] * 4, False, "NOT_REPEATABLE")):
+                                 ("bitwise but a frozen structural check failed", {9: _T, 16: _T}, [_ok] * 4, False, "INVALID")):
     check(f"det compare reading: {nm_} -> {want}", DCMP.reading(eq_, sc_, st_)[0] == want, DCMP.reading(eq_, sc_, st_))
 check("det compare reading: RESTART_CHANGES says whether the divergence is already at update 9",
       "already at update 9" in DCMP.reading({9: {"S_D1": False, "S_D2": False, "D1_D2": True}, 16: {"S_D1": False, "S_D2": False, "D1_D2": True}}, [_ok] * 4)[1])
@@ -1570,32 +1570,121 @@ else:
             continue
         mut(c_)
         check(f"det compare repro: {nm_} differs -> not bit-equal", not DCMP.bit_equal(K16, c_)["equal"])
+
+# ---- deterministic replay: Neon's fixes F1-F3 (council/det-replay-verify-neon.md)
+_dsh = open("slurm/wan_det_resume.sh").read(); _dcs = open("scripts/wan_det_compare.py").read()
+check("det F1: the slurm job runs the exact restore check on S's ckpt_8.pt BEFORE D1 / D2 and stops on a mismatch",
+      _dsh.index("leg S 0 $S") < _dsh.index("wan_restore_check.py restore --ckpt $S/ckpt_8.pt") < _dsh.index("for n in 1 2; do")
+      and "DET_RESUME FAIL_RESTORE" in _dsh and "exit 5; }" in _dsh)
+check("det F1: the comparator requires the restore record for exactly S's ckpt_8.pt and runs the update-9 report on D1 / D2",
+      'rst.get("ckpt_sha256") == s8_sha' in _dcs and "RC.update9_report({k: f\"{dirs[k]}/log.jsonl\" for k in (\"D1\", \"D2\")}" in _dcs)
+for nm_, kw_, want in (("setup (pins / switches) failed", {"setup_ok": False}, "INVALID"), ("restore / update 9 failed", {"restore_ok": False}, "FAIL_RESTORE"),
+                       ("structure failed", {"structural_ok": False}, "INVALID")):
+    check(f"det compare reading: {nm_} -> {want}", DCMP.reading({9: _T, 16: _T}, [_ok] * 4, **kw_)[0] == want)
 if _torch is not None:
+    _spec3 = _ilu.spec_from_file_location("wan_det_compare3", "scripts/wan_det_compare.py"); DC3 = _ilu.module_from_spec(_spec3); _spec3.loader.exec_module(DC3)
+    pz, nz = _torch.tensor([0.0, 1.0]), _torch.tensor([-0.0, 1.0])
+    check("det F2 repro: +0.0 vs -0.0 -> torch.equal says equal, raw-byte equality says NOT equal", _torch.equal(pz, nz) and not DC3.raw_equal(pz, nz)
+          and DC3.raw_equal(pz, pz.clone()) and not DC3.raw_equal(pz, pz.double()) and DC3.raw_equal(_torch.tensor(3.0), _torch.tensor(3.0)))
+    def _mk(steps, seed=3):
+        _, ck = _train_ck(steps, seed=seed)
+        ck.update(pick_chain="chain", gate_key="6a01139c7338c56b", init_sha="init", args={"lr": 1e-4, "warmup": 500})
+        return ck
+    K9, K16b = _mk(9), _mk(16)
+    Kz = _cp.deepcopy(K16b); Kz["trainable"]["gate"] = Kz["trainable"]["gate"].clone(); Kz["trainable"]["gate"][2] = 0.0
+    Kn = _cp.deepcopy(Kz); Kn["trainable"]["gate"] = Kn["trainable"]["gate"].clone(); Kn["trainable"]["gate"][2] = -0.0
+    bz = DC3.bit_equal(Kz, Kn)
+    check("det F2 repro: a checkpoint pair differing only by +0.0 / -0.0 in one weight -> not bit-equal (raw bytes), counted", not bz["equal"]
+          and bz["families"]["raw_byte_differences"]["weights"] == 1, bz)
+    Ma = _cp.deepcopy(K16b); Mb = _cp.deepcopy(K16b)
+    Ma["opt"]["state"][0]["exp_avg"] = Ma["opt"]["state"][0]["exp_avg"].clone(); Ma["opt"]["state"][0]["exp_avg"][0] = 0.0
+    Mb["opt"]["state"][0]["exp_avg"] = Mb["opt"]["state"][0]["exp_avg"].clone(); Mb["opt"]["state"][0]["exp_avg"][0] = -0.0
+    check("det F2 repro: an Adam moment differing only by +0.0 / -0.0 -> not bit-equal", not DC3.bit_equal(Ma, Mb)["equal"])
+    ok9, _w = DC3.explicit_structure({"S": K9, "D1": _cp.deepcopy(K9), "D2": _cp.deepcopy(K9)}, 9)
+    check("det F2: explicit structure at 9 (step 9, max Adam step 9, init_sha equal, gate key 6a01139c7338c56b) passes on a true step-9 set", ok9, _w)
+    for nm_, mut in (("a file at step 16 read as step 9", lambda c: c.update(step=16)), ("another gate key", lambda c: c.update(gate_key="ffff")),
+                     ("a different init_sha", lambda c: c.update(init_sha="other")), ("a missing init_sha", lambda c: c.pop("init_sha")),
+                     ("max Adam step 8", lambda c: [st.__setitem__("step", _torch.tensor(8.0)) for st in c["opt"]["state"].values()])):
+        c_ = _cp.deepcopy(K9); mut(c_)
+        check(f"det F2 repro: explicit structure at 9 with {nm_} -> fails", not DC3.explicit_structure({"S": K9, "D1": c_, "D2": _cp.deepcopy(K9)}, 9)[0])
+    good_sc = {"status": "ok", "exit_code": 0, "target": "scripts/train_wan_teacher.py", "target_sha256": "T" * 64, "launcher_sha256": "L" * 64,
+               "switches": {"deterministic_algorithms": True, "deterministic_warn_only": False, "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+                            "cuda_initialized_before_switches": False, "cudnn_deterministic": True, "cudnn_benchmark": False}}
+    check("det F3: a sidecar with the strict switches on the frozen trainer passes", DC3.sidecar_ok(good_sc, "T" * 64, "L" * 64)[0])
+    for nm_, mut in (("warn_only True", lambda c: c["switches"].__setitem__("deterministic_warn_only", True)),
+                     ("deterministic algorithms off", lambda c: c["switches"].__setitem__("deterministic_algorithms", False)),
+                     ("CUDA initialised before the switches", lambda c: c["switches"].__setitem__("cuda_initialized_before_switches", True)),
+                     ("CUBLAS_WORKSPACE_CONFIG unset", lambda c: c["switches"].__setitem__("CUBLAS_WORKSPACE_CONFIG", None)),
+                     ("cudnn benchmark on", lambda c: c["switches"].__setitem__("cudnn_benchmark", True)),
+                     ("a target that is not the frozen trainer", lambda c: c.__setitem__("target_sha256", "X" * 64)),
+                     ("another launcher", lambda c: c.__setitem__("launcher_sha256", "Y" * 64)),
+                     ("a non-zero exit", lambda c: c.__setitem__("exit_code", 4))):
+        c_ = _cp.deepcopy(good_sc); mut(c_)
+        check(f"det F3 repro: sidecar with {nm_} -> rejected", not DC3.sidecar_ok(c_, "T" * 64, "L" * 64)[0])
     with _tf.TemporaryDirectory() as td:
-        J9 = "9999"
-        os.makedirs(f"{td}/wan_det_resume_{J9}")
+        fz = f"{td}/FREEZE.md"
+        open(fz, "w").write("```\n" + "".join(f"{x}  {y}\n" for x, y in ((WS.sha256_file(f_), f_) for f_ in
+                                                                     ("scripts/train_wan_teacher.py", "scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_restore_check.py"))) + "```\n")
+        check("det F3: pin_of reads the frozen trainer's pin", DC3.pin_of(fz, "scripts/train_wan_teacher.py") == WS.sha256_file("scripts/train_wan_teacher.py")
+              and DC3.pin_of(fz, "nope.py") is None)
+        J9, R_ = "9999", td
+        D_ = f"{td}/wan_det_resume_{J9}"; os.makedirs(D_)
         for k in ("S", "D1", "D2"):
             d = f"{td}/wan_ctest_det{k}_{J9}"; os.makedirs(d)
-            for st in (9, 16):
-                _torch.save(K16, f"{d}/ckpt_{st}.pt")
-            open(f"{d}/log.jsonl", "w").write(json.dumps({"update": 16, "step_s": 3.1, "e2e_s": 3.3, "data_s": 0.1, "wait_s": 0.0, "mem_gb": 20}) + "\n")
-        for k in ("smoke", "S", "D1", "D2"):
-            json.dump({"status": "ok", "exit_code": 0, **({"attention_dispatch": {"backends": ["flash"], "backward_seen": True}} if k == "smoke" else {})},
-                      open(f"{td}/wan_det_resume_{J9}/det_{k}.json", "w"))
-        with _cl.redirect_stdout(_io.StringIO()):
-            rc_e = DCMP.main(["--job", J9, "--root", td])
-        cj = json.load(open(f"{td}/wan_det_resume_{J9}/compare.json"))
-        check("det compare end to end: three bit-equal legs -> EXACT; both frozen-checker reports archived (labelled, PASS); dispatch, hashes and "
-              "per-update cost recorded; no gate file created",
-              rc_e == 0 and cj["reading"] == "EXACT" and all(r.get("PASS") and r.get("label", "").startswith("deterministic replay") for r in cj["frozen_checker_reports"].values())
-              and cj["attention_dispatch"]["backends"] == ["flash"] and len(cj["checkpoint_sha256"]) == 6 and cj["timing"]["D2"]["step_s"] == 3.1
-              and cj["gate_registry_written"] is False and not any("gates" in f_ for f_ in os.listdir(td)), cj.get("reading"))
-        _torch.save(K2, f"{td}/wan_ctest_detS_{J9}/ckpt_16.pt")
-        with _cl.redirect_stdout(_io.StringIO()):
-            rc_r = DCMP.main(["--job", J9, "--root", td])
-        cj = json.load(open(f"{td}/wan_det_resume_{J9}/compare.json"))
-        check("det compare end to end: D1 == D2 but S differs by one ulp at 16 -> RESTART_CHANGES (after update 9), counts uncapped",
-              rc_r == 1 and cj["reading"] == "RESTART_CHANGES" and "after update 9" in cj["why"]
-              and cj["at"]["16"]["S_D1"]["families"]["weights"]["not_bitwise"] == 1, cj.get("reading"))
+            _torch.save(K9, f"{d}/ckpt_9.pt"); _torch.save(K16b, f"{d}/ckpt_16.pt")
+            if k == "S":
+                _torch.save(_mk(8), f"{d}/ckpt_8.pt")
+            open(f"{d}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "b9", "lr": 1e-4 * 9 / 500, "loss": 0.3, "gn": 2.0}) + "\n"
+                                              + json.dumps({"update": 16, "step_s": 3.1, "e2e_s": 3.3, "batch_sha": "b16", "lr": 1.0}) + "\n")
+        os.makedirs(f"{td}/wan_ctest_resB_3757188")
+        open(f"{td}/wan_ctest_resB_3757188/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "b9", "lr": 1e-4 * 9 / 500}) + "\n")
+        s8sha = WS.sha256_file(f"{td}/wan_ctest_detS_{J9}/ckpt_8.pt")
+        def _write_sidecars(**over):
+            for k in ("smoke", "S", "D1", "D2"):
+                sc = _cp.deepcopy(good_sc); sc.update(target_sha256=WS.sha256_file("scripts/train_wan_teacher.py"), launcher_sha256=WS.sha256_file("scripts/wan_det_launch.py"))
+                if k == "smoke":
+                    sc["attention_dispatch"] = {"backends": ["flash"], "backward_seen": True}
+                sc["switches"].update(over)
+                json.dump(sc, open(f"{D_}/det_{k}.json", "w"))
+        def _write_restore(ok=True, ck=s8sha):
+            json.dump({"ok": ok, "ckpt_sha256": ck, "restore_check_sha256": WS.sha256_file("scripts/wan_restore_check.py")}, open(f"{D_}/restore.json", "w"))
+        def _run():
+            with _cl.redirect_stdout(_io.StringIO()):
+                rc_ = DC3.main(["--job", J9, "--root", R_, "--freeze", fz])
+            return rc_, json.load(open(f"{D_}/compare.json"))
+        _write_sidecars(); _write_restore()
+        rc_e, cj = _run()
+        check("det compare end to end: pinned, strict sidecars, restore PASS for S's ckpt_8.pt, update 9 equal, structure at 9 and 16, raw bytes equal "
+              "-> EXACT; S/ckpt_8.pt sha, both frozen reports at 9 and 16, dispatch recorded; no gate file",
+              rc_e == 0 and cj["reading"] == "EXACT" and cj["S_ckpt_8_sha256"] == s8sha and len(cj["frozen_checker_reports"]) == 4
+              and all(r.get("PASS") for r in cj["frozen_checker_reports"].values()) and cj["attention_dispatch"]["backends"] == ["flash"]
+              and cj["update9"]["ok"] and not any("gates" in f_ for f_ in os.listdir(td)), (cj.get("reading"), cj.get("why"), cj.get("sidecar_checks")))
+        _write_restore(ok=False); rc_r, cj = _run()
+        check("det F1 repro: restore record not PASS -> FAIL_RESTORE", rc_r == 1 and cj["reading"] == "FAIL_RESTORE", cj.get("reading"))
+        _write_restore(ck="0" * 64); rc_r, cj = _run()
+        check("det F1 repro: a restore PASS for ANOTHER file than S's ckpt_8.pt -> FAIL_RESTORE", cj["reading"] == "FAIL_RESTORE", cj.get("reading"))
+        _write_restore()
+        open(f"{td}/wan_ctest_detD2_{J9}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "OTHER", "lr": 1e-4 * 9 / 500}) + "\n")
+        rc_r, cj = _run()
+        check("det F1 repro: D2's update-9 batch hash differs -> FAIL_RESTORE", cj["reading"] == "FAIL_RESTORE" and not cj["update9"]["ok"], cj.get("reading"))
+        open(f"{td}/wan_ctest_detD2_{J9}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "b9", "lr": 1e-4 * 9 / 500}) + "\n")
+        _write_sidecars(deterministic_warn_only=True); rc_r, cj = _run()
+        check("det F3 repro: a leg ran with warn_only True -> INVALID", cj["reading"] == "INVALID", cj.get("reading"))
+        _write_sidecars()
+        open(fz, "w").write("```\n```\n"); rc_r, cj = _run()
+        check("det F3 repro: launcher / comparator / restore check not pinned -> INVALID", cj["reading"] == "INVALID" and not all(cj["pins"].values()), cj.get("reading"))
+        open(fz, "w").write("```\n" + "".join(f"{x}  {y}\n" for x, y in ((WS.sha256_file(f_), f_) for f_ in
+                                                                     ("scripts/train_wan_teacher.py", "scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_restore_check.py"))) + "```\n")
+        _torch.save(Kn, f"{td}/wan_ctest_detS_{J9}/ckpt_16.pt"); _torch.save(Kz, f"{td}/wan_ctest_detD1_{J9}/ckpt_16.pt"); _torch.save(Kz, f"{td}/wan_ctest_detD2_{J9}/ckpt_16.pt")
+        rc_r, cj = _run()
+        check("det F2 repro end to end: S differs from D1 / D2 only by a -0.0 at 16 -> RESTART_CHANGES (torch.equal would have said EXACT)",
+              cj["reading"] == "RESTART_CHANGES", (cj.get("reading"), cj.get("why")))
+        bad = _cp.deepcopy(K9); bad["gate_key"] = "ffff"
+        for k in ("S", "D1", "D2"):
+            _torch.save(bad, f"{td}/wan_ctest_det{k}_{J9}/ckpt_9.pt")
+        _torch.save(Kz, f"{td}/wan_ctest_detS_{J9}/ckpt_16.pt")
+        rc_r, cj = _run()
+        check("det F2 repro end to end: step-9 files under another gate key -> INVALID (structure at 9)", cj["reading"] == "INVALID"
+              and not cj["structure"]["9"]["explicit_ok"], (cj.get("reading"), cj.get("structure")))
 print(f"WAN_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

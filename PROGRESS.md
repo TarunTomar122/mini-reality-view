@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-28 23:32 UTC — Neon out of provider quota (~139 h); guard stand-in (claude-opus-5-5) takes the 23:30 verification + pin verdict
+- Neon's 23:30 run failed: "Individual quota reached … Resets in 139h33m" (~5.8 days). As on 28 Nov 07:30 and 20:30, a guard stand-in (claude-opus-5-5, labelled) verifies the rehearsal records and gives the pin verdict (council/review-20261128-2330-guard.md). Pins made on the stand-in's verdict are marked for re-presentation to Neon when its quota returns. Owner to be told: the roster's guard seat is a stand-in until ~4-5 Dec.
+
 ## 2026-11-28 23:30 UTC — all three rehearsals pass off-ledger on 1g; council 23:30 (Fable + Neon) running with the pin verification
 - wan-detdry 3757976 (replay rehearsal, 20 min, rc 0): record runs/dryrun/02eb249d….json ok (replaces the voided one; smoke now from the staged Wan).
 - wan-resdry 3757977 (resume-control rehearsal, first ever, 20 min, rc 0): record runs/dryrun/3d512ab3….json ok, GPU 'NVIDIA H200 MIG 1g.18gb'.

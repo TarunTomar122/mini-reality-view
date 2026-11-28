@@ -257,5 +257,48 @@ _sr = open("slurm/stage_rehearsal.sh").read()
 check("C7 amended: the stage rehearsal job uses scripts/wan_stage_verdict.py (mrv/wan_scratch.py, bound by the replay record, unchanged)",
       "$PY scripts/wan_stage_verdict.py --p1 $O/p1.json --p2 $O/p2.json --sample $O/mem_sample.json --out $O/verdict.json; RC=$?" in _sr
       and "-m mrv.wan_scratch rehearsal_verdict" not in _sr)
+# ---- Fable 20:30 (a''): billed replay forecast from records on disk
+_spr = _ilu.spec_from_file_location("wan_replay_forecast", "scripts/wan_replay_forecast.py"); RF = _ilu.module_from_spec(_spr); _spr.loader.exec_module(RF)
+with _tf.TemporaryDirectory() as td:
+    os.makedirs(f"{td}/reh"); json.dump({"mb_s": 50.0, "files": 600}, open(f"{td}/reh/p1.json", "w")); json.dump({"mb_s": 40.0, "files": 5}, open(f"{td}/reh/wan.json", "w"))
+    json.dump({"files": 0, "mb_s": None}, open(f"{td}/reh/p2.json", "w"))
+    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.7}}, open(f"{td}/timing.json", "w"))
+    for d, sus, e2e in (("ctlA1", [{"process_to_first_update_s": 2400.0, "stage_in_s": 1900.0, "stage_cold": True}], [2.8]),
+                        ("ctlA2", [{"process_to_first_update_s": 900.0, "stage_in_s": 0.0, "stage_cold": False}], [2.9]),
+                        ("resB", [{"process_to_first_update_s": 600.0, "stage_in_s": 0.0}, {"process_to_first_update_s": 100.0, "stage_in_s": 0.0}], [])):
+        os.makedirs(f"{td}/{d}")
+        open(f"{td}/{d}/log.jsonl", "w").write("".join("\n" + json.dumps({"startup": x}) + "\n" for x in sus) + "".join("\n" + json.dumps({"update": 16, "e2e_s": v}) + "\n" for v in e2e))
+    open(f"{td}/ctl.out", "w").write("== 10:00:00 A2\n== 10:20:00 restore\nRESTORE_CHECK PASS\n== 10:26:40 F1\n")
+    open(f"{td}/ledger.jsonl", "w").write("\n\n" + json.dumps({"job": "a", "kind": "alloc", "t0": 0.0, "t": 5.8195 * 3600, "beat_s": 60.0, "note": "end"}) + "\n\n")
+    base = ["--rate_records", f"{td}/reh/p1.json", f"{td}/reh/wan.json", f"{td}/reh/p2.json", "--timing", f"{td}/timing.json", "--runs", f"{td}/ctlA1", f"{td}/ctlA2", f"{td}/resB",
+            "--job_logs", f"{td}/ctl.out", "--dryrun_records", f"{td}/none*.json", "--stage_gb", "93.5", "--ledger", f"{td}/ledger.jsonl", "--out", f"{td}/rf.json"]
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc_ = RF.main(base)
+    rj = json.load(open(f"{td}/rf.json"))
+    # samples: rates 50, 40 (p2 skipped); starts 500 (timing), 500 (A1 cold: 2400 - 1900), 900, 600, 100; updates 2.7, 2.8, 2.9; restore 400
+    _h = lambda st, rate, sta, rs, up: round(1.15 * (93.5e9 / (rate * 1e6) + 4 * sta + rs + 34 * up + 120.0) / 3600, 3)
+    check("replay forecast: samples read from the records (rates 50 / 40, a p2 reuse record skipped; start-ups = process start - copy: 500, 500, 900, 600, 100; "
+          "per-update 2.7 / 2.8 / 2.9; restore 400 s from the job log; ledger 5.8195 with blank lines skipped)",
+          sorted(rj["samples"]["rates"]) == [40.0, 50.0] and sorted(rj["samples"]["starts"]) == [100.0, 500.0, 500.0, 600.0, 900.0]
+          and sorted(rj["samples"]["updates"]) == [2.7, 2.8, 2.9] and rj["samples"]["restores"] == [400] and abs(rj["ledger_h"] - 5.8195) < 1e-6, rj.get("samples"))
+    check("replay forecast: best / typical / worst = 1.15 x [stage at fastest / median / slowest rate + 4 x min / median / max start + restore + 34 updates "
+          "(fastest / slowest / max(slowest, 3.05)) + 120 s]",
+          rj["best"]["slice_h"] == _h(0, 50.0, 100.0, 400, 2.7) and rj["typical"]["slice_h"] == _h(0, 45.0, 500.0, 400, 2.9)
+          and rj["worst"]["slice_h"] == _h(0, 40.0, 900.0, 400, 3.05), (rj["best"]["slice_h"], rj["typical"]["slice_h"], rj["worst"]["slice_h"]))
+    check("replay forecast: typical above 1.0 (Astra's hard cap) -> NO-GO, exit 1, the three numbers printed", rc_ == 1 and rj["decision"] == "NO-GO"
+          and "REPLAY_FORECAST NO-GO best" in _o.getvalue() and "typical" in rj["why"][0], (rc_, rj["why"]))
+    with _cl.redirect_stdout(_io.StringIO()):
+        rc_ = RF.main(base[:-6] + ["--stage_gb", "10", "--ledger_h", "5.8195", "--out", f"{td}/rf2.json", "--runs", f"{td}/resB"])
+    r2 = json.load(open(f"{td}/rf2.json"))
+    check("replay forecast: small stage + short starts -> typical <= 1.0 and worst fits under 7.5 - ledger -> GO (exit 0), --time = 1.15 x worst + tests + 10 min",
+          rc_ == 0 and r2["decision"] == "GO" and r2["typical"]["slice_h"] <= 1.0 and r2["worst"]["slice_h"] <= r2["left_h"], (r2.get("typical"), r2.get("worst")))
+    f_ = RF.forecast({"rates": [50.0], "starts": [100.0], "updates": [2.7], "restores": [300.0], "stage_bytes": 10e9, "misc_s": 0.0, "tests_s": 0.0}, 7.4)
+    check("replay forecast repro: typical fits 1.0 but the worst does not fit under 7.5 - ledger (7.4) -> NO-GO", f_["decision"] == "NO-GO" and f_["typical"]["slice_h"] <= 1.0, f_)
+    f_ = RF.forecast({"rates": [5.0], "starts": [3000.0], "updates": [3.0], "restores": [600.0], "stage_bytes": 93.5e9, "misc_s": 0.0, "tests_s": 900.0}, 0.0)
+    check("replay forecast: the suggested --time never exceeds 1:40", f_["time_limit"] == "1:40:00" and f_["time_limit_capped"])
+    for k_ in ("rates", "starts", "updates", "restores", "stage_bytes"):
+        mm_ = {"rates": [50.0], "starts": [100.0], "updates": [2.7], "restores": [300.0], "stage_bytes": 10e9, "misc_s": 0.0, "tests_s": 0.0}
+        mm_[k_] = [] if k_ != "stage_bytes" else None
+        check(f"replay forecast repro: no measurement of {k_} -> NO-GO exit 3 (never a guess)", RF.forecast(mm_, 5.0)["exit"] == 3)
 print(f"WAN_TESTS_R2 FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

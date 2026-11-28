@@ -1,5 +1,11 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-28 23:30 UTC — all three rehearsals pass off-ledger on 1g; council 23:30 (Fable + Neon) running with the pin verification
+- wan-detdry 3757976 (replay rehearsal, 20 min, rc 0): record runs/dryrun/02eb249d….json ok (replaces the voided one; smoke now from the staged Wan).
+- wan-resdry 3757977 (resume-control rehearsal, first ever, 20 min, rc 0): record runs/dryrun/3d512ab3….json ok, GPU 'NVIDIA H200 MIG 1g.18gb'.
+- wan-s2dry 3757994 (S2 rehearsal after the 1e93477 fix, 4 min, rc 0): record runs/dryrun/9299fcfa….json ok, with the NOT_REHEARSED list (full-size batches / planes / lead-in 2, separate layout, batched rollouts at batch 16).
+- Council 23:30: Fable asked for Astra's 07:53 decision menu with costs; Neon asked to verify the records and give a PIN verdict per file (S1-gate set + S2 timing set). Pinning into council/FREEZE-s1.md follows Neon. Running: wan-cput 3757993, scratch-probe 3757643.
+
 ## 2026-11-28 23:20 UTC — S2 rehearsal 3757978 FAIL (one dry-run bug, fixed); CPU cycle PASS again; S1 rehearsals progressing
 - wan-s2dry 3757978 (off-ledger, 1g): every step reached its intended code. The 2-plane tiny case reserved 15.78 GB > 15.0 so it shrank to 1 plane + lead-in 1 (Fable's rule): peak 10.0 GB, cycle 4.22 s, losses finite, gradient isolation ok, student grads nonzero on rep 1. Clock check, OOM / error injection and the batched no-grad path behaved. Wall forecast as the real job runs it: GO (exit 0). FAILED check: the forecast step read the lead-in-1 record, but the forecast prices lead-in 0 / 2 only -> exit 3. Fix (1 of 3): the dry run now runs the forecast on the completed 2-plane lead-in-2 record when it shrinks (checked by hand on 3757978's file: batch 2 priced, exit 0). Resubmitted: wan-s2dry 3757994.
 - wan-s2cpu 3757975: CPU_CYCLE PASS on f70c98c's files (wan_dmd changed). wan-cput 3757974 cancelled (record would be stale after this fix; wan_tests.py had passed, 904 s) -> wan-cput 3757993.

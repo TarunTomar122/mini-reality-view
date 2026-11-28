@@ -40,9 +40,9 @@ Where the new **Wan 2.1 (1.3B)** pipeline stands right now:
   starts automatically right behind it.
 - **S2 / S3 (after S1):** make it causal (past-only KV cache) and fast (4 steps, then 2 steps + tiny decoder) for live use.
 
-![First motion from Wan 2.1 1.3B on three memorised training clips after 2,000 updates: model render from the six cameras (left) vs game answer key (right), 10 fps](docs/figs/wan_s1_overfit_clips.gif)
+![First motion from Wan 2.1 1.3B on four memorised training clips after 2,000 updates: model render from the six cameras (left) vs game answer key (right), 10 fps](docs/figs/wan_s1_overfit_clips.gif)
 
-*First motion from **Wan 2.1 (1.3B)** after 2,000 updates on three **memorised training clips** (wiring check only—not
+*First motion from **Wan 2.1 (1.3B)** after 2,000 updates on four **memorised training clips** (wiring check only—not
 unseen drives). Model render from the six cameras (left) vs game answer key (right), 10 fps. [Full-size MP4](docs/videos/wan_s1_overfit_clips.mp4) · [Still grid](docs/figs/s1_overfit_gate.jpg)*
 
 To pass S1/S2 it has to beat A on the same signed checks on unseen drives: car accuracy at least as good as A's, and

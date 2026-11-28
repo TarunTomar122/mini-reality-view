@@ -204,7 +204,10 @@ def make(out_dir, stage, manifest, ckpt, py=sys.executable):
     steps.append({"name": "recovery record: OOM / error / clean as injected, processors restored after each; ':nb' clean; separate SKIPPED_FOR_TIME",
                   "ok": fault_ok(fj, f"b2_lead{oom_li}_shared", "b2_lead0_shared", f"b2_lead{clean_li}_shared", "b2_lead0_shared_nb", "b2_lead0_separate")})
     step("forecast self-test (synthetic records, matching batch sizes, reading rule) -> 0", [py, "scripts/wan_s2_forecast.py", "--selftest"], (0,))
-    step("forecast on the tiny record (batch 2 vs its tick floor) -> 0 / 1 / 2", [py, "scripts/wan_s2_forecast.py", "--timing", f"{D}/tiny.json",
+    # the forecast prices lead-in 0 / 2 only; a shrunk tiny case runs lead-in 1, so the forecast arithmetic is exercised on the first
+    # (2-plane, lead-in 2) attempt, which completed before the shrink (rehearsal 3757978: exit 3 on the lead-in-1 record)
+    f_rec = f"{D}/tiny_2planes.json" if shrunk and os.path.exists(f"{D}/tiny_2planes.json") else f"{D}/tiny.json"
+    step("forecast on the tiny record (batch 2 vs its tick floor) -> 0 / 1 / 2", [py, "scripts/wan_s2_forecast.py", "--timing", f_rec,
                                                                                  "--out", f"{D}/forecast.json"], (0, 1, 2))
     fc = json.load(open(f"{D}/forecast.json")) if os.path.exists(f"{D}/forecast.json") else {}
     b2 = (fc.get("batches") or {}).get("2") or {}

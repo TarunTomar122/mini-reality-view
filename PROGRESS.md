@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-28 18:30 UTC — Astra unavailable until 29 Nov ~07:53 UTC (provider usage limit)
+- The 18:30 Astra review failed on the codex usage limit. Until Astra returns, the council is Fable (design / review, reviewer of record for sign-offs, as on 28 Nov 07:30) + Neon (guard / verifier); decisions that Astra signed earlier stay in force; anything Astra would have to sign is logged as "signed by Fable as reviewer of record (Astra unavailable)" and re-presented to Astra on return.
+
 ## 2026-11-28 18:19 UTC — resume control 3757463 VOID (tooling crash, NOT a restore result): the printed "FAIL_RESTORE" is a mislabel
 - A1 (17:09-17:46, incl. ~25 min staging) and A2 (17:46-18:04) completed; their step-8 / step-16 files and step8.sha256 exist (runs/wan_ctest_ctlA1_3757463, ctlA2_3757463). The restore check then CRASHED before comparing anything: it loaded Wan from the checkpoint's recorded staged path '/dev/shm/mrv_3757463/wan', which diffusers could not load ("not the path to a directory containing a config.json"). slurm/wan_resume_control.sh treated the nonzero exit as "restore not bitwise" and the verdict job (3757464) printed FAIL_RESTORE — WRONG: no restore comparison ran, no forks ran. Reading: INVALID (tooling).
 - Cost: 1 h 10 min of slice (S1 ledger now ~6.3 slice-h). Builder fixing: load Wan exactly as the trainer resolves it, a distinct exit for "could not run" vs "mismatch", INVALID instead of FAIL_RESTORE on a crash, and a reuse mode (verify A1 / A2 files against step8.sha256, then only restore + four forks, ~55 min). The deterministic-replay files get the same fix. Neon re-verifies, hashes re-pinned, then the reuse run.

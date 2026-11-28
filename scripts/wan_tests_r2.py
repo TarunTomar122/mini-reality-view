@@ -479,23 +479,20 @@ with _tf.TemporaryDirectory() as td:
         rc_ = S2W.main(["--rehearsal", f"{td}/dry.json", "--out", f"{td}/w.json"])
     wj = json.load(open(f"{td}/w.json"))
     check("S2 wall forecast: priced from the rehearsal's LAST row (rep 1, warm), stage-in 120 s + load 102 s, separate NOT rehearsed priced as shared + 60 s, "
-          "assumptions and the cumulative minutes printed; exit matches the 50-min cap",
+          "assumptions and the cumulative minutes printed (information); exit matches the 50-min cap on the FIRST configuration",
           wj["raw_s"]["stage_in_s"] == 120.0 and wj["raw_s"]["model_load_s"] == 102.0 and wj["per_layout"][0]["rehearsal_row"]["rep"] == 1
-          and wj["per_layout"][2]["priced_from"].startswith("shared") and "WAN_S2_WALL assumptions" in _o.getvalue() and "cumulative billed" in _o.getvalue()
-          and rc_ == (0 if wj["billed_min"] <= 50 else 2), (rc_, wj.get("billed_min")))
+          and wj["per_layout"][4]["layout"] == "separate" and wj["per_layout"][4]["priced_from"].startswith("shared") and "WAN_S2_WALL assumptions" in _o.getvalue()
+          and "cumulative billed" in _o.getvalue() and rc_ == (0 if wj["billed_min"] <= 50 else 2), (rc_, wj.get("billed_min")))
     with _cl.redirect_stdout(_io.StringIO()) as _o:
         rc_ = S2W.main(["--rehearsal", f"{td}/dry.json", "--cap_min", "1"])
-    check("S2 wall forecast: above the cap -> REFUSE exit 2 (unbilled), the longest fitting prefix printed", rc_ == 2 and "longest fitting prefix" in _o.getvalue())
+    check("S2 wall forecast: the first configuration above the cap -> REFUSE exit 2 (unbilled), named", rc_ == 2 and "FIRST configuration 16:2:shared" in _o.getvalue())
     json.dump({"tiny_timing": {**_tiny, "load": {}}, "stage_record": None}, open(f"{td}/old.json", "w"))
     with _cl.redirect_stdout(_io.StringIO()) as _o:
         rc_ = S2W.main(["--rehearsal", f"{td}/old.json"])
     check("S2 wall forecast repro: a record from the old timing script (no load measurement, no stage record) -> REFUSE exit 2, both named as missing",
           rc_ == 2 and "model load" in _o.getvalue() and "stage-in" in _o.getvalue(), _o.getvalue())
-    open(f"{td}/reh.out", "w").write("S2_CYCLE shared rep 0 {'cycle_s': 30.0, 'parts_s': {}}\nS2_CYCLE shared b2 lead2 rep 1 {'cycle_s': 20.0}\n")
-    open(f"{td}/tgt.out", "w").write("S2_CYCLE shared rep 0 {'cycle_s': 10.0}\nS2_CYCLE shared b2 lead2 rep 1 {'cycle_s': 4.0}\n")
-    sr, why_ = S2W.speed_ratio(f"{td}/reh.out", f"{td}/tgt.out", 3.0)
-    check("S2 wall forecast: a measured speed ratio from two logs of the same tiny workload (old and new S2_CYCLE formats), capped at the SM ratio 3",
-          sr == 3.0 and "capped" in why_ and S2W.speed_ratio(f"{td}/reh.out", f"{td}/none.out", 3.0)[0] is None, (sr, why_))
+    check("S2 wall forecast (Fable 22:30 item 1 / Neon W1): the speed-ratio route is GONE (no speed_ratio, no --speed_logs; speed fixed at 1.0)",
+          not hasattr(S2W, "speed_ratio") and "--speed_logs" not in open("scripts/wan_s2_wall_forecast.py").read() and wj["assumptions"]["speed_rehearsal_to_target"] == 1.0)
 # ---- CPU test record (the suite runs in its own CPU job, never inside the slice allocation)
 _spq = _ilu.spec_from_file_location("wan_test_record", "scripts/wan_test_record.py"); TRQ = _ilu.module_from_spec(_spq); _spq.loader.exec_module(TRQ)
 with _tf.TemporaryDirectory() as td:
@@ -559,8 +556,9 @@ check("S2 slurm (Neon S1): no test suite inside the allocation; instead the CPU 
       < _s2.index("$PY scripts/wan_s2_dryrun.py --check") < _s2.index("$PY scripts/wan_test_record.py check") < _s2.index("$PY scripts/wan_s2_wall_forecast.py")
       < _s2.index("$PY -m mrv.wan_scratch sweep") < _s2.index("free --min_gb 150") < _s2.index("mrv.wan_plan beat") and "CAP_MIN=50" in _s2
       and "--cap_min $CAP_MIN" in _s2)
-check("S2 slurm (Fable (a)4 / Neon M2): ONE timing process, decisive order 16:2:shared, 8:2:shared, 16:0:both, 8:0:both, converged settings, the staged Wan",
-      _s2.count("scripts/wan_s2_step_timing.py --ckpt") == 1 and "CONFIGS=${CONFIGS:-16:2:shared,8:2:shared,16:0:both,8:0:both}" in _s2
+check("S2 slurm (Fable 22:30 / Neon M2): ONE timing process, order 16:2:shared, 16:2:shared:nb (optional, after the decisive one), 8:2:shared, 16:0:shared, "
+      "then the separates (each with a shared twin), converged settings, the staged Wan",
+      _s2.count("scripts/wan_s2_step_timing.py --ckpt") == 1 and "CONFIGS=${CONFIGS:-16:2:shared,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate}" in _s2
       and '--configs "$CONFIGS"' in _s2 and "--planes 5 --substeps 1000,857,667,400 --t_commit 0 --stop_at_exit 1 --shared_exit 1" in _s2
       and "--critic_steps 5 --critic_fresh 1 --real_passes 1" in _s2 and "--wan $STAGE/wan" in _s2 and "CKPT=${CKPT:-runs/wan_ctest_overfit_3757187/ckpt.pt}" in _s2)
 check("S2 slurm (Neon M1c): no '|| echo' swallowing a failure; a failed timing process exits with its code, a forecast with no record exits 3",
@@ -594,9 +592,11 @@ for nm_, over in (("a fork's update-9 log record missing", {"forks9": {**_F9, "F
                   ("A1's step-8 file no longer matching step8.sha256", {"a1_8_sha": "9" * 64, "restore": {**_rst_ok, "ckpt_sha256": "9" * 64}})):
     lab_, ok_, why_ = ADJ.decide({**_FOK, **over})
     check(f"adjudicate2 repro (Neon item 3): {nm_} -> INVALID (never FAIL_RESTORE)", lab_ == "INVALID" and not ok_, (lab_, why_))
-check("adjudicate2: a restore that ran and MISMATCHED still reads FAIL_RESTORE; built from Lustre still fails G1",
+check("adjudicate2: a restore that ran and MISMATCHED still reads FAIL_RESTORE; built from Lustre still fails G1 (g1 itself) but the verdict is INVALID "
+      "(Fable 22:30 item 3 (iii): a check of another build tested nothing)",
       ADJ.decide({**_FOK, "restore": {**_rst_ok, "ok": False, "status": "MISMATCH"}})[0] == "FAIL_RESTORE"
-      and ADJ.decide({**_FOK, "restore": {**_rst_ok, "wan_source": "recipe repo id (offline HF cache)"}})[0] == "FAIL_RESTORE")
+      and not ADJ.g1({**_rst_ok, "wan_source": "recipe repo id (offline HF cache)"}, _S8, _S8, _RS)[0]
+      and ADJ.decide({**_FOK, "restore": {**_rst_ok, "wan_source": "recipe repo id (offline HF cache)"}})[0] == "INVALID")
 _inf = float("inf"); _nan = float("nan")
 check("adjudicate2 repro (Neon item 3 (2)): a NaN tensor (recomputed ratio inf vs a finite print) skips the cross-check, and the non-finite value reads "
       "FAIL_RESTORE through G3; equal finite ratios pass the cross-check, a disagreement fails it",
@@ -759,5 +759,245 @@ else:
         _r = _sp.run([sys.executable, "scripts/wan_s2_step_timing.py", "--tiny", "1", "--data", "real", "--device", "cpu", "--out", f"{td}/x.json"], capture_output=True, text=True,
                      env={**os.environ, "PYTHONPATH": os.getcwd()})
         check("S2 timing repro: --tiny 1 --data real (toy token widths) refuses", _r.returncode != 0 and "--data synthetic only" in (_r.stdout + _r.stderr))
+# ======================================================================== council 22:30 rulings (Fable 22:30 + Neon 22:30), one check per change
+# ---- A1 replay forecast: the save measurement (Neon 22:30 W2: always empty on the default inputs -> always exit 3)
+check("A1 replay forecast: the overfit run (logs every update, TEST mode) is in the default --runs; the trainer's save interval 500 / eval 100",
+      "runs/wan_ctest_overfit_3757187" in open("scripts/wan_replay_forecast.py").read() and RF.SAVE_EVERY == 500 and RF.EVAL_EVERY == 100)
+with _tf.TemporaryDirectory() as td:
+    _ups = []
+    for u in range(1, 2001):   # first update 40 s; eval after 100, 200 ... adds 6 s; the rolling save after 500 / 1000 / 1500 adds 20 s on top
+        e = 40.0 if u == 1 else (2.8 + (6.0 if (u - 1) % 100 == 0 else 0.0) + (20.0 if (u - 1) % 500 == 0 else 0.0))
+        _ups.append((u, round(e, 3)))
+    _log_run(f"{td}/overfit", [({"process_to_first_update_s": 2000.0, "stage_in_s": 1200.0, "stage_cold": True}, _ups)])
+    kx_, how_ = RF.known_save_stats(f"{td}/overfit")
+    check("A1 replay forecast: save extra read at the trainer's save points (updates 501 / 1001 / 1501) against the eval-only rows -> 20 s, never the "
+          "eval time (26 s) and never the 45 s first update", kx_ is not None and abs(kx_ - 20.0) < 1e-9 and "3 post-save rows" in how_, (kx_, how_))
+    check("A1 replay forecast: a 16-update run logged at 1 and 16 only has no save row -> None, said so", RF.known_save_stats(f"{td}/none")[0] is None)
+    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.74}, "save_s": 17.5}, open(f"{td}/timing.json", "w"))
+    json.dump({"mb_s": 50.0, "files": 600, "total_bytes": 97.6e9}, open(f"{td}/p1.json", "w"))
+    _rf = ["--rate_records", f"{td}/p1.json", "--job_logs", "--dryrun_records", "--restore_logs", "--restore_records", "--restore_s", "300",
+           "--stage_gb", "93.5", "--ledger_h", "5.8195", "--out", f"{td}/rf.json"]
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc_ = RF.main(_rf + ["--timing", f"{td}/timing.json", "--runs", f"{td}/overfit"])
+    rj = json.load(open(f"{td}/rf.json"))
+    check("A1 replay forecast: saves measured from the timing record's save_s (17.5, timed directly) AND the overfit's save points (20) -> a forecast "
+          "(exit 0 / 1, not 3), basis 'measured'", rc_ in (0, 1) and sorted(round(x, 6) for x in rj["samples"]["saves"]) == [17.5, 20.0]
+          and rj["saves_basis"] == "measured", (rc_, rj.get("samples", {}).get("saves"), rj.get("why")))
+    os.makedirs(f"{td}/ck"); open(f"{td}/ck/ckpt_8.pt", "wb").write(b"\0" * 2_000_000)
+    _log_run(f"{td}/ck", [({"process_to_first_update_s": 900.0, "stage_in_s": 0.0}, [(1, 30.0), (16, 3.0)])])
+    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.74}}, open(f"{td}/timing2.json", "w"))
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc_ = RF.main(_rf + ["--timing", f"{td}/timing2.json", "--runs", f"{td}/ck"])
+    rj = json.load(open(f"{td}/rf.json"))
+    check("A1 replay forecast: no save measured anywhere -> the documented FALLBACK (largest checkpoint 2 MB / the slowest stage rate 50 MB/s = 0.04 s), "
+          "printed as a fallback, never a silent exit 3", rc_ in (0, 1) and rj["saves_basis"] == "fallback_ckpt_size" and abs(rj["samples"]["saves"][0] - 0.04) < 1e-9
+          and "FALLBACK (not measured)" in _o.getvalue() and "NOTE: saves priced by the checkpoint-size FALLBACK" in _o.getvalue(), (rc_, rj.get("samples")))
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc_ = RF.main(_rf + ["--timing", f"{td}/timing2.json", "--runs", f"{td}/nothing"])
+    check("A1 replay forecast repro: nothing measurable and no checkpoint -> exit 3 WITH 'MISSING saves: searched ...' and the per-run detail printed",
+          rc_ == 3 and "REPLAY_FORECAST MISSING saves: searched" in _o.getvalue() and "MISSING-detail [saves]" in _o.getvalue(), _o.getvalue()[-400:])
+# ---- A2 replay dry run: the strict smoke loads Wan from the staged folder (Neon 21:30 S2)
+_spd2 = _ilu.spec_from_file_location("wan_det_dryrun2", "scripts/wan_det_dryrun.py"); DRY2 = _ilu.module_from_spec(_spd2); _spd2.loader.exec_module(DRY2)
+_drs2 = open("scripts/wan_det_dryrun.py").read()
+check("A2 replay dry run: the strict smoke passes --wan=<stage>/wan and a step requires the smoke record to name that folder (not Lustre / the HF cache); "
+      "the smoke model records which Wan it built", 'f"--wan={wan}"' in _drs2 and 'smj.get("wan") == wan' in _drs2
+      and '"wan": a.wan' in open("scripts/wan_det_smoke_model.py").read())
+with _tf.TemporaryDirectory() as td:
+    _old_run2, _env2 = DRY2.run, os.environ.get("MRV_SCRATCH_ROOT")
+    os.environ["MRV_SCRATCH_ROOT"] = os.path.realpath(td) + "/root"; os.makedirs(os.environ["MRV_SCRATCH_ROOT"])
+    _seen = {}
+    def _fr2(cmd, env_extra=None):
+        if "scripts/wan_det_launch.py" in cmd:
+            _seen["smoke"] = cmd
+            wan_ = next(x.split("=", 1)[1] for x in cmd if x.startswith("--wan="))
+            json.dump({"ok": True, "wan": wan_}, open(cmd[cmd.index("--out") + 1], "w"))
+            json.dump({"refused_op": None, "attention_dispatch": {}}, open(cmd[cmd.index("--sidecar") + 1], "w"))
+        return 0, "", 0.0
+    try:
+        DRY2.run = _fr2
+        with _cl.redirect_stdout(_io.StringIO()):
+            DRY2.make(f"{td}/dry", f"{td}/none.pt", f"{td}/none.sha", stage=os.environ["MRV_SCRATCH_ROOT"] + "/mrv_stage_1")
+        rec_ = json.load(open(DRY2.record_path(f"{td}/dry")))
+        st_ = next(x for x in rec_["steps"] if x["name"].startswith("strict smoke built Wan from the staged"))
+        check("A2 replay dry run (fake runner): the smoke command carries --wan=<stage>/wan and the staged-source step passes on it",
+              f"--wan={os.environ['MRV_SCRATCH_ROOT']}/mrv_stage_1/wan" in _seen.get("smoke", []) and st_["ok"], (st_, _seen.get("smoke")))
+    finally:
+        DRY2.run = _old_run2
+        if _env2 is None:
+            os.environ.pop("MRV_SCRATCH_ROOT", None)
+        else:
+            os.environ["MRV_SCRATCH_ROOT"] = _env2
+# ---- A3 adjudicator (Fable 22:30 item 3 (i)-(iii))
+lab_, ok_, why_ = ADJ.decide({**_FOK, "restore": {**_rst_ok, "wan_source": "recipe repo id (offline HF cache)"}})
+check("A3 adjudicator (iii): a restore NOT built from the staged folder -> INVALID (never FAIL_RESTORE), cause named", lab_ == "INVALID" and not ok_
+      and "not the job's staged scratch folder" in " ".join(why_), (lab_, why_))
+_chg = {**_FOK, "a1_8_sha": "9" * 64, "restore": {**_rst_ok, "ckpt_sha256": "9" * 64}, "copies": {f: "9" * 64 for f in ADJ.FORKS}}
+lab_, ok_, why_ = ADJ.decide(_chg)
+check("A3 adjudicator (ii): A1's step-8 file changed on disk -> INVALID with an INCIDENT line first; forks copied from the changed file VOID and refused",
+      lab_ == "INVALID" and why_[0].startswith("INCIDENT") and any("VOID" in w for w in why_) and ADJ.void_forks(_chg) == list(ADJ.FORKS), (lab_, why_))
+_vf = {**_FOK, "copies": {**{f: _S8 for f in ADJ.FORKS}, "F3": "7" * 64}}
+check("A3 adjudicator (ii): one fork's copy is not the 3757463 reference line -> that fork VOID, INVALID (no incident when A1's file is unchanged)",
+      ADJ.decide(_vf)[0] == "INVALID" and ADJ.void_forks(_vf) == ["F3"] and not ADJ.incident(_vf), ADJ.decide(_vf))
+check("A3 adjudicator (ii): the tool never writes step8.sha256 (the reference line stays as job 3757463 wrote it)",
+      "step8.sha256\", \"w\"" not in open("scripts/wan_resume_adjudicate2.py").read() and "step8.sha256', 'w'" not in open("scripts/wan_resume_adjudicate2.py").read())
+with _tf.TemporaryDirectory() as td:
+    _fz2 = f"{td}/FREEZE.md"; open(_fz2, "w").write(f"```\n{WS.sha256_file('scripts/wan_resume_adjudicate2.py')}  scripts/wan_resume_adjudicate2.py\n```\n")
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc_ = ADJ.main(["--control_job", "9", "--replay_job", "8", "--freeze", _fz2, "--gates", f"{td}/g.jsonl", "--out", f"{td}/a.json"],
+                       gather_fn=lambda a: dict(_chg))
+    o_ = _o.getvalue(); aj_ = json.load(open(f"{td}/a.json"))
+    check("A3 adjudicator (i): the INVALID cause is printed FIRST (INVALID_CAUSE lines before the label line), the incident and void forks are in the "
+          "evidence file, nothing appended, exit 1", rc_ == 1 and o_.startswith("RESUME_ADJUDICATE INVALID_CAUSE INCIDENT") and o_.index("INVALID_CAUSE")
+          < o_.index("RESUME_ADJUDICATE INVALID (nothing appended)") and aj_["incident"] and aj_["void_forks"] == list(ADJ.FORKS)
+          and not os.path.exists(f"{td}/g.jsonl"), o_[:300])
+# ---- A4 pin helper
+_spp = _ilu.spec_from_file_location("wan_pin", "scripts/wan_pin.py"); PIN = _ilu.module_from_spec(_spp); _spp.loader.exec_module(PIN)
+with _tf.TemporaryDirectory() as td:
+    _fz3 = f"{td}/F.md"
+    open(_fz3, "w").write(f"```\n{WS.sha256_file('scripts/wan_fork_copy.py')}  scripts/wan_fork_copy.py\n{'0' * 64}  scripts/wan_det_launch.py\n```\n")
+    _b = open(_fz3, "rb").read()
+    L_ = PIN.freeze_lines(_fz3)
+    check("A4 pin helper: FREEZE lines parsed; a listed sha -> PINNED, a listed path with another sha -> STALE, not listed -> UNPINNED",
+          PIN.state("scripts/wan_fork_copy.py", L_)[1] == "PINNED" and PIN.state("scripts/wan_det_launch.py", L_)[1] == "STALE"
+          and PIN.state("scripts/wan_det_compare.py", L_)[1] == "UNPINNED")
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc_ = PIN.main(["--set", "s1gate", "--freeze", _fz3])
+    _s1 = PIN.named("s1gate")
+    check("A4 pin helper: --set s1gate = every file the replay / control pin loops and dry-run HELPERS and the adjudicator's INPUTS check; full sha lines "
+          "printed; exit 1 while any is unpinned; the FREEZE file is never written",
+          rc_ == 1 and {"slurm/wan_det_resume.sh", "scripts/wan_det_dryrun.py", "scripts/wan_det_smoke_model.py", "slurm/wan_resume_control.sh",
+                        "scripts/wan_resume_dryrun.py", "mrv/wan_hw.py", "scripts/wan_resume_adjudicate2.py", "scripts/wan_resume_check.py", "scripts/wan_tests.py",
+                        "scripts/wan_det_launch.py", "scripts/wan_det_compare.py", "scripts/wan_restore_check2.py", "mrv/wan_resume_ctl.py"} <= set(_s1)
+          and len(_s1) == len(set(_s1)) and f"{WS.sha256_file('scripts/wan_fork_copy.py')}  scripts/wan_fork_copy.py    # PINNED" in _o.getvalue()
+          and open(_fz3, "rb").read() == _b, (rc_, sorted(_s1)))
+# ---- B1 S2 gate: first configuration at speed 1.0; in-job clock check; SKIPPED_FOR_TIME is a result
+check("B1 S2 timing: clock_ok = elapsed + 1.15 x priced x measured / priced so far <= deadline (ratio 1 before any layout; no price -> not started)",
+      S2T.clock_ok(600.0, 1000.0, [], 3240.0) == (True, 600.0 + 1150.0, 1.0) and S2T.clock_ok(600.0, 1000.0, [(1200.0, 500.0)], 3240.0)[0] is False
+      and abs(S2T.clock_ok(600.0, 1000.0, [(250.0, 500.0)], 3240.0)[1] - (600.0 + 575.0)) < 1e-9 and S2T.clock_ok(0.0, None, [], 3240.0)[0] is False)
+check("B1 S2 timing: SKIPPED_FOR_TIME is a result, never a failure (exit 0)", not S2T.layout_failed({"status": "SKIPPED_FOR_TIME"}))
+_s2n = open("slurm/wan_s2_timing.sh").read()
+check("B1 S2 slurm: no SPEED_LOGS; the wall forecast gets --warm_windows; the timing process gets --budget <the job's wall_forecast.json> and "
+      "--deadline_min 54", "SPEED_LOGS" not in _s2n and "--warm_windows $WARM_WINDOWS" in _s2n and "--budget $O/wall_forecast.json --deadline_min $DEADLINE_MIN" in _s2n
+      and "DEADLINE_MIN=54" in _s2n and "WARM=${WARM:-0}; WARM_WINDOWS=${WARM_WINDOWS:-1}" in _s2n)
+_wtiny = {"planes": 2, "substeps": [1000, 400], "stop_at_exit": True, "real_passes": 1, "critic_steps": 1, "micro": 1, "load": {"import_s": 12.0, "build_s": 90.0},
+          "configs": [{"name": "b2_lead2_shared", "global_batch": 2, "lead_in": 2, "modes": {"shared": {"rows": [{"rep": 1, "parts_s": {p_: 0.5 for p_ in S2W.PARTS}}],
+                                                                                                        "setup_s": 2.0, "warmup_s": 3.0}}}]}
+_wr = S2W.forecast({"tiny": _wtiny, "stage": {"wall_s": 120.0}}, S2W.parse_configs("16:2:shared,8:2:shared"), {"planes": 5, "S": 4, "stop_at_exit": True,
+                   "real_passes": 1, "critic_steps": 5, "micro": 1}, 2, 0, 50.0)
+check("B1 S2 wall forecast: billed = 1.15 x (stage + load + the FIRST configuration only + forecast + misc); the second is priced for the clock check only",
+      abs(_wr["billed_min"] - round(1.15 * (120.0 + 102.0 + _wr["per_config"][0]["config_s"] + 15.0 + 60.0) / 60, 1)) < 1e-9 and len(_wr["per_layout"]) == 2
+      and _wr["first_config"] == "16:2:shared" and _wr["whole_list_billed_min_info"] > _wr["billed_min"], _wr.get("billed_min"))
+# ---- B2 one-window warm-up, exits logged, counted work
+_lay0 = _wr["per_layout"][0]
+check("B2 S2 wall forecast: warm-up = ONE window (cycle / ACC) + the rehearsal's own warm-up seconds, no full warm cycle",
+      abs(_lay0["warmup_s"] - round(_lay0["cycle_real_s"] / 16 + 3.0, 1)) <= 0.11 and _lay0["cycles"] == 2, _lay0)
+check("B2 counted rollout work: lead-in 1, 2 scored planes, S 2, stop at exit, exits [0, 0] / [1, 1] at rho 0 -> 2+1 + (1+1)x2 = 7 and 2+1 + (2+1)x2 = 9; "
+      "the timing helper and the forecast use the same weights", S2T.counted_rollout_work([[0, 0]], 1, 2, True, 0.0) == 7.0
+      and S2T.counted_rollout_work([[1, 1]], 1, 2, True, 0.0) == 9.0 and S2T.counted_rollout_work([[0, 1]], 1, 2, False, 0.0) == S2W.rollout_work(1, 2, 2, False, 0.0)
+      and abs(S2T.counted_rollout_work([[0, 0], [1, 1]], 2, 2, True) - (S2W.rollout_work(2, 2, 2, True) * 2)) < 1e-9)
+check("B2 attention weight 0.05 and margin 1.15 unchanged (signed)", S2W.RHO == 0.05 and S2W.MARGIN == 1.15)
+# ---- B3 S2 forecast: layouts compared like with like (Neon 22:30 M1)
+_mk3 = lambda b, li, modes: {"global_batch": b, "lead_in": li, "modes": {m: {"per_generator_update": {"cycle_s": c}} for m, c in modes.items()}}
+_f3 = S2F.forecast({16: {"lead0": _mk3(16, 0, {"separate": 100.0}), "lead2": _mk3(16, 2, {"shared": 140.0})}})["batches"][16]
+_f4 = S2F.forecast({16: {"lead0": _mk3(16, 0, {"shared": 100.0, "separate": 104.0}), "lead2": _mk3(16, 2, {"shared": 140.0, "separate": 200.0})}})["batches"][16]
+check("B3 S2 forecast: shared at lead-in 2 vs separate at lead-in 0 -> not compared (None); both at both lead-ins -> compared at lead-in 2 (140 vs 200: differ)",
+      _f3["layouts_equal_within_10pct"] is None and _f4["layouts_equal_within_10pct"] is False and _f4["layouts_equal_basis"].startswith("lead-in 2"), (_f3, _f4))
+_rr3 = S2F.recs_from_timing({"configs": [{"name": "b16_lead2_shared", **_mk3(16, 2, {"shared": 140.0})}, {"name": "b16_lead2_shared_nb", **_mk3(16, 2, {"shared_nb": 90.0})}]})
+check("B3/B5 S2 forecast: a batched-no-grad configuration is a separate layout ('shared_nb'), never merged into the plan's 'shared' price",
+      _rr3[16]["lead2"]["modes"]["shared"]["per_generator_update"]["cycle_s"] == 140.0 and "shared_nb" in _rr3[16]["lead2"]["modes"])
+# ---- B4 rehearsal hardware: the nvidia-smi fallback never passes a multi-MIG listing as 1g (Neon 22:30 M2)
+_L3 = "GPU 0: NVIDIA H200 (UUID: GPU-aa)\n  MIG 3g.71gb     Device  0: (UUID: MIG-33)\n  MIG 1g.18gb     Device  1: (UUID: MIG-11)\n"
+check("B4 hardware: a multi-MIG listing with no single-UUID CUDA_VISIBLE_DEVICES -> no name -> refused; resolved through CUDA_VISIBLE_DEVICES to the slice "
+      "this process sees (3g refused, 1g allowed); one listed slice still works; two whole GPUs -> refused",
+      HW.gpu_class(HW.pick_smi(_L3, None)[0]) not in HW.ALLOWED and HW.gpu_class(HW.pick_smi(_L3, "0")[0]) not in HW.ALLOWED
+      and HW.gpu_class(HW.pick_smi(_L3, "MIG-33")[0]) == "h200_3g" and HW.gpu_class(HW.pick_smi(_L3, "MIG-11")[0]) == "h200_1g"
+      and HW.gpu_class(HW.pick_smi("GPU 0: NVIDIA H200 (UUID: GPU-aa)\n  MIG 1g.18gb Device 0: (UUID: MIG-11)\n")[0]) == "h200_1g"
+      and HW.pick_smi("GPU 0: NVIDIA RTX A6000 (UUID: GPU-b)\nGPU 1: NVIDIA H200 (UUID: GPU-c)\n")[0] == "")
+check("B4 hardware: the torch path refuses when more than one CUDA device is visible", "torch.cuda.device_count()" in open("mrv/wan_hw.py").read()
+      and "CUDA devices visible; refused" in open("mrv/wan_hw.py").read())
+# ---- B5 batched gradient-free rollouts (flag, default OFF)
+check("B5 S2 timing: --batch_nograd_rollouts defaults OFF, ':nb' parses per configuration, keys 'shared_nb' / '16:2:shared:nb'",
+      "--batch_nograd_rollouts\", type=int, default=0" in open("scripts/wan_s2_step_timing.py").read()
+      and S2T.parse_configs("16:2:shared,16:2:shared:nb", with_nb=True) == [(16, 2, "shared", False), (16, 2, "shared", True)]
+      and _raises(lambda: S2T.parse_configs("16:2:shared:xx")) and S2T.mode_key("shared", True) == "shared_nb" and S2T.config_key(16, 2, "shared", True) == "16:2:shared:nb")
+# ---- B6 1g memory: shrink the tiny case first (Fable 22:30 (a)4)
+check("B6 S2 dry run: OOM or > 15 GB reserved in the tiny case -> shrink (1 scored plane + lead-in 1), listed NOT_REHEARSED; a clean 14 GB case is kept",
+      S2D.needs_shrink({"configs": [{"name": "b2_lead2_shared", "modes": {"shared": {"oom": "x"}}}]})[0]
+      and S2D.needs_shrink({"configs": [{"name": "b2_lead2_shared", "modes": {"shared": {"overall_reserved_gb": 15.73}}}]})[0]
+      and not S2D.needs_shrink({"configs": [{"name": "b2_lead2_shared", "modes": {"shared": {"overall_reserved_gb": 14.0}}}]})[0]
+      and S2D.SHRINK_GB == 15.0 and "2 scored planes + lead-in 2 at tiny size" in open("scripts/wan_s2_dryrun.py").read()
+      and 'f"2:1:{roles}"' in open("scripts/wan_s2_dryrun.py").read() and "planes=1" in open("scripts/wan_s2_dryrun.py").read())
+check("B6 S2 dry run: the rehearsal's wall-forecast command and tiny timing use the real job's warm-up (one window) and the new configuration list",
+      S2D.REAL_CONFIGS == S2W.DEFAULT_CONFIGS and '"--warm_windows", "1"' in open("scripts/wan_s2_dryrun.py").read())
+if _torch is None:
+    print("SKIP 22:30 tiny runs (torch unavailable here)")
+else:
+    _T2 = [sys.executable, "scripts/wan_s2_step_timing.py", "--tiny", "1", "--device", "cpu", "--dtype", "fp32", "--shared_exit", "1", "--stop_at_exit", "1",
+           "--critic_steps", "2", "--reps", "2", "--warm", "0", "--warm_windows", "1", "--planes", "2", "--substeps", "1000,400", "--nograd_chunk", "2"]
+    _env2 = {**os.environ, "PYTHONPATH": os.getcwd()}
+    with _tf.TemporaryDirectory() as td:
+        json.dump({"per_layout": [{"config": "2:2:shared", "layout": "shared", "layout_s": 1.0}, {"config": "4:2:shared:nb", "layout": "shared", "layout_s": 1.0},
+                                  {"config": "2:0:separate", "layout": "separate", "layout_s": 1e9}]}, open(f"{td}/b.json", "w"))
+        _r = _sp.run(_T2 + ["--configs", "2:2:shared,4:2:shared:nb,2:0:separate", "--budget", f"{td}/b.json", "--out", f"{td}/t.json"], capture_output=True, text=True, env=_env2)
+        tj = json.load(open(f"{td}/t.json")) if os.path.exists(f"{td}/t.json") else {}
+        md = {f"{c['name']}/{m}": v for c in tj.get("configs", []) for m, v in c["modes"].items()}
+        r0 = (md.get("b2_lead2_shared/shared") or {}).get("rows") or [{}]
+        check("B1/B2/B5 S2 timing (tiny, CPU): the separate layout priced past the deadline is SKIPPED_FOR_TIME (exit 0, listed, not failed); the ':nb' "
+              "configuration runs isolated under 'shared_nb'; one warm-up window recorded; every row logs its exits and counted work",
+              _r.returncode == 0 and md.get("b2_lead0_separate/separate", {}).get("status") == "SKIPPED_FOR_TIME" and tj.get("skipped_for_time") == ["b2_lead0_separate/separate"]
+              and tj.get("failed_layouts") == [] and md.get("b4_lead2_shared_nb/shared_nb", {}).get("gradient_isolation_ok") is True
+              and isinstance(md["b2_lead2_shared/shared"].get("warmup_s"), float) and len(r0[0]["exits_drawn"]["student"]) == 2
+              and len(r0[0]["exits_drawn"]["critic"]) == 4 and r0[0]["counted_rollout_work"]["critic_rollout_nograd"] > 0
+              and len(md["b4_lead2_shared_nb/shared_nb"]["rows"][0]["exits_drawn"]["critic"]) == 8, (_r.returncode, _r.stderr[-300:], list(md)))
+        _spd1 = _ilu.spec_from_file_location("wan_s2_dryrun1", "scripts/wan_s2_dryrun.py"); _D1 = _ilu.module_from_spec(_spd1); _spd1.loader.exec_module(_D1)
+        json.dump({"per_layout": [{"config": c_, "layout": "shared", "layout_s": 1.0} for c_ in ("2:1:shared", "2:0:shared", "2:2:shared", "2:0:shared:nb")]
+                   + [{"config": "2:0:separate", "layout": "separate", "layout_s": 1e9}]}, open(f"{td}/fb.json", "w"))
+        _r = _sp.run(_T2 + ["--configs", "2:1:shared,2:0:shared,2:2:shared,2:0:shared:nb,2:0:separate", "--fault_inject",
+                            "oom:b2_lead1_shared/shared;error:b2_lead0_shared/shared", "--budget", f"{td}/fb.json", "--deadline_min", "100000", "--out", f"{td}/f.json"],
+                     capture_output=True, text=True, env=_env2)
+        fj = json.load(open(f"{td}/f.json")) if os.path.exists(f"{td}/f.json") else {}
+        check("B6 S2 dry run's recovery run (tiny, CPU): injected OOM / error recorded, the clean, ':nb' and SKIPPED_FOR_TIME layouts as the rehearsal expects "
+              "(fault_ok with nb + skip), exit 4", _r.returncode == 4 and _D1.fault_ok(fj, nb="b2_lead0_shared_nb", skip="b2_lead0_separate"),
+              (_r.returncode, fj.get("failed_layouts"), fj.get("skipped_for_time")))
+    # B5: the batched no-grad rollout gives the per-call rollout's samples (B = 1: bitwise; per-row exits never shared across groups)
+    from diffusers import WanTransformer3DModel as _WT
+    from mrv import wan_cond as _WC, wan_causal as _WK, wan_dmd as _DMD, wan_s2data as _SD
+    _torch.manual_seed(0)
+    _tf_m = _WT(patch_size=(1, 2, 2), num_attention_heads=2, attention_head_dim=12, in_channels=16, out_channels=16, text_dim=_WC.TEXT_DIM, freq_dim=32,
+                ffn_dim=48, num_layers=3, cross_attn_norm=True, qk_norm="rms_norm_across_heads", rope_max_seq_len=64)
+    _m = _WC.WanCond(_tf_m, tok_ticks="last", use_tokens=True, prompt=None); _m.proj = _WC.TokenProjector(1, d_tok=8, d=16, d_out=_WC.TEXT_DIM, n_views=2)
+    _m.eval(); _cw = _WK.CausalWan(_m)
+    try:
+        _sp5 = _DMD.Spec([1000, 667, 400], 0.0, True, True, 1, 2, 1.0, 1, 0.02, 0.98, 2.0, _torch.float32, "cpu")
+        _data = _SD.Synthetic(3, 8, 8, 1, 2, 3, 8, use_tokens=True)
+        _inp = _data.batch(1, _torch.Generator().manual_seed(1), "cpu", 3)[0]
+        import random as _rnd
+        _e1, _e2 = [], []
+        with _torch.no_grad():
+            _a = _DMD.rollout(_cw, _inp, _sp5, _torch.Generator().manual_seed(5), _rnd.Random(9), False, "cpu", _e1)
+            _b = _DMD.rollout_nograd_rows(_cw, _inp, _sp5, _torch.Generator().manual_seed(5), _rnd.Random(9), "cpu", 1, _e2)
+        check("B5 batched no-grad rollout: one window -> bitwise the per-call rollout's output and the same exits drawn", _torch.equal(_a, _b) and _e1 == _e2, (_e1, _e2))
+        _inp2 = _data.batch(4, _torch.Generator().manual_seed(2), "cpu", 3)[0]
+        _e3 = []
+        with _torch.no_grad():
+            _c = _DMD.rollout_nograd_rows(_cw, _inp2, _sp5, _torch.Generator().manual_seed(5), _rnd.Random(3), "cpu", 1, _e3)
+        _ok_rows = True
+        for q in range(4):   # each row = the per-call rollout of that window with its own exit (re-run row q alone with the same noise / exit)
+            g_ = _torch.Generator().manual_seed(5); zs = [_torch.randn(4, 16, 1, 8, 8, generator=g_) for _ in range(3)]
+            class _R1:
+                def randrange(self, n, _e=_e3[q][0]):
+                    return _e
+            g1 = _torch.Generator(); _orig_randn = _torch.randn; it = iter(zs)
+            _torch.randn = lambda *s, generator=None, **k: next(it)[q:q + 1]
+            try:
+                with _torch.no_grad():
+                    one = _DMD.rollout(_cw, tuple(None if x is None else x[q:q + 1] for x in _inp2), _sp5, g1, _R1(), False, "cpu")
+            finally:
+                _torch.randn = _orig_randn
+            _ok_rows = _ok_rows and _torch.allclose(one, _c[q:q + 1], atol=1e-5)
+        check("B5 batched no-grad rollout: 4 windows, each with its OWN exit, each row equals the per-call rollout of that window (same noise, same exit)",
+              _ok_rows and len(_e3) == 4, _e3)
+    finally:
+        _cw.uninstall()
 print(f"WAN_TESTS_R2 FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

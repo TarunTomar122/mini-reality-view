@@ -3,7 +3,9 @@
 #SBATCH --signal=B:USR1@120
 export MRV_ALLOC_T0=$(date +%s.%N)
 # ===== HARD CAP: 1.0 slice-h = the --time=1:00:00 above (Neon 21:30: now enforced by Slurm, and re-checked at start: a command-line
-# ===== --time above 1:00:00 is refused unbilled). The billed part must FORECAST <= 50 min (Fable 21:30 (a)4) or the job refuses unbilled.
+# ===== --time above 1:00:00 is refused unbilled). GATE (Fable 22:30 item 1): the FIRST configuration (16:2:shared) priced at speed 1.0
+# ===== from the rehearsal record must be <= 50 min billed, else the job refuses unbilled; no speed ratio. Every later layout reads the
+# ===== job's own clock first (elapsed + 1.15 x its priced time x measured / priced so far <= 54 min) else SKIPPED_FOR_TIME (a result).
 # S2 full-cycle timing in an idle slice (council/review-20261128-1730-astra.md, -1730-fable.md, -1630-swap-*.md; Fable-approved). The
 # cycle now runs the REAL S2 losses (mrv/wan_dmd.py: DMD generator, flow-matching critic) on REAL S1 windows (--data real: 2 train
 # drives read from Lustre, every opened file hashed against $MANIFEST, pre-assembled before timing); Astra 17:30's precondition also
@@ -13,8 +15,11 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 # explicitly: 5 scored planes, 4 substeps (1.0 / 0.857 / 0.667 / 0.4), ONE exit per window shared by its planes, stop at the exit,
 # clean cache commit (t 0), 5 FRESH critic updates per generator update, real-score guidance 1.0 (one cond forward), hybrid inputs.
 # ONE Python process (Wan built once; Neon S1 / Fable (a)4), configurations in decisive order, the JSON rewritten after every layout:
-#   CONFIGS (default) 16:2:shared, 8:2:shared, 16:0:both, 8:0:both   (global_batch:lead_in:roles; lead-in 2 = council 16:39 Q4 mean
-#   from update 250; batch 8 gets its lead-in price too: Neon M2)
+#   CONFIGS (default) 16:2:shared, 16:2:shared:nb, 8:2:shared, 16:0:shared, 16:0:separate, 8:2:separate  (global_batch:lead_in:roles[:nb];
+#   lead-in 2 = council 16:39 Q4 mean from update 250; the decisive 16:2:shared first; ':nb' = the OPTIONAL batched gradient-free critic
+#   rollouts (Fable 22:30 (c)1; same samples / loss; the plan's method stays the default) right after the decisive one; the separate
+#   layouts LAST (they decide nothing about the price; each has a shared twin at the same batch + lead-in: Neon M1). Warm-up = ONE
+#   window per layout (WARM_WINDOWS=1, Fable 22:30), then REPS=2 timed cycles; every row logs the exits it drew.
 # then scripts/wan_s2_forecast.py (reading rule fixed before any number: +-10 % UNRESOLVED, overhead 1.5 h, no lead-in price never
 # PASS) -> forecast.json. Per part: seconds per generator update + peak allocated / reserved GB (scripts/wan_s2_step_timing.py).
 # Before the heartbeat (all unbilled, exit 2): the time-limit check; the dry-run record (Fable 18:30 rule: runs/dryrun/<sha256 of this
@@ -22,7 +27,7 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 # the current files (runs/tests/<key>.json from slurm/wan_cpu_tests.sh: the suites never run inside this allocation); the wall
 # forecast from the rehearsal record (scripts/wan_s2_wall_forecast.py: stage-in + model load + scaled cycles, assumptions printed;
 # > 50 min or not computable -> refuse); sweep, exists, >= 150 GB free.
-# Exit: 0 = every configuration ran (OOM layouts are results); 2 = refused unbilled; 3 = staging failed or the forecast had no usable
+# Exit: 0 = every configuration ran or was SKIPPED_FOR_TIME (OOM / skipped layouts are results); 2 = refused unbilled; 3 = staging failed or the forecast had no usable
 # record; 4 = a layout errored / failed its gradient check (timing exit 4); 143 = stopped at the time limit (finished layouts kept).
 # Stage (council/shm-r1-fable.md C1-C5, mrv.wan_scratch): only the Wan folder (the 2 data drives are read + hashed in place), staged to
 # /disk/scratch/$USER/mrv_stage_<job> with the frozen staging code; exact cleanup; folder + receipt printed after every process.
@@ -31,7 +36,6 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 #   (on a 1g slice the "separate" layout is listed NOT_REHEARSED (rule (ii)); on an A6000 both layouts run)
 # CPU tests first (no GPU):   sbatch --cpus-per-task=4 --mem=32G -J wan-cput -o logs2/%x-%j.out slurm/wan_cpu_tests.sh
 # Real run (S2 ledger):       sbatch -w saxa --gres=gpu:h200_3g.71gb:1 --cpus-per-task=8 --mem=64G -J wan-s2t -o logs2/%x-%j.out slurm/wan_s2_timing.sh
-#   optional SPEED_LOGS="<rehearsal log> <3g log of the same tiny workload>" gives the wall forecast a measured speed ratio
 cd $HOME/mini-reality-view
 export PYTHONUNBUFFERED=1 PYTHONPATH=$PWD HF_HOME=$PWD/hf HF_HUB_OFFLINE=1 TMPDIR=$PWD/tmp
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MALLOC_ARENA_MAX=2
@@ -39,7 +43,8 @@ mkdir -p $TMPDIR logs2
 PY=.venv/bin/python; J=${SLURM_JOB_ID:-manual}; LEDGER=runs/wan_s2_ledger.jsonl
 MANIFEST=${MANIFEST:-data/wan_manifest_v1.json}; CKPT=${CKPT:-runs/wan_ctest_overfit_3757187/ckpt.pt}
 REHEARSAL=${REHEARSAL:-0}
-CONFIGS=${CONFIGS:-16:2:shared,8:2:shared,16:0:both,8:0:both}; REPS=${REPS:-2}; WARM=${WARM:-1}; SPEED_LOGS=${SPEED_LOGS:-}
+CONFIGS=${CONFIGS:-16:2:shared,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate}; REPS=${REPS:-2}; WARM=${WARM:-0}; WARM_WINDOWS=${WARM_WINDOWS:-1}
+DEADLINE_MIN=54   # later layouts must be priced to end by here (6 min kept for the forecast + cleanup)
 CAP_MIN=50
 STAGE=$($PY -m mrv.wan_scratch path $J)   # C1
 O=runs/wan_s2_timing_$J
@@ -63,9 +68,9 @@ $PY scripts/wan_s2_dryrun.py --check || { echo "S2_TIMING refused (unbilled): no
 $PY scripts/wan_test_record.py check || { echo "S2_TIMING refused (unbilled): no recent passing CPU test record (run slurm/wan_cpu_tests.sh first)"; exit 2; }
 mkdir -p $O
 DRY=runs/dryrun/$(sha256sum slurm/wan_s2_timing.sh | cut -d' ' -f1).json
-$PY scripts/wan_s2_wall_forecast.py --rehearsal $DRY --configs "$CONFIGS" --reps $REPS --warm $WARM --planes 5 --substeps 1000,857,667,400 \
-    --stop_at_exit 1 --real_passes 1 --critic_steps 5 --micro 1 --cap_min $CAP_MIN ${SPEED_LOGS:+--speed_logs $SPEED_LOGS} --out $O/wall_forecast.json \
-  || { echo "S2_TIMING refused (unbilled): the wall forecast is above $CAP_MIN min billed or cannot be computed (see above / $O/wall_forecast.json)"; exit 2; }
+$PY scripts/wan_s2_wall_forecast.py --rehearsal $DRY --configs "$CONFIGS" --reps $REPS --warm $WARM --warm_windows $WARM_WINDOWS --planes 5 --substeps 1000,857,667,400 \
+    --stop_at_exit 1 --real_passes 1 --critic_steps 5 --micro 1 --cap_min $CAP_MIN --out $O/wall_forecast.json \
+  || { echo "S2_TIMING refused (unbilled): the FIRST configuration is above $CAP_MIN min billed at speed 1.0 or cannot be computed (see above / $O/wall_forecast.json)"; exit 2; }
 echo "start $(date -u) on $(hostname) S2 timing ckpt=$CKPT stage=$STAGE ledger=$LEDGER configs=$CONFIGS reps=$REPS warm=$WARM"
 $PY -m mrv.wan_scratch sweep                                                     # C2
 [ -e "$STAGE" ] && { echo "$STAGE exists before this job staged: refusing"; exit 2; }
@@ -91,7 +96,7 @@ $PY -m mrv.wan_scratch report "$STAGE"
 echo "== $(date -u +%H:%M:%S) timing (one process): $CONFIGS"
 run_fg $PY scripts/wan_s2_step_timing.py --ckpt $CKPT --wan $STAGE/wan --planes 5 --substeps 1000,857,667,400 --t_commit 0 --stop_at_exit 1 --shared_exit 1 \
    --critic_steps 5 --critic_fresh 1 --real_passes 1 --guidance 1.0 --data real --manifest $MANIFEST --micro 1 --ledger $LEDGER --configs "$CONFIGS" \
-   --reps $REPS --warm $WARM --out $O/timing.json
+   --reps $REPS --warm $WARM --warm_windows $WARM_WINDOWS --budget $O/wall_forecast.json --deadline_min $DEADLINE_MIN --out $O/timing.json
 TRC=$?
 echo "== $(date -u +%H:%M:%S) timing exit $TRC"
 $PY -m mrv.wan_scratch report "$STAGE"

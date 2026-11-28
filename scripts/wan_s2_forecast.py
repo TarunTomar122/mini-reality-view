@@ -9,7 +9,8 @@ For each effective batch and each role layout that ran (shared trunk / separate 
 READING RULE (Fable 21:30 (a)5, fixed before any number exists):
   (i)   exit substeps are random (about +-5 % per cycle): a forecast within 10 % of its floor (0.9 x required <= updates <=
         1.1 x required) is UNRESOLVED, neither PASS nor MISS; PASS needs updates > 1.1 x required, MISS updates < 0.9 x required;
-        two layouts whose per-update cost is within 10 % count as EQUAL ("layouts_equal_within_10pct");
+        two layouts whose per-update cost is within 10 % count as EQUAL ("layouts_equal_within_10pct"), compared at the SAME batch
+        and lead-in only (Neon 22:30 M1: lead-in 2 if both have it, else lead-in 0, else not comparable);
   (ii)  the signed rule is "770 x cycle + start-up + saves <= 30 h": the default --overhead_h is 1.5 (two ~40-min starts + saves),
         never 0;
   (iii) a batch / layout with no lead-in-2 record is NOT_PRICED, never PASS (the lead-in-0 cycle for every update only bounds
@@ -99,17 +100,28 @@ def forecast(recs, hours=30.0, overhead_h=DEFAULT_OVERHEAD_H, ticks_per_window=T
                       "status": st, "pass": st == "PASS", "how": how, "cycle_needed_s": round(budget / need, 2)}
         if not lay:
             out[b] = {"error": "no layout ran (missing record, OOM, error or gradients not isolated)"}; continue
-        cost = {m: (v["cycle_lead2_s"] or v["cycle_lead0_s"]) for m, v in lay.items()}
-        eq = None
-        if len(cost) == 2:
-            x, y = cost.values()
-            eq = abs(x - y) / min(x, y) <= band
+        eq, eq_basis = layouts_equal(lay, band)
         sts = [v["status"] for v in lay.values()]
         bst = next(s for s in ("PASS", "UNRESOLVED", "NOT_PRICED", "MISS") if s in sts)
         out[b] = {"layouts": lay, "required": need, "floor_updates": FLOORS.get(b), "tick_floor": TICK_FLOOR, "status": bst,
-                  "pass_any_layout": bst == "PASS", "layouts_equal_within_10pct": eq}
+                  "pass_any_layout": bst == "PASS", "layouts_equal_within_10pct": eq, "layouts_equal_basis": eq_basis}
     return {"hours": hours, "overhead_h": overhead_h, "budget_h": hours - overhead_h, "ticks_per_window": ticks_per_window, "band": band,
             "lead_from_update": LEAD_FROM, "batches": out, "reading_rule": "Fable 21:30 (a)5: +-10 % UNRESOLVED; overhead 1.5 h; no lead-in price never PASS"}
+
+
+def layouts_equal(lay, band=BAND):
+    """Neon 22:30 M1: shared vs separate compared LIKE WITH LIKE: the same batch (this function is called per batch) and the same
+    lead-in: lead-in 2 if both layouts have it, else lead-in 0 if both have it, else not comparable (None). Never shared at lead-in 2
+    against separate at lead-in 0. Other layouts (e.g. 'shared_nb', batched no-grad rollouts) are not part of this reading.
+    -> (equal or None, basis)"""
+    a_, b_ = lay.get("shared"), lay.get("separate")
+    if not (a_ and b_):
+        return None, "needs both shared and separate"
+    for k, nm in (("cycle_lead2_s", "lead-in 2"), ("cycle_lead0_s", "lead-in 0")):
+        x, y = a_.get(k), b_.get(k)
+        if x and y:
+            return abs(x - y) / min(x, y) <= band, f"{nm} (both layouts)"
+    return None, "no common lead-in (shared and separate timed at different lead-ins): not comparable"
 
 
 def exit_code(rec):
@@ -166,6 +178,10 @@ def selftest():
     t("a record for another batch -> error", "error" in r["batches"][8])
     r = forecast({16: {"lead0": mk(16, 0, 100.0, 105.0), "lead2": None}})
     t("layouts within 10 % -> equal", r["batches"][16]["layouts_equal_within_10pct"] is True)
+    r = forecast({16: {"lead0": {"global_batch": 16, "lead_in": 0, "modes": {"separate": {"per_generator_update": {"cycle_s": 100.0}}}},
+                       "lead2": mk(16, 2, 140.0)}})
+    t("Neon M1: shared only at lead-in 2, separate only at lead-in 0 -> NOT compared (None), never a 40 % 'difference'",
+      r["batches"][16]["layouts_equal_within_10pct"] is None and "not comparable" in r["batches"][16]["layouts_equal_basis"])
     t("default overhead is 1.5 h", forecast({})["overhead_h"] == 1.5)
     return all(ok for _, ok in res), res
 
@@ -213,7 +229,10 @@ def main(argv=None):
                   f"{x['cycle_lead2_s']} s; {x['how']}), {x['counted_ticks']} ticks; need {x['required']} (unresolved band {x['band'][0]}-{x['band'][1]}) "
                   f"-> {x['status']}")
         if v.get("layouts_equal_within_10pct") is not None:
-            print(f"WAN_S2_FORECAST batch {b}: layouts {'EQUAL (within 10 %)' if v['layouts_equal_within_10pct'] else 'differ by > 10 %'}")
+            print(f"WAN_S2_FORECAST batch {b}: shared vs separate at {v['layouts_equal_basis']}: "
+                  f"{'EQUAL (within 10 %)' if v['layouts_equal_within_10pct'] else 'differ by > 10 %'}")
+        elif "separate" in v["layouts"] and "shared" in v["layouts"]:
+            print(f"WAN_S2_FORECAST batch {b}: shared vs separate {v['layouts_equal_basis']}")
     print(f"WAN_S2_FORECAST exit {rc} (0 PASS somewhere, 1 every priced layout MISS, 2 UNRESOLVED / NOT_PRICED, 3 no record)")
     return rc
 

@@ -121,11 +121,11 @@ def make(out_dir, ref_ckpt, ref_sha_file, stage="", manifest="data/wan_manifest_
           "--out", f"{D}/smoke_model.json", f"--wan={wan}"], (0,), {0: "runs under strict mode", 11: "DET_OP_REFUSED: replay void (op named in refused_op)"})
     side = json.load(open(f"{D}/smoke_sidecar.json")) if os.path.exists(f"{D}/smoke_sidecar.json") else {}
     steps[-1].update(attention_dispatch=side.get("attention_dispatch"), refused_op=side.get("refused_op"), switches=side.get("switches"))
+    if steps[-1]["rc"] == 11:
+        print(f"DRYRUN FAIL: an op was refused under strict deterministic mode: {side.get('refused_op')}", flush=True)
     smj = json.load(open(f"{D}/smoke_model.json")) if os.path.exists(f"{D}/smoke_model.json") else {}
     steps.append({"name": "strict smoke built Wan from the staged scratch folder (not Lustre / the HF cache)",
                   "ok": steps[-1]["rc"] == 0 and smj.get("wan") == wan, "wan": smj.get("wan"), "want": wan})
-    if steps[-1]["rc"] == 11:
-        print(f"DRYRUN FAIL: an op was refused under strict deterministic mode: {side.get('refused_op')}", flush=True)
     labels = {0: "PASS", 5: "FAIL_RESTORE", 3: "INVALID (tooling)"}
     if ref_ok:
         step("restore PASS on the reference step-8 file (--wan <stage>/wan as the real run)",

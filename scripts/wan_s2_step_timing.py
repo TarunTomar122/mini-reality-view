@@ -37,6 +37,18 @@ Council 21:30 fixes (Neon W2 / M1b / S1, Fable 21:30 (a)4):
     so the DMD direction is no longer identically zero: at rep 0 critic == real score); a layout with fewer than 2 reps cannot
     exercise it and reads gradient_isolation_ok False. Also checked per rep: critic gradients nonzero after every critic update,
     real-score gradients empty after both phases, every DMD / critic loss finite (losses recorded per row).
+Council 22:30 (Fable, one change):
+  - --budget <the job's wall_forecast.json> --deadline_min 54: before EVERY layout the process reads its own clock (from the
+    allocation start, MRV_ALLOC_T0) and starts the layout only if elapsed + 1.15 x its priced time x (measured / priced of the
+    layouts already done) <= 54 min; else the layout is recorded as SKIPPED_FOR_TIME (a result, exit 0, never a failure);
+  - --warm_windows 1: the untimed warm-up is ONE window (student rollout + DMD backward + step, one fresh critic rollout + critic
+    step), recorded as warmup_s, instead of a full untimed cycle (--warm, kept for the old form);
+  - every row logs the exits actually drawn (exits_drawn) and the counted rollout work they imply (the wall forecast prices the
+    tiny row from it);
+  - --batch_nograd_rollouts 1 (or ':nb' on one configuration; default OFF = the plan's method): the ACC fresh gradient-free critic
+    rollouts of each critic step go through mrv.wan_dmd.rollout_nograd_rows in passes of --nograd_chunk windows, each window
+    group keeping its OWN exit (same samples, same loss); recorded under the layout key '<layout>_nb' so it is never merged with
+    the plan's method.
 Also recorded: process import seconds and model build seconds (the wall forecast's model-load measurement), per-layout wall.
 Exit 0 = every layout ran or OOMed with gradients isolated; 4 = a layout raised a non-OOM error or failed the gradient check;
 143 = stopped by a signal (finished layouts are in the JSON). --fault_inject (off-ledger only) reaches the OOM / error paths on purpose.
@@ -56,24 +68,62 @@ except ImportError:  # the pure helpers (parse_configs / overall_peak / mode_sum
 ROLES = ("shared", "separate", "both")
 
 
-def parse_configs(s, micro=1):
-    """'16:2:shared,8:0:both' -> [(16, 2, 'shared'), (8, 0, 'both')]; refuses anything malformed"""
+def parse_configs(s, micro=1, with_nb=False):
+    """'16:2:shared,16:2:shared:nb,8:0:both' -> [(16, 2, 'shared'), ...]; an optional 4th field 'nb' = this configuration batches
+    its gradient-free critic rollouts (--batch_nograd_rollouts for that configuration only; Fable 22:30 (c)1). with_nb=True returns
+    (gb, li, roles, nb) 4-tuples. Refuses anything malformed"""
     out = []
     for item in [x.strip() for x in s.split(",") if x.strip()]:
         parts = item.split(":")
-        if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit() or parts[2] not in ROLES:
-            raise SystemExit(f"--configs item {item!r} is not global_batch:lead_in:roles (roles one of {ROLES})")
+        nb = len(parts) == 4 and parts[3] == "nb"
+        if len(parts) not in (3, 4) or (len(parts) == 4 and not nb) or not parts[0].isdigit() or not parts[1].isdigit() or parts[2] not in ROLES:
+            raise SystemExit(f"--configs item {item!r} is not global_batch:lead_in:roles[:nb] (roles one of {ROLES})")
         gb, li = int(parts[0]), int(parts[1])
         if gb < 1 or gb % micro:
             raise SystemExit(f"--configs item {item!r}: global batch must be a positive multiple of --micro {micro}")
-        out.append((gb, li, parts[2]))
+        out.append((gb, li, parts[2], nb) if with_nb else (gb, li, parts[2]))
     if not out:
         raise SystemExit("--configs is empty")
     return out
 
 
-def config_name(gb, li, roles):
-    return f"b{gb}_lead{li}_{roles}"
+def config_name(gb, li, roles, nb=False):
+    return f"b{gb}_lead{li}_{roles}" + ("_nb" if nb else "")
+
+
+def config_key(gb, li, roles, nb=False):
+    """the wall forecast's per-layout key ('16:2:shared' / '16:2:shared:nb')"""
+    return f"{gb}:{li}:{roles}" + (":nb" if nb else "")
+
+
+def mode_key(mode, nb):
+    """record key of a layout: 'shared_nb' for a batched-no-grad run, so the long-run forecast never merges it with the plan's method"""
+    return mode + ("_nb" if nb else "")
+
+
+def clock_ok(elapsed_s, priced_s, done, deadline_s, margin=1.15):
+    """Fable 22:30 item 1: a later layout starts only if elapsed + margin x its priced time x (measured / priced of the layouts already
+    done) <= the deadline (54 min: 6 min kept for the forecast + cleanup). done: [(measured_s, priced_s), ...]. A layout with no
+    price cannot be checked -> not started. -> (ok, need_s, ratio). Pure."""
+    if not isinstance(priced_s, (int, float)) or priced_s <= 0:
+        return False, None, None
+    pm = sum(p_ for _, p_ in done if p_ and p_ > 0)
+    ratio = (sum(m_ for m_, p_ in done if p_ and p_ > 0) / pm) if pm > 0 else 1.0
+    need = elapsed_s + margin * priced_s * ratio
+    return need <= deadline_s, need, ratio
+
+
+def counted_rollout_work(exits, lead, S, stop_at_exit, rho=0.05, window=4):
+    """work (context-weighted plane-forwards) of rollouts with the exits ACTUALLY drawn (one list of scored-plane exit indices per
+    rollout; Fable 22:30 item 1: price the tiny row from counted work, not the expected exit). Mirrors the wall forecast."""
+    tot = 0.0
+    for ex in exits:
+        for i in range(lead + len(ex)):
+            c = min(i, window) + 1
+            w_ = 1.0 + rho * c
+            calls = S if i < lead else ((ex[i - lead] + 1) if stop_at_exit else S)
+            tot += calls * w_ + w_
+    return tot
 
 
 def layouts_of(roles):
@@ -108,7 +158,15 @@ if __name__ == "__main__":
     p.add_argument("--tokens", default="data/wan_tok_v1"); p.add_argument("--guides", default="data/guides_v1"); p.add_argument("--enc", default="data/enc_tpv10")
     p.add_argument("--data_drives", type=int, default=2); p.add_argument("--data_pool", type=int, default=16)
     p.add_argument("--roles", default="both", choices=list(ROLES))
-    p.add_argument("--reps", type=int, default=2); p.add_argument("--warm", type=int, default=1)
+    p.add_argument("--reps", type=int, default=2); p.add_argument("--warm", type=int, default=1, help="untimed FULL warm-up cycles (old form)")
+    p.add_argument("--warm_windows", type=int, default=0, help="Fable 22:30: untimed warm-up of N WINDOWS per layout (one window: a student rollout + "
+                                                               "generator loss backward + step, one fresh critic rollout + critic step), recorded as warmup_s")
+    p.add_argument("--batch_nograd_rollouts", type=int, default=0, help="1 = every configuration batches its gradient-free critic rollouts "
+                                                                       "(same samples / loss; default OFF = the plan's method); per configuration: ':nb'")
+    p.add_argument("--nograd_chunk", type=int, default=16, help="windows per batched gradient-free rollout pass (--batch_nograd_rollouts)")
+    p.add_argument("--budget", default="", help="the job's wall_forecast.json: every layout first checks its own clock against its priced time")
+    p.add_argument("--deadline_min", type=float, default=54.0, help="minutes after the allocation start by which a layout must be priced to end")
+    p.add_argument("--budget_margin", type=float, default=1.15)
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"]); p.add_argument("--device", default="cuda")
     p.add_argument("--ledger", default="runs/wan_s2_ledger.jsonl", help="'' = no ledger")
     p.add_argument("--seed", type=int, default=0)
@@ -124,7 +182,8 @@ if __name__ == "__main__":
     a.data = a.data or ("synthetic" if a.tiny else "real")
     if a.tiny and a.data == "real":
         raise SystemExit("--tiny 1 uses toy token widths: --data synthetic only (the real-data CPU check is scripts/wan_s2_cpu_cycle.py)")
-    CONFIGS = parse_configs(a.configs, a.micro) if a.configs else [(a.global_batch, a.lead_in, a.roles)]
+    CONFIGS = parse_configs(a.configs, a.micro, with_nb=True) if a.configs else [(a.global_batch, a.lead_in, a.roles, False)]
+    CONFIGS = [(gb_, li_, ro_, bool(nb_ or a.batch_nograd_rollouts)) for gb_, li_, ro_, nb_ in CONFIGS]
     FAULT = {}   # "<config name>/<layout>" -> "oom" | "error"
     if a.fault_inject:
         if a.ledger and not a.tiny:
@@ -218,13 +277,13 @@ def mode_summary(rows, critic_steps):
     return ok, nz_checked, note
 
 
-def run_mode(mode, student, geom, gb, lead_in, reps, warm):
+def run_mode(mode, student, geom, gb, lead_in, reps, warm, nb=False):
     """one layout of one configuration; try / finally: the causal wrapper is uninstalled, the trainable tensors restored and their
     grads dropped even if this layout dies (Neon 21:30: an OOM in 'shared' must not leave causal processors for 'separate')"""
     holder = {"cw": WK.CausalWan(student)}
     snap = {n: q.detach().clone() for n, q in student.named_parameters() if q.requires_grad}
     try:
-        return _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder)
+        return _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder, nb)
     finally:
         holder["cw"].uninstall()
         holder["cw"].reset()
@@ -236,7 +295,7 @@ def run_mode(mode, student, geom, gb, lead_in, reps, warm):
         snap = holder = None
 
 
-def _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder):
+def _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder, nb=False):
     """one layout: the REAL S2 cycle (mrv/wan_dmd.py: DMD generator loss, flow-matching critic loss, roles) on DATA (real S1
     windows or synthetic), timed per part"""
     B, PL = a.micro, a.planes
@@ -254,17 +313,39 @@ def _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder):
     def inputs(g):
         return DATA.batch(B, g, dev, NP)[0]
 
+    def cat_inp(xs):
+        return tuple(None if xs[0][i] is None else torch.cat([x[i] for x in xs], 0) for i in range(len(xs[0])))
+
+    def split_rows(x, n):
+        return [x[i * B:(i + 1) * B] for i in range(n)]
+
+    warmup_s = None
+    if a.warm_windows > 0:   # Fable 22:30: warm-up = ONE window (every kernel incl. both backwards and both optimizer steps), untimed
+        t_w = time.time(); gw = torch.Generator().manual_seed(a.seed * 1000 + 999)
+        for _ in range(a.warm_windows):
+            inp = inputs(gw)
+            x0w = DMD.rollout(cw, inp, spec, gw, rng, True, dev)
+            loss, _st = DMD.generator_loss(x0w, DMD.scored(inp, lead_in), R["real_fwd"], R["fake_fwd"], spec, gw)
+            loss.backward(); s_opt.step(); s_opt.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                lastw = (DMD.rollout_nograd_rows(cw, inp, spec, gw, rng, dev, B) if nb else DMD.rollout(cw, inp, spec, gw, rng, False, dev))
+            lc, _ = DMD.critic_loss(lastw, DMD.scored(inp, lead_in), R["fake_fwd"], spec, gw)
+            lc.backward(); f_opt.step(); f_opt.zero_grad(set_to_none=True)
+            x0w = loss = lc = lastw = inp = None
+        sync(); warmup_s = round(time.time() - t_w, 3)
+
     rows = []
     for r in range(warm + reps):
         g = torch.Generator().manual_seed(a.seed * 1000 + r)
         P_ = Parts(); t_all = time.time()
         L_ = {"dmd": [], "critic": []}
+        EX = {"student": [], "critic": []}   # exits actually drawn (Fable 22:30: the row is priced from the counted work)
         # ---------------------------------------------------------------- generator update (accumulated to the global batch)
         s_opt.zero_grad(set_to_none=True); f_opt.zero_grad(set_to_none=True)  # isolation is checked from a clean start
         for _ in range(ACC):
             inp = P_.run("data", lambda: inputs(g))
-            x0w = P_.run("student_rollout_grad", lambda: DMD.rollout(cw, inp, spec, g, rng, True, dev))
-            fk = FAULT.get(f"{config_name(gb, lead_in, ROLE_OF[0])}/{mode}")
+            x0w = P_.run("student_rollout_grad", lambda: DMD.rollout(cw, inp, spec, g, rng, True, dev, EX["student"]))
+            fk = FAULT.get(f"{ROLE_OF[0]}/{mode}")
             if fk:  # rehearsal / tests only (--fault_inject): raised while the causal processors are in use
                 raise (torch.cuda.OutOfMemoryError if fk == "oom" else RuntimeError)(f"injected {fk} (--fault_inject)")
             # DMD (mrv/wan_dmd.py): real and fake score forwards under no_grad on the re-noised DETACHED rollout, then the
@@ -286,11 +367,24 @@ def _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder):
         last = None; crit_nz = True
         for _c in range(a.critic_steps):
             f_opt.zero_grad(set_to_none=True)
-            for _ in range(ACC):
-                inp = P_.run("data", lambda: inputs(g))
-                if a.critic_fresh or last is None:
+            pre = None
+            if nb and (a.critic_fresh or last is None):   # Fable 22:30 (c)1: the ACC fresh rollouts of this critic step in batched passes
+                ins = [P_.run("data", lambda: inputs(g)) for _ in range(ACC)]
+                CH = max(1, a.nograd_chunk // B)          # windows groups per pass
+                outs_ = []
+                for i0 in range(0, ACC, CH):
+                    grp = ins[i0:i0 + CH]
+                    outs_ += split_rows(P_.run("critic_rollout_nograd", lambda grp=grp: DMD.rollout_nograd_rows(
+                        cw, cat_inp(grp), spec, g, rng, dev, B, EX["critic"])), len(grp))
+                pre = list(zip(ins, outs_))
+            for _w in range(ACC):
+                if pre is not None:
+                    inp, last = pre[_w]
+                else:
+                    inp = P_.run("data", lambda: inputs(g))
+                if pre is None and (a.critic_fresh or last is None):
                     with torch.no_grad():
-                        last = P_.run("critic_rollout_nograd", lambda: DMD.rollout(cw, inp, spec, g, rng, False, dev))
+                        last = P_.run("critic_rollout_nograd", lambda: DMD.rollout(cw, inp, spec, g, rng, False, dev, EX["critic"]))
 
                 def _cstep(inp=inp, last=last):
                     lc, _ = DMD.critic_loss(last, DMD.scored(inp, lead_in), R["fake_fwd"], spec, g)
@@ -310,20 +404,23 @@ def _run_mode(mode, student, geom, gb, lead_in, reps, warm, holder):
                "overall_reserved_gb": round(overall_peak(P_.res), 2) if CUDA else None,
                "losses": {"dmd_mean": sum(L_["dmd"]) / max(1, len(L_["dmd"])), "critic_mean": sum(L_["critic"]) / max(1, len(L_["critic"])),
                           "critic_first": L_["critic"][0] if L_["critic"] else None, "critic_last": L_["critic"][-1] if L_["critic"] else None},
-               "warm": r < warm, "appends_last_window": cw.appends()[0], "gradient_isolation": iso}
+               "warm": r < warm, "appends_last_window": cw.appends()[0], "gradient_isolation": iso,
+               "exits_drawn": EX, "batch_nograd_rollouts": bool(nb),
+               "counted_rollout_work": {"student_rollout_grad": counted_rollout_work(EX["student"], lead_in, len(SUB), a.stop_at_exit),
+                                        "critic_rollout_nograd": counted_rollout_work(EX["critic"], lead_in, len(SUB), a.stop_at_exit)}}
         rows.append(row); print(f"S2_CYCLE {mode} b{gb} lead{lead_in} rep {r}", row, flush=True)
     timed = [x for x in rows if not x["warm"]] or rows
     mean = {"cycle_s": round(sum(x["cycle_s"] for x in timed) / len(timed), 3),
             "parts_s": {k: round(sum(x["parts_s"].get(k, 0.0) for x in timed) / len(timed), 3) for k in timed[0]["parts_s"]}}
     iso_ok, nz_checked, note = mode_summary(rows, a.critic_steps)
-    return {"mode": mode, "per_generator_update": mean, "peak_gb": timed[-1]["peak_gb"], "reserved_gb": timed[-1]["reserved_gb"],
+    return {"mode": mode, "batch_nograd_rollouts": bool(nb), "warmup_s": warmup_s, "warm_windows": a.warm_windows, "per_generator_update": mean, "peak_gb": timed[-1]["peak_gb"], "reserved_gb": timed[-1]["reserved_gb"],
             "overall_peak_gb": max((x["overall_peak_gb"] or 0) for x in rows) if CUDA else None,
             "overall_reserved_gb": max((x["overall_reserved_gb"] or 0) for x in rows) if CUDA else None,
             "rows": rows, "trainable_params_M": round(sum(q.numel() for q in S_TR) / 1e6, 3), "trainable_tensors": len(names),
             "gradient_isolation_ok": iso_ok, "student_grads_nonzero_checked": nz_checked, "gradient_note": note}
 
 
-ROLE_OF = [None]   # the roles string of the configuration being run (names the --fault_inject target)
+ROLE_OF = [None]   # the name of the configuration being run (names the --fault_inject target)
 
 
 def processors_stock(student):
@@ -332,12 +429,12 @@ def processors_stock(student):
     return all(not isinstance(blk.attn1.processor, WK.CausalSelfAttnProcessor) for blk in tf.blocks)
 
 
-def run_layout(mode, student, geom, gb, lead_in):
+def run_layout(mode, student, geom, gb, lead_in, nb=False):
     """-> layout record; OOM is a result (recorded, not fatal), any other exception an error (recorded, exit 4); never raises
     except on a stop signal"""
     t0 = time.time()
     try:
-        rec = run_mode(mode, student, geom, gb, lead_in, a.reps, a.warm)
+        rec = run_mode(mode, student, geom, gb, lead_in, a.reps, a.warm, nb)
     except torch.cuda.OutOfMemoryError as e:  # e.g. three full copies do not fit: recorded, not fatal
         rec = {"mode": mode, "oom": str(e)[:300]}
     except _Stop:
@@ -348,7 +445,7 @@ def run_layout(mode, student, geom, gb, lead_in):
     if not rec["processors_restored"]:
         rec["error"] = (rec.get("error") or "") + " | causal processors left installed after the layout"
     rec["wall_s"] = round(time.time() - t0, 1)
-    rec["setup_s"] = round(rec["wall_s"] - sum(x["cycle_s"] for x in rec.get("rows", [])), 1)
+    rec["setup_s"] = round(rec["wall_s"] - sum(x["cycle_s"] for x in rec.get("rows", [])) - (rec.get("warmup_s") or 0.0), 1)
     gc.collect()
     if CUDA:
         torch.cuda.empty_cache()
@@ -356,8 +453,18 @@ def run_layout(mode, student, geom, gb, lead_in):
 
 
 def layout_failed(v):
-    """a layout that errored, or ran with gradients not isolated (OOM is a result, not a failure)"""
+    """a layout that errored, or ran with gradients not isolated (OOM and SKIPPED_FOR_TIME are results, not failures)"""
+    if v.get("status") == "SKIPPED_FOR_TIME":
+        return False
     return "error" in v or ("oom" not in v and not v.get("gradient_isolation_ok"))
+
+
+def load_budget(path):
+    """the job's wall forecast -> {(config key, layout): priced seconds}"""
+    if not path:
+        return None
+    j = json.load(open(path))
+    return {(x["config"], x["layout"]): x.get("layout_s") for x in j.get("per_layout") or []}
 
 
 def dump(out, path):
@@ -384,7 +491,10 @@ def main():
         build_s = time.time() - t_b
         SHIFT = float(a.dmd_shift if a.dmd_shift is not None else CFG_.get("shift", 2.0))
         make_spec(0)   # validates guidance / passes / timestep range before any data is read
-        NMAX = max(li for _, li, _ in CONFIGS) + a.planes
+        NMAX = max(c_[1] for c_ in CONFIGS) + a.planes
+        BUDGET = load_budget(a.budget)
+        T_ALLOC0 = float(os.environ.get("MRV_ALLOC_T0") or 0) or _T_PROC0
+        DONE = []   # (measured wall_s, priced s) of the layouts already run
         t_d = time.time()
         if a.data == "real":   # Astra 17:30: real S1 windows (hashed against the manifest), pre-assembled before any timed part
             DATA = SD.real_pool(NMAX, CFG_["tok_ticks"], bool(CFG_["use_tokens"]), a.data_drives, a.data_pool, a.seed,
@@ -403,25 +513,42 @@ def main():
                "window": WK.WINDOW, "dtype": a.dtype, "plane_tokens": (geom[0] // 2) * (geom[1] // 2),
                "load": {"import_s": round(_T_IMPORTED - _T_PROC0, 1), "build_s": round(build_s, 1), "data_s": round(data_s, 1)},
                "data": a.data, "data_info": DATA.info, "s2_spec": make_spec(0).record(),
-               "config_order": [config_name(*c) for c in CONFIGS], "fault_inject": a.fault_inject or None, "configs": [], "complete": False, "stopped": None,
+               "config_order": [config_name(*c) for c in CONFIGS], "warm_windows": a.warm_windows,
+               "clock_check": {"budget": a.budget or None, "deadline_min": a.deadline_min, "margin": a.budget_margin} if a.budget else None, "fault_inject": a.fault_inject or None, "configs": [], "complete": False, "stopped": None,
                "code_sha": {"wan_causal": sha("mrv/wan_causal.py"), "wan_dmd": sha("mrv/wan_dmd.py"), "wan_s2data": sha("mrv/wan_s2data.py"),
                             "timing": sha(__file__)},
                "note": "real S2 losses (DMD generator, flow-matching critic; mrv/wan_dmd.py) on " + ("REAL S1 windows" if a.data == "real" else
                        "SYNTHETIC inputs (cost only)") + "; not training (the checkpoint's weights do not matter for cost)"}
         dump(out, a.out)   # the load measurement survives even a kill inside the first layout
         single = not a.configs
-        for gb, li, roles in CONFIGS:
-            c = {"name": config_name(gb, li, roles), "global_batch": gb, "lead_in": li, "roles": roles, "accumulation": gb // a.micro, "modes": {}}
+        for gb, li, roles, nb in CONFIGS:
+            c = {"name": config_name(gb, li, roles, nb), "global_batch": gb, "lead_in": li, "roles": roles, "accumulation": gb // a.micro, "modes": {},
+                 "batch_nograd_rollouts": nb}
             out["configs"].append(c)
             if single:  # backward-compatible top-level fields (one configuration)
                 out.update(global_batch=gb, lead_in=li, accumulation=gb // a.micro, modes=c["modes"])
-            ROLE_OF[0] = roles
+            ROLE_OF[0] = c["name"]
             for mode in layouts_of(roles):
+                mk = mode_key(mode, nb)
+                if BUDGET is not None:   # Fable 22:30 item 1: read the job's own clock before every layout
+                    priced = BUDGET.get((config_key(gb, li, roles, nb), mode))
+                    el = time.time() - T_ALLOC0
+                    ok_c, need, ratio = clock_ok(el, priced, DONE, a.deadline_min * 60, a.budget_margin)
+                    if not ok_c:
+                        c["modes"][mk] = {"mode": mode, "status": "SKIPPED_FOR_TIME", "priced_s": priced, "elapsed_s": round(el, 1),
+                                          "need_s": None if need is None else round(need, 1), "measured_over_priced": ratio,
+                                          "deadline_s": a.deadline_min * 60, "why": "no price for this layout" if priced is None else
+                                          f"elapsed {el:.0f} s + {a.budget_margin} x {priced:.0f} s x {ratio:.3f} > {a.deadline_min * 60:.0f} s"}
+                        print(f"== {time.strftime('%H:%M:%S', time.gmtime())} config {c['name']} layout {mode}: SKIPPED_FOR_TIME {c['modes'][mk]['why']}", flush=True)
+                        dump(out, a.out); continue
                 print(f"== {time.strftime('%H:%M:%S', time.gmtime())} config {c['name']} layout {mode}", flush=True)
-                c["modes"][mode] = run_layout(mode, student, geom, gb, li)
+                c["modes"][mk] = run_layout(mode, student, geom, gb, li, nb)
+                if BUDGET is not None:
+                    DONE.append((c["modes"][mk]["wall_s"], BUDGET.get((config_key(gb, li, roles, nb), mode))))
                 dump(out, a.out)   # after EVERY layout: a time-limit kill keeps the finished results
         out["complete"] = True
         out["failed_layouts"] = [f"{c['name']}/{m}" for c in out["configs"] for m, v in c["modes"].items() if layout_failed(v)]
+        out["skipped_for_time"] = [f"{c['name']}/{m}" for c in out["configs"] for m, v in c["modes"].items() if v.get("status") == "SKIPPED_FOR_TIME"]
         dump(out, a.out)
         print("WAN_S2_TIMING", json.dumps({c["name"]: {m: {"cycle_s": v.get("per_generator_update", {}).get("cycle_s"), "overall_peak_gb": v.get("overall_peak_gb"),
                                                             "overall_reserved_gb": v.get("overall_reserved_gb"), "gradient_isolation_ok": v.get("gradient_isolation_ok"),

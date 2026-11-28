@@ -1,0 +1,4 @@
+# Neon GUARD re-check — det replay F1b (commit 27864ed, 28 Nov 18:03 UTC)
+1. **Scope & hashes — PASS:** Only `scripts/wan_det_compare.py` (`ea91823562df`, matches), `scripts/wan_tests.py` (+7 lines for F1b repro), and `council/det-replay-verify2-neon.md` changed since `2f258b9`; all 19 `council/FREEZE-s1.md` hashes intact.
+2. **F1b logic & tests — CODE PASS / CLUSTER RUNNING:** `reading(..., restore_failed)` returns `FAIL_RESTORE` first when `restore.json` exists and `not restore_pass` (exit-5 path with absent `D1`/`D2` sidecars/logs/ckpts handled safely; prior precedence intact otherwise; local `reading` checks + non-torch `wan_tests.py` pass). Cluster job `3757560` was still `RUNNING` at 03:31 on SSH call 3/3 (through `S1g 4a`, 0 `FAIL`s; torch `F1b` repro not yet reached).
+VERIFIED: no (+ no code fixes; confirm job 3757560 finishes with PASS det F1b repro (Neon) and WAN_TESTS FAILS=0 before pinning ea91823562df)

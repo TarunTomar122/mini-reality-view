@@ -1310,8 +1310,8 @@ check("resume control: --save_at is outside the recipe and the gate key (numbere
 _rcs = open("slurm/wan_resume_control.sh").read()
 check("resume control slurm: the exact frozen resume-test recipe, step-8 files kept, restore before forks, forks resume a sha-checked COPY",
       'C="--resume_test --kind resume_test --steps 16 --save_every 8 --val_every 0"' in _rcs and "$C --save_at 8,16" in _rcs
-      and _rcs.index("wan_restore_check.py restore") < _rcs.index("for i in 1 2 3 4") and "cp $A1/ckpt_8.pt $F/ckpt.pt" in _rcs
-      and '"$S8" ] ||' in _rcs and "$C --save_at 16 --resume" in _rcs and "exit 5; fi" in _rcs)
+      and _rcs.index("wan_restore_check2.py restore") < _rcs.index("for i in 1 2 3 4") and "cp $A1/ckpt_8.pt $F/ckpt.pt" in _rcs
+      and '"$S8" ] ||' in _rcs and "$C --save_at 16 --resume" in _rcs and "exit 5 ;;" in _rcs)
 check("resume control slurm: one outer heartbeat on the S1 ledger, staging reused, no --gates anywhere in the allocation, refuses unpinned files",
       "beat $LEDGER alloc_resume_control" in _rcs and "--stage_dir $STAGE --keep_stage 1" in _rcs and "--gates" not in _rcs
       and "not pinned in council/FREEZE-s1.md" in _rcs and "MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}" in _rcs)
@@ -1574,10 +1574,10 @@ else:
 # ---- deterministic replay: Neon's fixes F1-F3 (council/det-replay-verify-neon.md)
 _dsh = open("slurm/wan_det_resume.sh").read(); _dcs = open("scripts/wan_det_compare.py").read()
 check("det F1: the slurm job runs the exact restore check on S's ckpt_8.pt BEFORE D1 / D2 and stops on a mismatch",
-      _dsh.index("leg S 0 $S") < _dsh.index("wan_restore_check.py restore --ckpt $S/ckpt_8.pt") < _dsh.index("for n in 1 2; do")
-      and "DET_RESUME FAIL_RESTORE" in _dsh and "exit 5; }" in _dsh)
+      _dsh.index("leg S 0 $S") < _dsh.index("wan_restore_check2.py restore --ckpt $S/ckpt_8.pt") < _dsh.index("for n in 1 2; do")
+      and "DET_RESUME FAIL_RESTORE" in _dsh and "exit 5 ;;" in _dsh and 'DET_RESUME INVALID (tooling)' in _dsh)
 check("det F1: the comparator requires the restore record for exactly S's ckpt_8.pt and runs the update-9 report on D1 / D2",
-      'rst.get("ckpt_sha256") == s8_sha' in _dcs and "RC.update9_report({k: f\"{dirs[k]}/log.jsonl\" for k in (\"D1\", \"D2\")}" in _dcs)
+      'rst.get("ckpt_sha256") != s8_sha' in _dcs and "RC.update9_report({k: f\"{dirs[k]}/log.jsonl\" for k in (\"D1\", \"D2\")}" in _dcs)
 for nm_, kw_, want in (("setup (pins / switches) failed", {"setup_ok": False}, "INVALID"), ("restore / update 9 failed", {"restore_ok": False}, "FAIL_RESTORE"),
                        ("structure failed", {"structural_ok": False}, "INVALID")):
     check(f"det compare reading: {nm_} -> {want}", DCMP.reading({9: _T, 16: _T}, [_ok] * 4, **kw_)[0] == want)
@@ -1624,7 +1624,7 @@ if _torch is not None:
     with _tf.TemporaryDirectory() as td:
         fz = f"{td}/FREEZE.md"
         open(fz, "w").write("```\n" + "".join(f"{x}  {y}\n" for x, y in ((WS.sha256_file(f_), f_) for f_ in
-                                                                     ("scripts/train_wan_teacher.py", "scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_restore_check.py"))) + "```\n")
+                                                                     ("scripts/train_wan_teacher.py", "scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_restore_check2.py"))) + "```\n")
         check("det F3: pin_of reads the frozen trainer's pin", DC3.pin_of(fz, "scripts/train_wan_teacher.py") == WS.sha256_file("scripts/train_wan_teacher.py")
               and DC3.pin_of(fz, "nope.py") is None)
         J9, R_ = "9999", td
@@ -1646,8 +1646,8 @@ if _torch is not None:
                     sc["attention_dispatch"] = {"backends": ["flash"], "backward_seen": True}
                 sc["switches"].update(over)
                 json.dump(sc, open(f"{D_}/det_{k}.json", "w"))
-        def _write_restore(ok=True, ck=s8sha):
-            json.dump({"ok": ok, "ckpt_sha256": ck, "restore_check_sha256": WS.sha256_file("scripts/wan_restore_check.py")}, open(f"{D_}/restore.json", "w"))
+        def _write_restore(ok=True, ck=s8sha, ran=True):
+            json.dump({"ok": ok, "ran": ran, "ckpt_sha256": ck, "restore_check_sha256": WS.sha256_file("scripts/wan_restore_check2.py")}, open(f"{D_}/restore.json", "w"))
         def _run():
             with _cl.redirect_stdout(_io.StringIO()):
                 rc_ = DC3.main(["--job", J9, "--root", R_, "--freeze", fz])
@@ -1669,7 +1669,16 @@ if _torch is not None:
         for _k in ("D1", "D2"):
             os.rename(f"{D_}/det_{_k}.json.bak", f"{D_}/det_{_k}.json")
         _write_restore(ck="0" * 64); rc_r, cj = _run()
-        check("det F1 repro: a restore PASS for ANOTHER file than S's ckpt_8.pt -> FAIL_RESTORE", cj["reading"] == "FAIL_RESTORE", cj.get("reading"))
+        check("det F1 repro: a restore record for ANOTHER file than S's ckpt_8.pt -> INVALID (tooling: wrong input), not a restore result",
+              cj["reading"] == "INVALID", cj.get("reading"))
+        _write_restore(ok=False, ran=False); rc_r, cj = _run()
+        check("det 3757463 repro: the restore check could NOT run (ran false) -> INVALID, never FAIL_RESTORE", cj["reading"] == "INVALID" and cj["restore_tooling"], cj.get("reading"))
+        for _k in ("D1", "D2"):
+            os.rename(f"{D_}/det_{_k}.json", f"{D_}/det_{_k}.json.bak")
+        rc_r, cj = _run()
+        check("det 3757463 repro: could-not-run and D1 / D2 never ran -> still INVALID (not FAIL_RESTORE, not NOT_REPEATABLE)", cj["reading"] == "INVALID", cj.get("reading"))
+        for _k in ("D1", "D2"):
+            os.rename(f"{D_}/det_{_k}.json.bak", f"{D_}/det_{_k}.json")
         _write_restore()
         open(f"{td}/wan_ctest_detD2_{J9}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "OTHER", "lr": 1e-4 * 9 / 500}) + "\n")
         rc_r, cj = _run()
@@ -1681,7 +1690,7 @@ if _torch is not None:
         open(fz, "w").write("```\n```\n"); rc_r, cj = _run()
         check("det F3 repro: launcher / comparator / restore check not pinned -> INVALID", cj["reading"] == "INVALID" and not all(cj["pins"].values()), cj.get("reading"))
         open(fz, "w").write("```\n" + "".join(f"{x}  {y}\n" for x, y in ((WS.sha256_file(f_), f_) for f_ in
-                                                                     ("scripts/train_wan_teacher.py", "scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_restore_check.py"))) + "```\n")
+                                                                     ("scripts/train_wan_teacher.py", "scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_restore_check2.py"))) + "```\n")
         _torch.save(Kn, f"{td}/wan_ctest_detS_{J9}/ckpt_16.pt"); _torch.save(Kz, f"{td}/wan_ctest_detD1_{J9}/ckpt_16.pt"); _torch.save(Kz, f"{td}/wan_ctest_detD2_{J9}/ckpt_16.pt")
         rc_r, cj = _run()
         check("det F2 repro end to end: S differs from D1 / D2 only by a -0.0 at 16 -> RESTART_CHANGES (torch.equal would have said EXACT)",
@@ -1693,5 +1702,113 @@ if _torch is not None:
         rc_r, cj = _run()
         check("det F2 repro end to end: step-9 files under another gate key -> INVALID (structure at 9)", cj["reading"] == "INVALID"
               and not cj["structure"]["9"]["explicit_ok"], (cj.get("reading"), cj.get("structure")))
+
+# ---- job 3757463 fix: restore check v2 (could-not-run vs mismatch), verdict v2 (INVALID for tooling), reuse mode
+_r2 = open("scripts/wan_restore_check2.py").read(); _rcs = open("slurm/wan_resume_control.sh").read()
+check("3757463: the pinned v1 restore check / verdict stay untouched; v2 files are new",
+      WS.sha256_file("scripts/wan_restore_check.py") == "7d94dd7fe85fda204c0aeab3065ad791df870a56c8201e5db0ab74f79b80f0c6"
+      and WS.sha256_file("scripts/wan_resume_control_verdict.py") == "926a0672afd2939c6ff6253f49de58110945d8f58a1c0edb59ec11dcdae9746f")
+check("3757463: restore check v2 exits 0 PASS / 5 MISMATCH / 3 COULD_NOT_RUN and wraps every pre-comparison step",
+      "EXIT_OK, EXIT_MISMATCH, EXIT_COULD_NOT_RUN = 0, 5, 3" in _r2 and _r2.count("could_not_run(") >= 4 and 'resolve_wan(a.wan, A["wan"])' in _r2)
+check("3757463: the control slurm maps restore exit 3 -> INVALID (tooling), 5 -> FAIL_RESTORE, and uses the v2 files + reuse check",
+      '3) echo "RESUME_CONTROL INVALID (tooling)' in _rcs and '5) echo "RESUME_CONTROL FAIL_RESTORE' in _rcs and "wan_restore_check2.py restore" in _rcs
+      and "wan_resume_control_verdict2.py" in _rcs and "wan_resume_reuse_check.py --job $REUSE_JOB" in _rcs and "wan_restore_check.py " not in _rcs
+      and _rcs.index("scripts/wan_tests.py") < _rcs.index("mrv.wan_plan beat"))
+with _tf.TemporaryDirectory() as td:
+    _r = _sp.run([sys.executable, "scripts/wan_restore_check2.py", "restore", "--ckpt", f"{td}/missing.pt", "--out", f"{td}/r.json"], capture_output=True, text=True,
+                 env={**os.environ, "PYTHONPATH": os.getcwd()})
+    _j = json.load(open(f"{td}/r.json")) if os.path.exists(f"{td}/r.json") else {}
+    check("3757463 repro: a restore check that cannot load its input exits 3 with ran false / COULD_NOT_RUN (not 5, not 1)",
+          _r.returncode == 3 and _j.get("ran") is False and _j.get("status") == "COULD_NOT_RUN", (_r.returncode, _j.get("status"), _r.stdout[-200:]))
+    os.makedirs(f"{td}/rc"); open(f"{td}/rc/control.sh", "w").write("")
+    # reuse check: a tampered step-8 file is refused before anything runs
+    J7 = "7777"
+    for k in ("A1", "A2"):
+        os.makedirs(f"{td}/wan_ctest_ctl{k}_{J7}")
+        open(f"{td}/wan_ctest_ctl{k}_{J7}/ckpt_8.pt", "wb").write(k.encode() * 100)
+    os.makedirs(f"{td}/wan_resume_control_{J7}")
+    open(f"{td}/wan_resume_control_{J7}/step8.sha256", "w").write("".join(f"{WS.sha256_file(f'{td}/wan_ctest_ctl{k}_{J7}/ckpt_8.pt')}  {td}/wan_ctest_ctl{k}_{J7}/ckpt_8.pt\n" for k in ("A1", "A2")))
+    open(f"{td}/wan_ctest_ctlA2_{J7}/ckpt_8.pt", "ab").write(b"x")
+    _r = _sp.run([sys.executable, "scripts/wan_resume_reuse_check.py", "--job", J7, "--root", td, "--out", f"{td}/reuse.json"], capture_output=True, text=True,
+                 env={**os.environ, "PYTHONPATH": os.getcwd()})
+    check("3757463 reuse repro: an A2 step-8 file that differs from step8.sha256 -> refused (exit 2) before anything runs, no record",
+          _r.returncode == 2 and "REUSE refused" in _r.stdout and not os.path.exists(f"{td}/reuse.json"), _r.stdout[-200:])
+    os.remove(f"{td}/wan_resume_control_{J7}/step8.sha256")
+    _r = _sp.run([sys.executable, "scripts/wan_resume_reuse_check.py", "--job", J7, "--root", td, "--out", f"{td}/reuse.json"], capture_output=True, text=True,
+                 env={**os.environ, "PYTHONPATH": os.getcwd()})
+    check("3757463 reuse repro: no step8.sha256 -> refused", _r.returncode == 2)
+    _r = _sp.run([sys.executable, "scripts/wan_resume_control_verdict2.py", "--job", "1", "--freeze", f"{td}/none.md", "--root", td],
+                 capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+    check("3757463: verdict v2 refuses (exit 2) unless its files are pinned", _r.returncode == 2 and "REFUSED" in _r.stdout)
+if _torch is not None:
+    with _tf.TemporaryDirectory() as td:
+        # restore check v2 with a model that cannot be built (bogus Wan path) -> exit 3, path source recorded; a staged folder with
+        # both configs is preferred, one without them is not
+        ck8 = _mk(8); ck8["args"] = {"wan": f"{td}/nowhere", "rank": 4, "tok_ticks": "last", "use_tokens": True, "grad_ckpt": False, "seed": 0,
+                                     "lr": 1e-4, "warmup": 500, "prompt_embed": ""}
+        _torch.save(ck8, f"{td}/c8.pt")
+        os.makedirs(f"{td}/staged/transformer"); os.makedirs(f"{td}/staged/vae")
+        for sub in ("transformer", "vae"):
+            open(f"{td}/staged/{sub}/config.json", "w").write("not json: fails fast")  # never a buildable config (a {} config builds a full-size Wan)
+        os.makedirs(f"{td}/empty")
+        for nm_, wan_, src_ in (("a loadable-looking staged folder", f"{td}/staged", "staged folder"), ("a staged folder without configs", f"{td}/empty", "recipe repo id")):
+            _r = _sp.run([sys.executable, "scripts/wan_restore_check2.py", "restore", "--ckpt", f"{td}/c8.pt", "--wan", wan_, "--out", f"{td}/r.json"],
+                         capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd(), "HF_HUB_OFFLINE": "1"})
+            _j = json.load(open(f"{td}/r.json"))
+            check(f"3757463 repro: model not buildable from {nm_} -> exit 3 COULD_NOT_RUN, source '{src_}' recorded",
+                  _r.returncode == 3 and _j.get("status") == "COULD_NOT_RUN" and str(_j.get("wan_source", "")).startswith(src_), (_r.returncode, _j.get("wan_source"), _j.get("error")))
+        # verdict v2 end to end: could-not-run -> INVALID; a real mismatch -> FAIL_RESTORE; all equal -> the FROZEN checker appends a plain PASS
+        R_, JF, JA = td, "8888", "7777"
+        K16v = _mk(16)
+        for k, j in (("A1", JA), ("A2", JA)):
+            os.makedirs(f"{td}/wan_ctest_ctl{k}_{j}", exist_ok=True); _torch.save(K16v, f"{td}/wan_ctest_ctl{k}_{j}/ckpt.pt")
+        _torch.save(_mk(8), f"{td}/wan_ctest_ctlA1_{JA}/ckpt_8.pt")
+        for i in range(1, 5):
+            os.makedirs(f"{td}/wan_ctest_ctlF{i}_{JF}"); _torch.save(K16v, f"{td}/wan_ctest_ctlF{i}_{JF}/ckpt.pt")
+        for k in ("A", "B"):
+            os.makedirs(f"{td}/wan_ctest_res{k}_3757188"); _torch.save(K16v, f"{td}/wan_ctest_res{k}_3757188/ckpt.pt")
+        Dv = f"{td}/wan_resume_control_{JF}"; os.makedirs(Dv)
+        fzv = f"{td}/FREEZE.md"
+        open(fzv, "w").write("```\n" + "".join(f"{WS.sha256_file(f_)}  {f_}\n" for f_ in ("scripts/wan_resume_control_verdict2.py", "scripts/wan_restore_check2.py",
+                                                                                         "scripts/wan_resume_summary.py", "mrv/wan_resume_ctl.py")) + "```\n")
+        a18 = WS.sha256_file(f"{td}/wan_ctest_ctlA1_{JA}/ckpt_8.pt"); v2sha = WS.sha256_file("scripts/wan_restore_check2.py")
+        def _vrun(restore, u9):
+            json.dump(restore, open(f"{Dv}/restore.json", "w")); json.dump(u9, open(f"{Dv}/update9.json", "w"))
+            with _cl.redirect_stdout(_io.StringIO()):
+                _spv = _ilu.spec_from_file_location("vd2", "scripts/wan_resume_control_verdict2.py"); VD2 = _ilu.module_from_spec(_spv); _spv.loader.exec_module(VD2)
+                rc_ = VD2.main(["--job", JF, "--ab_job", JA, "--root", R_, "--freeze", fzv, "--gates", f"{td}/gates.jsonl"])
+            return rc_, json.load(open(f"{Dv}/verdict.json"))
+        okU9 = {"ok": True, "ran": True, "restore_check_sha256": v2sha}
+        rc_, vj = _vrun({"ok": False, "ran": False, "status": "COULD_NOT_RUN", "restore_check_sha256": v2sha, "stage": "build model", "error": "OSError"}, okU9)
+        check("3757463 repro (verdict v2): the restore check could NOT run -> INVALID (tooling), nothing appended",
+              vj["verdict"] == "INVALID" and vj["tooling"] and not os.path.exists(f"{td}/gates.jsonl"), (vj["verdict"], vj["why"]))
+        rc_, vj = _vrun({"ok": False, "ran": True, "status": "MISMATCH", "restore_check_sha256": v2sha, "ckpt_sha256": a18}, okU9)
+        check("verdict v2: the restore RAN and found a mismatch -> FAIL_RESTORE, nothing appended", vj["verdict"] == "FAIL_RESTORE" and not os.path.exists(f"{td}/gates.jsonl"), vj["verdict"])
+        rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": "0" * 64}, okU9)
+        check("verdict v2: a restore PASS for another file than A1's ckpt_8.pt -> INVALID (tooling)", vj["verdict"] == "INVALID", vj["verdict"])
+        rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18}, {"ok": False, "ran": False, "status": "COULD_NOT_RUN", "restore_check_sha256": v2sha})
+        check("verdict v2: the update-9 check could not run (forks present) -> INVALID (tooling)", vj["verdict"] == "INVALID", vj["verdict"])
+        rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18}, okU9)
+        gl = [json.loads(l) for l in open(f"{td}/gates.jsonl") if l.strip()] if os.path.exists(f"{td}/gates.jsonl") else []
+        check("verdict v2 (reuse: A1 / A2 from another job): restore + update 9 + four forks equal -> PASS appended by the FROZEN checker itself (plain, once)",
+              rc_ == 0 and vj["verdict"] == "PASS" and vj["ab_job"] == JA and len(gl) == 1 and gl[0]["kind"] == "resume_test" and gl[0]["status"] == "PASS"
+              and "adjudicated" not in gl[0], (vj["verdict"], vj["why"], gl))
+if _torch is not None:
+    with _tf.TemporaryDirectory() as td:
+        J6 = "6666"
+        k8, k16 = _mk(8), _mk(16)
+        for k in ("A1", "A2"):
+            d = f"{td}/wan_ctest_ctl{k}_{J6}"; os.makedirs(d)
+            _torch.save(k8, f"{d}/ckpt_8.pt"); _torch.save(k16, f"{d}/ckpt_16.pt"); _torch.save(k16, f"{d}/ckpt.pt")
+            open(f"{d}/log.jsonl", "w").write(json.dumps({"update": 1, "batch_sha": "a"}) + "\n" + json.dumps({"update": 16, "batch_sha": "b"}) + "\n")
+        os.makedirs(f"{td}/wan_resume_control_{J6}")
+        open(f"{td}/wan_resume_control_{J6}/step8.sha256", "w").write("".join(f"{WS.sha256_file(f'{td}/wan_ctest_ctl{k}_{J6}/ckpt_8.pt')}  {td}/wan_ctest_ctl{k}_{J6}/ckpt_8.pt\n" for k in ("A1", "A2")))
+        _rr = lambda: _sp.run([sys.executable, "scripts/wan_resume_reuse_check.py", "--job", J6, "--root", td, "--out", f"{td}/reuse.json"], capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": os.getcwd()})
+        _r = _rr()
+        check("3757463 reuse: intact A1 / A2 (step-8 hashes, step-16 files under the same key, update-16 logs) -> verified, hashes recorded",
+              _r.returncode == 0 and len(json.load(open(f"{td}/reuse.json"))["files"]) == 6, _r.stdout[-300:])
+        kx = _cp.deepcopy(k16); kx["init_sha"] = "other"; _torch.save(kx, f"{td}/wan_ctest_ctlA2_{J6}/ckpt_16.pt")
+        check("3757463 reuse repro: an A2 step-16 file from another run (init sha differs) -> refused", _rr().returncode == 2)
 print(f"WAN_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

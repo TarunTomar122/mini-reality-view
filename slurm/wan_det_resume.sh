@@ -9,7 +9,8 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 #   smoke  : 2 strict updates under the profiler (--smoke 1): fails loudly with the offending op (exit 11) and records the
 #            ACTUAL attention dispatch on Wan's forward / backward in runs/wan_det_resume_<job>/det_smoke.json
 #   S      : 16 straight updates, the frozen resume-test recipe + --save_at 8,9,16 (outside the recipe and the gate key)
-#   R      : scripts/wan_restore_check.py restore on S's ckpt_8.pt (exact, by name); a mismatch stops the job (exit 5)
+#   R      : scripts/wan_restore_check2.py restore on S's ckpt_8.pt (exact, by name): a mismatch stops the job (exit 5, FAIL_RESTORE);
+#            a check that could NOT run stops it as INVALID (tooling, exit 3)
 #   D1, D2 : fresh processes, each --resume from a SHA-verified byte copy of S's ckpt_8.pt to update 16, --save_at 9,16
 # The CPU test suite runs BEFORE the billed outer heartbeat (Neon 17:30); the heartbeat (S1 ledger, kind alloc_det_resume)
 # then charges everything else. Nothing is written to the gate registry; the CPU comparison (bitwise at 9 and 16, the two
@@ -30,7 +31,7 @@ MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}; SDPA=${SDPA:-default}
 OLD=${OLD:-3757188}
 [ -s "$MANIFEST" ] || { echo "MANIFEST $MANIFEST missing"; exit 2; }
 [ -s runs/wan_ctest_resB_$OLD/log.jsonl ] || { echo "old leg B log runs/wan_ctest_resB_$OLD/log.jsonl missing (update-9 reference)"; exit 2; }
-for f in scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check.py; do
+for f in scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check2.py; do
   grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "DET_RESUME refused: $f not pinned in council/FREEZE-s1.md"; exit 2; }
 done
 STAGE=/dev/shm/mrv_$J
@@ -38,7 +39,7 @@ O=runs/wan_det_resume_$J; mkdir -p $O
 SM=runs/wan_ctest_detsmoke_$J; S=runs/wan_ctest_detS_$J; D1=runs/wan_ctest_detD1_$J; D2=runs/wan_ctest_detD2_$J
 for d in $SM $S $D1 $D2; do [ -e $d ] && { echo "$d exists: refusing to reuse"; exit 2; }; done
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
-sha256sum scripts/train_wan_teacher.py scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check.py slurm/wan_det_resume.sh $MANIFEST
+sha256sum scripts/train_wan_teacher.py scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check2.py slurm/wan_det_resume.sh $MANIFEST
 echo "start $(date -u) on $(hostname) deterministic replay micro=$MICRO grad_ckpt=$GRAD_CKPT sdpa=$SDPA manifest=$MANIFEST stage=$STAGE"
 $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }   # BEFORE the billed heartbeat (Neon 17:30)
 $PY -m mrv.wan_stage memcheck --manifest $MANIFEST --no_dev || { echo "memory request too small for the stage-in"; exit 9; }
@@ -72,8 +73,13 @@ S8=$(sha256sum $S/ckpt_8.pt | cut -d' ' -f1); echo "$S8  $S/ckpt_8.pt" | tee $O/
 # Neon F1: the control's exact restore check (by name: values / dtypes / order, Adam slots / steps / groups, four RNG states) on
 # S's step-8 file BEFORE any restart; a mismatch stops the job (the replay would test nothing)
 echo "== $(date -u +%H:%M:%S) restore"
-run_fg $PY scripts/wan_restore_check.py restore --ckpt $S/ckpt_8.pt --wan $STAGE/wan --out $O/restore.json \
-  || { echo "DET_RESUME FAIL_RESTORE: S/ckpt_8.pt does not restore bitwise (see $O/restore.json); no restarts run"; exit 5; }
+run_fg $PY scripts/wan_restore_check2.py restore --ckpt $S/ckpt_8.pt --wan $STAGE/wan --out $O/restore.json
+RST=$?
+case $RST in
+  0) ;;
+  5) echo "DET_RESUME FAIL_RESTORE: S/ckpt_8.pt was restored and is not bitwise (see $O/restore.json); no restarts run"; exit 5 ;;
+  *) echo "DET_RESUME INVALID (tooling): the restore check could NOT run (rc $RST, see $O/restore.json); nothing compared, no restarts run"; exit 3 ;;
+esac
 for n in 1 2; do
   eval F=\$D$n; mkdir -p $F; cp $S/ckpt_8.pt $F/ckpt.pt
   [ "$(sha256sum $F/ckpt.pt | cut -d' ' -f1)" = "$S8" ] || { echo "D$n copy differs from S/ckpt_8.pt"; exit 6; }

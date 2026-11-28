@@ -5,10 +5,12 @@ launcher only; the production-mode FAIL stays as it is.
 
 S = 16 straight updates under scripts/wan_det_launch.py; R = the exact restore check on S's ckpt_8.pt; D1, D2 = fresh-process
 resumes from SHA-verified copies of that file. Required, in this order (any failure decides the reading):
-  setup (F3)     : this comparator, the launcher and scripts/wan_restore_check.py pinned in council/FREEZE-s1.md; every leg's sidecar
+  setup (F3)     : this comparator, the launcher and scripts/wan_restore_check2.py pinned in council/FREEZE-s1.md; every leg's sidecar
                    (smoke, S, D1, D2): exit 0, strict deterministic algorithms ON with warn_only False, CUBLAS_WORKSPACE_CONFIG
                    ":4096:8" set before CUDA was initialised, cudnn deterministic / no benchmark, the launcher sha == the pinned one,
                    the target sha == the FROZEN trainer's pin;                                               else INVALID
+  tooling        : a restore record that says the check could NOT run (scripts/wan_restore_check2.py exit 3, "ran": false), was
+                   produced by another script, or is for another file than S's ckpt_8.pt -> INVALID (never FAIL_RESTORE: job 3757463)
   restore (F1)   : restore.json PASS by the pinned restore check, for exactly S's ckpt_8.pt (sha recorded); the update-9 report
                    (mrv.wan_resume_ctl.update9_report) on D1 / D2: same batch hash and lr, = old leg B's update 9, = warm-up;
                                                                                                              else FAIL_RESTORE
@@ -30,7 +32,8 @@ from mrv import wan_resume_ctl as RC
 LEGS = ("S", "D1", "D2")
 PAIRS = (("S", "D1"), ("S", "D2"), ("D1", "D2"))
 GATE_KEY = "6a01139c7338c56b"
-PINNED = ("scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_restore_check.py")
+RESTORE = "scripts/wan_restore_check2.py"
+PINNED = ("scripts/wan_det_compare.py", "scripts/wan_det_launch.py", RESTORE)
 TRAINER = "scripts/train_wan_teacher.py"
 
 
@@ -130,10 +133,12 @@ def sidecar_ok(sc, trainer_pin, launcher_sha):
     return not why, why
 
 
-def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True, restore_failed=False):
+def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True, restore_failed=False, restore_tooling=False):
     """eq: {9: {"S_D1", "S_D2", "D1_D2"}, 16: {...}} raw-byte equality; sidecars: launcher records of every leg;
     restore_failed: a restore record EXISTS and is not a PASS for S's step-8 file (the job then stops before D1 / D2, so their
     sidecars are missing) -> FAIL_RESTORE takes precedence over the missing-leg reading (Neon F1b)"""
+    if restore_tooling:
+        return "INVALID", "tooling: the restore check could not run / is not the pinned v2 / is for another file (nothing was compared)"
     if restore_failed:
         return "FAIL_RESTORE", "the restore check ran and did not pass for S's step-8 file (D1 / D2 not run)"
     refused = [s.get("refused_op") for s in sidecars if s.get("status") == "DET_OP_REFUSED"]
@@ -207,7 +212,10 @@ def main(argv=None):
     s8_sha = sha(s8) if os.path.exists(s8) else None
     # ---- restore + update 9 (F1)
     rst = json.load(open(f"{D}/restore.json")) if os.path.exists(f"{D}/restore.json") else {"ok": False, "why": ["no restore record"]}
-    restore_pass = bool(rst.get("ok")) and rst.get("restore_check_sha256") == sha("scripts/wan_restore_check.py") and rst.get("ckpt_sha256") == s8_sha and s8_sha is not None
+    rst_exists = os.path.exists(f"{D}/restore.json")
+    restore_tooling = rst_exists and (rst.get("ran") is False or rst.get("status") == "COULD_NOT_RUN" or rst.get("restore_check_sha256") != sha(RESTORE)
+                                      or s8_sha is None or rst.get("ckpt_sha256") != s8_sha)
+    restore_pass = (not restore_tooling) and bool(rst.get("ok")) and rst_exists
     u9 = {"ok": False, "why": ["S/ckpt_8.pt missing"]}
     if s8_sha:
         A8 = load(s8)["args"]
@@ -238,9 +246,9 @@ def main(argv=None):
         pr = {f"{x}_{y}": bit_equal(cks[x], cks[y]) for x, y in PAIRS}
         res["at"][step] = pr
         eq[step] = {k: v["equal"] for k, v in pr.items()}
-    restore_failed = os.path.exists(f"{D}/restore.json") and not restore_pass  # Neon F1b
-    v, why = reading(eq, [side[k] for k in ("smoke",) + LEGS], st_ok, setup_ok, restore_ok, restore_failed)
-    res.update(reading=v, why=why, setup_ok=setup_ok, restore_ok=restore_ok, structural_ok=st_ok, gate_registry_written=False,
+    restore_failed = rst_exists and not restore_tooling and not restore_pass  # Neon F1b: the check RAN and found a mismatch
+    v, why = reading(eq, [side[k] for k in ("smoke",) + LEGS], st_ok, setup_ok, restore_ok, restore_failed, restore_tooling)
+    res.update(reading=v, why=why, setup_ok=setup_ok, restore_ok=restore_ok, structural_ok=st_ok, restore_tooling=restore_tooling, gate_registry_written=False,
                note="nothing is written to the gate registry; the production-mode FAIL stays; the council decides any record")
     out = a.out or f"{D}/compare.json"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)

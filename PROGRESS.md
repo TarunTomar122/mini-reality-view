@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-28 17:49 UTC — deterministic replay prepared (e7816d6, not submitted); Neon: VERIFIED no (3 fixes) -> builder
+- Files: scripts/wan_det_launch.py (strict deterministic algorithms with warn_only False, CUBLAS_WORKSPACE_CONFIG before CUDA init, cuDNN deterministic, default SDPA with recorded dispatch, refused op -> exit 11 with its name; runs the frozen trainer unchanged via runpy, gate key unchanged), scripts/wan_det_compare.py, slurm/wan_det_resume.sh (tests before the billed heartbeat; strict 2-update smoke with profiler; S to 16 with --save_at 8,9,16; D1 / D2 from hash-checked copies of S's step-8 file). Runs only on INCONCLUSIVE / DIAGNOSE; diagnostic only.
+- Neon (council/det-replay-verify-neon.md) blocking fixes: the exact restore check + update-9 report missing before D1 / D2; torch.equal treats +0.0 / -0.0 as equal (needs raw-byte equality) and structural checks only at step 16 (also needed at 9); sidecar settings, the step-8 sha and the pins not asserted. Sent to the builder; re-verify, then pin.
+- Control 3757463: A1 done 17:46 (37 min incl. 25 min staging at ~65 MB/s), A2 running; verdict ~18:35-18:45.
+
 ## 2026-11-28 17:36 UTC — Neon guard 17:30
 - Verified: 19 frozen files byte-identical / read-only on both sides; control 3757463 running, verdict 3757464 pending; S1 ledger 5.1558 slice-h; causal suite 53 PASS; ovf-vid2 3757455 (the side chat's aligned-clip re-render) completed 17:04 off both ledgers.
 - Corrections: (1) the S2 plan is NOT fully converged — still open between the two swaps: the Q1 fallback below the 0.90 decider, Q3 critic rollouts (1 reused + 4 fresh vs 5 fresh), the Q7 split / diagnostic steps and the Q8 EMA start (update 200 vs 0), besides batch / floor / long-rollout start / timing slot; my 16:39 entry overstated it. (2) README said full S1 training starts automatically behind the resume check — stale since the FAIL; README now states the failure and the hold.

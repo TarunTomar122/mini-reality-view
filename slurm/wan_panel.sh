@@ -27,6 +27,6 @@ if [ $PHASE = render ]; then
   trap stop_beat EXIT
   trap 'stop_beat; exit 143' TERM INT
 fi
-# Neon 13:30: the CPU test suite runs AFTER the heartbeat starts, so its slice minutes are charged to the S1 ledger
-.venv/bin/python scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }
+# Neon 15:30: no CPU test suite in the panel allocation (~3.4 slice-min); the code it covers is frozen (council/FREEZE-s1.md) and the
+# suite runs at the start of every trainer job
 .venv/bin/python scripts/wan_panel.py --phase $PHASE --ckpt $CK --name $NAME --stage $STAGE --ledger $LEDGER --budget_hours $BUDGET "$@"

@@ -1,4 +1,5 @@
 # S1 resume test FAILED (3757188) — council round (brief written 16:31 UTC). Production is blocked in code until a resume PASS exists.
+CORRECTION (Fable + Neon, after the brief was sent): the 20 failures are the checker's print cap (failing[:20]) — the true count is larger; not all LoRA-B (blocks.0.attn2.gate fails); Adam first moments DO fail (worst 15.52x) — 'adam_per_param_equal' compares step counts only; grad norms already differ at update 1 before any resume (2.1530 vs 2.1531). Ledger 4.6555 slice-h.
 Evidence (logs2/wan-resume-3757188.out, RESUME_CHECK line; runs/wan_gates/gates.jsonl has resume_test FAIL for key 6a01139c7338c56b):
 - Leg A (16 straight updates) vs leg B (8 + resume + 8): step [16,16]; batch chain equal; init equal; Adam step counts equal per
   parameter; adam_per_param_equal TRUE (no Adam-moment failures); 20 of 643 WEIGHT tensors exceed the frozen per-tensor tolerance

@@ -1,0 +1,76 @@
+#!/bin/bash
+#SBATCH --signal=B:USR1@300
+export MRV_ALLOC_T0=$(date +%s.%N)
+# Deterministic replay (council/review-20261128-1730-fable.md option (iii) as amended by -swap-astra.md; NOT signed yet: prepare
+# only). ONE slice allocation; the FROZEN trainer runs UNCHANGED under scripts/wan_det_launch.py in every process (strict
+# deterministic algorithms, CUBLAS_WORKSPACE_CONFIG=:4096:8 before CUDA init, cudnn deterministic / no benchmark; attention:
+# SDPA=default lets torch pick its deterministic FA2 / efficient backward (Neon 17:30), SDPA=math is the fallback). Same staging
+# (one stage-in, re-hashed on reuse), manifest, MICRO=1 GRAD_CKPT=0 and gate key as the signed setting:
+#   smoke  : 2 strict updates under the profiler (--smoke 1): fails loudly with the offending op (exit 11) and records the
+#            ACTUAL attention dispatch on Wan's forward / backward in runs/wan_det_resume_<job>/det_smoke.json
+#   S      : 16 straight updates, the frozen resume-test recipe + --save_at 8,9,16 (outside the recipe and the gate key)
+#   D1, D2 : fresh processes, each --resume from a SHA-verified byte copy of S's ckpt_8.pt to update 16, --save_at 9,16
+# The CPU test suite runs BEFORE the billed outer heartbeat (Neon 17:30); the heartbeat (S1 ledger, kind alloc_det_resume)
+# then charges everything else. Nothing is written to the gate registry; the CPU comparison (bitwise at 9 and 16, the two
+# frozen-checker reports archived as "deterministic replay", uncapped counts, per-update cost) records evidence only:
+#   M=$(.venv/bin/python -m mrv.wan_stage need --manifest data/wan_manifest_v1.json --no_dev)      # ~170G
+#   sbatch -w saxa --gres=gpu:h200_3g.71gb:1 --cpus-per-task=8 --mem=$M --time=1:30:00 -J wan-det -o logs2/%x-%j.out slurm/wan_det_resume.sh
+#   sbatch -d afterany:<that job> --cpus-per-task=4 --mem=32G --time=0:30:00 -J wan-detcmp -o logs2/%x-%j.out \
+#          slurm/py.sbatch scripts/wan_det_compare.py --job <that job>
+# Refuses to start unless the launcher and the comparison are pinned in council/FREEZE-s1.md (Neon-verified).
+cd $HOME/mini-reality-view
+export PYTHONUNBUFFERED=1 PYTHONPATH=$PWD HF_HOME=$PWD/hf HF_HUB_OFFLINE=1 TMPDIR=$PWD/tmp
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MALLOC_ARENA_MAX=2
+export CUBLAS_WORKSPACE_CONFIG=:4096:8   # also set by the launcher before torch initialises CUDA
+mkdir -p $TMPDIR logs2
+PY=.venv/bin/python; J=${SLURM_JOB_ID:-manual}; LEDGER=runs/wan_s1_ledger.jsonl
+MANIFEST=${MANIFEST:-data/wan_manifest_v1.json}; export MRV_MANIFEST=$MANIFEST
+MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}; SDPA=${SDPA:-default}
+[ -s "$MANIFEST" ] || { echo "MANIFEST $MANIFEST missing"; exit 2; }
+for f in scripts/wan_det_launch.py scripts/wan_det_compare.py; do
+  grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "DET_RESUME refused: $f not pinned in council/FREEZE-s1.md"; exit 2; }
+done
+STAGE=/dev/shm/mrv_$J
+O=runs/wan_det_resume_$J; mkdir -p $O
+SM=runs/wan_ctest_detsmoke_$J; S=runs/wan_ctest_detS_$J; D1=runs/wan_ctest_detD1_$J; D2=runs/wan_ctest_detD2_$J
+for d in $SM $S $D1 $D2; do [ -e $d ] && { echo "$d exists: refusing to reuse"; exit 2; }; done
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
+sha256sum scripts/train_wan_teacher.py scripts/wan_det_launch.py scripts/wan_det_compare.py slurm/wan_det_resume.sh $MANIFEST
+echo "start $(date -u) on $(hostname) deterministic replay micro=$MICRO grad_ckpt=$GRAD_CKPT sdpa=$SDPA manifest=$MANIFEST stage=$STAGE"
+$PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }   # BEFORE the billed heartbeat (Neon 17:30)
+$PY -m mrv.wan_stage memcheck --manifest $MANIFEST --no_dev || { echo "memory request too small for the stage-in"; exit 9; }
+export WAN_LEDGER_OUTER=1
+$PY -m mrv.wan_plan beat $LEDGER alloc_det_resume & BEAT=$!
+stop_beat() { kill -TERM $BEAT 2>/dev/null; wait $BEAT 2>/dev/null; }
+cleanup() { stop_beat; [ -n "$STAGE" ] && rm -rf "$STAGE"; }
+trap cleanup EXIT
+TPID=
+on_sig() {
+  if [ -n "$TPID" ] && kill -0 $TPID 2>/dev/null; then echo "forwarding $1 to $TPID"; kill -$1 $TPID
+  elif [ "$1" != USR1 ]; then cleanup; exit 143; fi
+}
+trap 'on_sig USR1' USR1
+trap 'on_sig TERM' TERM
+trap 'on_sig INT' INT
+run_fg() { "$@" & TPID=$!; local rc; while :; do wait $TPID; rc=$?; kill -0 $TPID 2>/dev/null || break; done; TPID=; return $rc; }
+L="$PY scripts/wan_det_launch.py --sdpa $SDPA"
+TA="--ledger $LEDGER --manifest $MANIFEST --micro $MICRO --grad_ckpt $GRAD_CKPT --stage_dir $STAGE --keep_stage 1"
+C="--resume_test --kind resume_test --save_every 8 --val_every 0"   # the frozen resume-test recipe (slurm/wan_teacher.sh) minus --steps
+leg() {  # leg NAME SMOKE OUT extra-trainer-args...
+  local name=$1 smoke=$2 out=$3; shift 3
+  echo "== $(date -u +%H:%M:%S) $name"
+  run_fg $L --smoke $smoke --sidecar $O/det_$name.json -- $TA --out $out $C "$@"; local rc=$?
+  if [ $rc -eq 11 ]; then echo "DET_RESUME $name: DET_OP_REFUSED (see $O/det_$name.json); replay void, no further legs"; exit 11; fi
+  [ $rc -eq 0 ] || { echo "DET_RESUME $name failed rc=$rc (see $O/det_$name.json)"; exit 4; }
+}
+leg smoke 1 $SM --steps 2 --save_at 2
+leg S 0 $S --steps 16 --save_at 8,9,16
+S8=$(sha256sum $S/ckpt_8.pt | cut -d' ' -f1); echo "$S8  $S/ckpt_8.pt" | tee $O/step8.sha256
+for n in 1 2; do
+  eval F=\$D$n; mkdir -p $F; cp $S/ckpt_8.pt $F/ckpt.pt
+  [ "$(sha256sum $F/ckpt.pt | cut -d' ' -f1)" = "$S8" ] || { echo "D$n copy differs from S/ckpt_8.pt"; exit 6; }
+  leg D$n 0 $F --steps 16 --save_at 9,16 --resume
+done
+sha256sum $S/ckpt_9.pt $S/ckpt_16.pt $D1/ckpt_9.pt $D1/ckpt_16.pt $D2/ckpt_9.pt $D2/ckpt_16.pt | tee $O/checkpoints.sha256
+echo "DET_RESUME done $(date -u); next (CPU): scripts/wan_det_compare.py --job $J"
+exit 0

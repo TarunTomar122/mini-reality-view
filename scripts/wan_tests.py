@@ -1466,5 +1466,136 @@ else:
     W_ = _cp.deepcopy(X); W_["opt"]["state"][3]["exp_avg_sq"][0] = float("nan")
     check("distance / summary: a non-finite moment -> infinite distance and a non-finite count", RCm.distance(X, W_) == float("inf")
           and RCm.family_counts(X, W_)["exp_avg_sq"]["nonfinite"] == 1)
+
+# ---- deterministic replay (council/review-20261128-1730-fable.md option (iii) as amended by -swap-astra.md; prepared, not signed)
+_dls = open("scripts/wan_det_launch.py").read(); _dsh = open("slurm/wan_det_resume.sh").read(); _dcs = open("scripts/wan_det_compare.py").read()
+check("det launcher: the frozen trainer is executed unchanged by path (runpy, original argv; its bytes only read), so CODE_SHA / evidence / gate key "
+      "are unchanged", 'runpy.run_path(target, run_name="__main__")' in _dls and 'TRAINER = "scripts/train_wan_teacher.py"' in _dls
+      and 'open(target, "rb")' in _dls and "open(target, \"w" not in _dls and "CODE_SHA = WC.code_sha(__file__," in open("scripts/train_wan_teacher.py").read()
+      and not any(f in WP.EVIDENCE_FILES for f in ("scripts/wan_det_launch.py", "scripts/wan_det_compare.py", "slurm/wan_det_resume.sh")))
+check("det launcher: strict mode only (warn_only=False), default attention left to torch's deterministic FA2 / efficient paths, math only on request",
+      "torch.use_deterministic_algorithms(True, warn_only=False)" in _dls and "warn_only=True)" not in _dls and '"--sdpa": "default"' in _dls
+      and 'if sdpa == "math":' in _dls)
+check("det slurm: tests BEFORE the billed heartbeat; strict 2-update smoke with dispatch record; S straight (--save_at 8,9,16); D1 / D2 resume "
+      "SHA-verified copies of S's step-8 file (--save_at 9,16); refused op stops cleanly; nothing passed to the gate registry; pins required",
+      _dsh.index("scripts/wan_tests.py") < _dsh.index("mrv.wan_plan beat") and "leg smoke 1 $SM --steps 2 --save_at 2" in _dsh
+      and "leg S 0 $S --steps 16 --save_at 8,9,16" in _dsh and "leg D$n 0 $F --steps 16 --save_at 9,16 --resume" in _dsh
+      and "cp $S/ckpt_8.pt $F/ckpt.pt" in _dsh and '"$S8" ] ||' in _dsh and "exit 11; fi" in _dsh and " --gates " not in _dsh
+      and "not pinned in council/FREEZE-s1.md" in _dsh and 'C="--resume_test --kind resume_test --save_every 8 --val_every 0"' in _dsh
+      and "beat $LEDGER alloc_det_resume" in _dsh and 'SDPA=${SDPA:-default}' in _dsh)
+check("det compare: the frozen checker runs WITHOUT --gates and nothing is written to the gate registry",
+      '[sys.executable, "scripts/wan_resume_check.py", a_ck, b_ck]' in _dcs and '"--gates"' not in _dcs and "gate_append" not in _dcs
+      and '"deterministic replay (no --gates)"' in _dcs)
+_spec2 = _ilu.spec_from_file_location("wan_det_compare", "scripts/wan_det_compare.py"); DCMP = _ilu.module_from_spec(_spec2); _spec2.loader.exec_module(DCMP)
+_ok = {"status": "ok", "exit_code": 0}
+_T = {"S_D1": True, "S_D2": True, "D1_D2": True}
+for nm_, eq_, sc_, st_, want in (("S == D1 == D2 at 9 and 16", {9: _T, 16: _T}, [_ok] * 4, True, "EXACT"),
+                                 ("D1 == D2 != S at 16 only", {9: _T, 16: {"S_D1": False, "S_D2": False, "D1_D2": True}}, [_ok] * 4, True, "RESTART_CHANGES"),
+                                 ("D1 == D2 != S already at 9", {9: {"S_D1": False, "S_D2": False, "D1_D2": True}, 16: {"S_D1": False, "S_D2": False, "D1_D2": True}},
+                                  [_ok] * 4, True, "RESTART_CHANGES"),
+                                 ("D1 != D2", {9: _T, 16: {"S_D1": True, "S_D2": False, "D1_D2": False}}, [_ok] * 4, True, "NOT_REPEATABLE"),
+                                 ("an op refused deterministic mode", {9: _T, 16: _T}, [_ok, {"status": "DET_OP_REFUSED", "exit_code": 11, "refused_op": "index_add_cuda_"}, _ok, _ok],
+                                  True, "NOT_REPEATABLE"),
+                                 ("a leg missing", {9: _T, 16: _T}, [_ok, _ok, _ok, {"status": "missing", "exit_code": -1}], True, "NOT_REPEATABLE"),
+                                 ("step-9 files missing", {16: _T}, [_ok] * 4, True, "NOT_REPEATABLE"),
+                                 ("bitwise but a frozen structural check failed", {9: _T, 16: _T}, [_ok] * 4, False, "NOT_REPEATABLE")):
+    check(f"det compare reading: {nm_} -> {want}", DCMP.reading(eq_, sc_, st_)[0] == want, DCMP.reading(eq_, sc_, st_))
+check("det compare reading: RESTART_CHANGES says whether the divergence is already at update 9",
+      "already at update 9" in DCMP.reading({9: {"S_D1": False, "S_D2": False, "D1_D2": True}, 16: {"S_D1": False, "S_D2": False, "D1_D2": True}}, [_ok] * 4)[1])
+if _torch is None:
+    print("SKIP det launcher / compare tensors (torch unavailable here; runs in every slurm job)")
+else:
+    with _tf.TemporaryDirectory() as td:
+        tgt = f"{td}/dummy_trainer.py"
+        open(tgt, "w").write(
+            "import json, os, sys, torch, torch.nn.functional as F\n"
+            "mode = sys.argv[1]\n"
+            "q = torch.randn(1, 2, 8, 4, requires_grad=True); F.scaled_dot_product_attention(q, q, q).sum().backward()\n"
+            "rec = {'file': __file__, 'argv': sys.argv, 'det': torch.are_deterministic_algorithms_enabled(),\n"
+            "       'warn_only': torch.is_deterministic_algorithms_warn_only_enabled(), 'cudnn_det': torch.backends.cudnn.deterministic,\n"
+            "       'cudnn_bench': torch.backends.cudnn.benchmark, 'cublas': os.environ.get('CUBLAS_WORKSPACE_CONFIG'),\n"
+            "       'math': torch.backends.cuda.math_sdp_enabled(), 'flash': torch.backends.cuda.flash_sdp_enabled(),\n"
+            "       'mem': torch.backends.cuda.mem_efficient_sdp_enabled()}\n"
+            "json.dump(rec, open(sys.argv[2], 'w'))\n"
+            "if mode == 'refuse': raise RuntimeError(\"index_add_cuda_ does not have a deterministic implementation, but you set 'torch.use_deterministic_algorithms(True)'\")\n"
+            "if mode == 'thread': raise SystemExit(\"data producer failed: RuntimeError('scatter_add_cuda_kernel does not have a deterministic implementation')\")\n"
+            "if mode == 'four': raise SystemExit(4)\n")
+        def _launch(mode, *extra):
+            r = _sp.run([sys.executable, "scripts/wan_det_launch.py", "--sidecar", f"{td}/side_{mode}.json", "--target", tgt, *extra, "--", mode, f"{td}/seen_{mode}.json"],
+                        capture_output=True, text=True, env={**{k: v for k, v in os.environ.items() if k != "CUBLAS_WORKSPACE_CONFIG"}, "PYTHONPATH": os.getcwd()})
+            return r, json.load(open(f"{td}/side_{mode}.json")), (json.load(open(f"{td}/seen_{mode}.json")) if os.path.exists(f"{td}/seen_{mode}.json") else {})
+        r0, s0, seen = _launch("ok")
+        check("det launcher: the target runs with strict deterministic algorithms (errors, not warnings), cudnn deterministic / no benchmark, "
+              "CUBLAS_WORKSPACE_CONFIG=:4096:8; default attention flags untouched (FA2 / efficient allowed)",
+              r0.returncode == 0 and seen.get("det") is True and seen.get("warn_only") is False and seen.get("cudnn_det") is True
+              and seen.get("cudnn_bench") is False and seen.get("cublas") == ":4096:8" and seen.get("flash") is True and seen.get("mem") is True, (r0.stderr[-300:], seen))
+        check("det launcher: the target sees its own path as __file__ and the original argv (so it hashes its own bytes as usual)",
+              seen.get("file") == tgt and seen.get("argv") == [tgt, "ok", f"{td}/seen_ok.json"])
+        check("det launcher: the sidecar records what torch reports was set, the target sha256, the label and exit 0",
+              s0["status"] == "ok" and s0["exit_code"] == 0 and s0["switches"]["deterministic_algorithms"] is True and s0["switches"]["deterministic_warn_only"] is False
+              and s0["switches"]["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8" and s0["switches"]["sdpa_mode"] == "default" and s0["target_sha256"] == WS.sha256_file(tgt)
+              and s0["label"] == "deterministic replay")
+        rm, sm, seenm = _launch("mathmode", "--sdpa", "math")
+        check("det launcher: --sdpa math restricts attention to the math backend (flash / efficient / cuDNN off)",
+              rm.returncode == 0 and seenm.get("math") is True and seenm.get("flash") is False and seenm.get("mem") is False and sm["switches"]["sdp_enabled_flags"]["flash"] is False)
+        rs, ss, _ = _launch("smoke", "--smoke", "1")
+        disp = ss.get("attention_dispatch") or {}
+        check("det launcher --smoke: the ACTUAL attention ops dispatched on forward and backward are recorded from the profiler",
+              rs.returncode == 0 and disp.get("ops") and disp.get("backward_seen") is True and "DET_SMOKE" in rs.stdout, disp)
+        r1, s1, _ = _launch("refuse")
+        check("det launcher: an op refusing deterministic mode -> exit 11, DET_OP_REFUSED, the op named (index_add_cuda_)",
+              r1.returncode == 11 and s1["status"] == "DET_OP_REFUSED" and s1["refused_op"] == "index_add_cuda_" and "DET_OP_REFUSED" in r1.stdout, (r1.returncode, s1))
+        r2, s2, _ = _launch("thread")
+        check("det launcher: a refusal inside the trainer's data thread (SystemExit text) is also caught and named",
+              r2.returncode == 11 and s2["refused_op"] == "scatter_add_cuda_kernel", (r2.returncode, s2))
+        r3, s3, _ = _launch("four")
+        check("det launcher: the trainer's own exit code passes through (4)", r3.returncode == 4 and s3["exit_code"] == 4 and s3["status"] == "exit")
+    _, K16 = _train_ck(16, seed=3)
+    K16.setdefault("pick_chain", "x"); K16.setdefault("gate_key", "6a01139c7338c56b")
+    beq = DCMP.bit_equal(K16, _cp.deepcopy(K16))
+    check("det compare: identical checkpoints are bit-equal (weights, Adam by name, groups, four RNG states, step, finite)", beq["equal"] and beq["finite"] and all(beq["rng_equal"].values()), beq)
+    K2 = _cp.deepcopy(K16); K2["trainable"]["gate"] = K2["trainable"]["gate"].clone(); K2["trainable"]["gate"][0] = _torch.nextafter(K2["trainable"]["gate"][0], _torch.tensor(1.0))
+    b2 = DCMP.bit_equal(K16, K2)
+    check("det compare repro: ONE ulp in one weight -> not equal, uncapped counts show 1 not-bitwise weight tensor (within the frozen tolerance)",
+          not b2["equal"] and b2["families"]["weights"]["not_bitwise"] == 1 and b2["families"]["weights"]["failing"] == 0, b2)
+    for nm_, mut in (("an Adam exp_avg element", lambda c: c["opt"]["state"][0]["exp_avg"].__setitem__(0, c["opt"]["state"][0]["exp_avg"][0] + 1e-9)),
+                     ("an Adam step count", lambda c: c["opt"]["state"][1].__setitem__("step", _torch.tensor(15.0))),
+                     ("the torch RNG state", lambda c: c["rng"].__setitem__("torch", _torch.zeros_like(c["rng"]["torch"]))),
+                     ("the pick chain", lambda c: c.__setitem__("pick_chain", "other")),
+                     ("a non-finite weight in both", None)):
+        c_ = _cp.deepcopy(K16)
+        if mut is None:
+            c_["trainable"]["gate"] = c_["trainable"]["gate"].clone(); c_["trainable"]["gate"][1] = float("nan")
+            check(f"det compare repro: {nm_} -> not equal (finite required)", not DCMP.bit_equal(c_, _cp.deepcopy(c_))["equal"])
+            continue
+        mut(c_)
+        check(f"det compare repro: {nm_} differs -> not bit-equal", not DCMP.bit_equal(K16, c_)["equal"])
+if _torch is not None:
+    with _tf.TemporaryDirectory() as td:
+        J9 = "9999"
+        os.makedirs(f"{td}/wan_det_resume_{J9}")
+        for k in ("S", "D1", "D2"):
+            d = f"{td}/wan_ctest_det{k}_{J9}"; os.makedirs(d)
+            for st in (9, 16):
+                _torch.save(K16, f"{d}/ckpt_{st}.pt")
+            open(f"{d}/log.jsonl", "w").write(json.dumps({"update": 16, "step_s": 3.1, "e2e_s": 3.3, "data_s": 0.1, "wait_s": 0.0, "mem_gb": 20}) + "\n")
+        for k in ("smoke", "S", "D1", "D2"):
+            json.dump({"status": "ok", "exit_code": 0, **({"attention_dispatch": {"backends": ["flash"], "backward_seen": True}} if k == "smoke" else {})},
+                      open(f"{td}/wan_det_resume_{J9}/det_{k}.json", "w"))
+        with _cl.redirect_stdout(_io.StringIO()):
+            rc_e = DCMP.main(["--job", J9, "--root", td])
+        cj = json.load(open(f"{td}/wan_det_resume_{J9}/compare.json"))
+        check("det compare end to end: three bit-equal legs -> EXACT; both frozen-checker reports archived (labelled, PASS); dispatch, hashes and "
+              "per-update cost recorded; no gate file created",
+              rc_e == 0 and cj["reading"] == "EXACT" and all(r.get("PASS") and r.get("label", "").startswith("deterministic replay") for r in cj["frozen_checker_reports"].values())
+              and cj["attention_dispatch"]["backends"] == ["flash"] and len(cj["checkpoint_sha256"]) == 6 and cj["timing"]["D2"]["step_s"] == 3.1
+              and cj["gate_registry_written"] is False and not any("gates" in f_ for f_ in os.listdir(td)), cj.get("reading"))
+        _torch.save(K2, f"{td}/wan_ctest_detS_{J9}/ckpt_16.pt")
+        with _cl.redirect_stdout(_io.StringIO()):
+            rc_r = DCMP.main(["--job", J9, "--root", td])
+        cj = json.load(open(f"{td}/wan_det_resume_{J9}/compare.json"))
+        check("det compare end to end: D1 == D2 but S differs by one ulp at 16 -> RESTART_CHANGES (after update 9), counts uncapped",
+              rc_r == 1 and cj["reading"] == "RESTART_CHANGES" and "after update 9" in cj["why"]
+              and cj["at"]["16"]["S_D1"]["families"]["weights"]["not_bitwise"] == 1, cj.get("reading"))
 print(f"WAN_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

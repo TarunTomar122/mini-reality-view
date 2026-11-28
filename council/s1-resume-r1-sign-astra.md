@@ -1,0 +1,6 @@
+AMEND. Under exchangeability, A1 is the unique farthest endpoint with probability at most 1/5 over all trials (exactly 1/5 without ties). This gives no false-PASS bound when restart changes the computation.
+For each pair, use d(i,j) = max over named weights and both Adam moments of ‖xᵢ−xⱼ‖∞ / [10⁻⁶ + 10⁻³ min(‖xᵢ‖∞,‖xⱼ‖∞)]. Rank each endpoint by the mean of its four distances. Use unrounded scores and require a strict, unique maximum to call A1 an outlier.
+Any bitwise restore or update-9 input/LR mismatch, nonfinite tensor, or failed structural checker condition → FAIL. A confirmed restore defect requires a trainer fix and new key.
+With those checks clear and all four fresh forks from A1’s exact step-8 file passing the frozen checker against A1 at step 16 → plain PASS. Production still requires the other same-key gates and budget.
+Any tolerance miss → retain the frozen FAIL. If A1 ranks uniquely highest, diagnose update 9. Otherwise, including a tie for highest, record INCONCLUSIVE. Production on a rank-adjudicated PASS: NO.
+Before the job, Neon must verify the live-to-restored comparison and adjudicator, including tie handling and preservation of all four results. Pin both script hashes in council/FREEZE-s1.md.

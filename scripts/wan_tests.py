@@ -1496,8 +1496,8 @@ for nm_, eq_, sc_, st_, want in (("S == D1 == D2 at 9 and 16", {9: _T, 16: _T}, 
                                  ("D1 != D2", {9: _T, 16: {"S_D1": True, "S_D2": False, "D1_D2": False}}, [_ok] * 4, True, "NOT_REPEATABLE"),
                                  ("an op refused deterministic mode", {9: _T, 16: _T}, [_ok, {"status": "DET_OP_REFUSED", "exit_code": 11, "refused_op": "index_add_cuda_"}, _ok, _ok],
                                   True, "NOT_REPEATABLE"),
-                                 ("a leg missing", {9: _T, 16: _T}, [_ok, _ok, _ok, {"status": "missing", "exit_code": -1}], True, "NOT_REPEATABLE"),
-                                 ("step-9 files missing", {16: _T}, [_ok] * 4, True, "NOT_REPEATABLE"),
+                                 ("a leg missing / crashed (Fable 18:30: a crash never gets a result label)", {9: _T, 16: _T}, [_ok, _ok, _ok, {"status": "missing", "exit_code": -1}], True, "INVALID"),
+                                 ("step-9 files missing", {16: _T}, [_ok] * 4, True, "INVALID"),
                                  ("bitwise but a frozen structural check failed", {9: _T, 16: _T}, [_ok] * 4, False, "INVALID")):
     check(f"det compare reading: {nm_} -> {want}", DCMP.reading(eq_, sc_, st_)[0] == want, DCMP.reading(eq_, sc_, st_))
 check("det compare reading: RESTART_CHANGES says whether the divergence is already at update 9",
@@ -1679,6 +1679,15 @@ if _torch is not None:
         check("det 3757463 repro: could-not-run and D1 / D2 never ran -> still INVALID (not FAIL_RESTORE, not NOT_REPEATABLE)", cj["reading"] == "INVALID", cj.get("reading"))
         for _k in ("D1", "D2"):
             os.rename(f"{D_}/det_{_k}.json.bak", f"{D_}/det_{_k}.json")
+        os.remove(f"{D_}/restore.json"); rc_r, cj = _run()
+        check("Neon 18:41 F2 repro (det compare): smoke and S finished, NO restore.json (the check died without a record) -> INVALID (tooling), "
+              "never FAIL_RESTORE / NOT_REPEATABLE", cj["reading"] == "INVALID" and cj["restore_tooling"], (cj.get("reading"), cj.get("why")))
+        for _k in ("D1", "D2"):
+            os.rename(f"{D_}/det_{_k}.json", f"{D_}/det_{_k}.json.bak")
+        rc_r, cj = _run()
+        check("Neon 18:41 F2 repro (det compare): S finished, no restore.json, D1 / D2 never ran -> INVALID", cj["reading"] == "INVALID", cj.get("reading"))
+        for _k in ("D1", "D2"):
+            os.rename(f"{D_}/det_{_k}.json.bak", f"{D_}/det_{_k}.json")
         _write_restore()
         open(f"{td}/wan_ctest_detD2_{J9}/log.jsonl", "w").write(json.dumps({"update": 9, "batch_sha": "OTHER", "lr": 1e-4 * 9 / 500}) + "\n")
         rc_r, cj = _run()
@@ -1793,6 +1802,36 @@ if _torch is not None:
         check("verdict v2 (reuse: A1 / A2 from another job): restore + update 9 + four forks equal -> PASS appended by the FROZEN checker itself (plain, once)",
               rc_ == 0 and vj["verdict"] == "PASS" and vj["ab_job"] == JA and len(gl) == 1 and gl[0]["kind"] == "resume_test" and gl[0]["status"] == "PASS"
               and "adjudicated" not in gl[0], (vj["verdict"], vj["why"], gl))
+        if os.path.exists(f"{td}/gates.jsonl"):
+            os.remove(f"{td}/gates.jsonl")
+        os.rename(f"{td}/wan_ctest_ctlF4_{JF}/ckpt.pt", f"{td}/F4.bak")   # fork 4 crashed / timed out after a PASSING restore: no update-16 file
+        rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18}, okU9)
+        check("Neon 18:41 F1 repro (verdict v2): restore PASS but fork 4 crashed (no ckpt.pt) -> INVALID (tooling), never FAIL_RESTORE, nothing appended",
+              vj["verdict"] == "INVALID" and vj["tooling"] and not os.path.exists(f"{td}/gates.jsonl"), (vj["verdict"], vj["why"]))
+        os.remove(f"{Dv}/update9.json")
+        json.dump({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha, "ckpt_sha256": a18}, open(f"{Dv}/restore.json", "w"))
+        with _cl.redirect_stdout(_io.StringIO()):
+            _spv = _ilu.spec_from_file_location("vd2b", "scripts/wan_resume_control_verdict2.py"); VD2b = _ilu.module_from_spec(_spv); _spv.loader.exec_module(VD2b)
+            VD2b.main(["--job", JF, "--ab_job", JA, "--root", R_, "--freeze", fzv, "--gates", f"{td}/gates.jsonl"])
+        vj = json.load(open(f"{Dv}/verdict.json"))
+        check("Neon 18:41 F1 repro (verdict v2): restore PASS, fork crashed, no update9.json -> INVALID (tooling)", vj["verdict"] == "INVALID", (vj["verdict"], vj["why"]))
+        os.rename(f"{td}/F4.bak", f"{td}/wan_ctest_ctlF4_{JF}/ckpt.pt")
+        os.rename(f"{td}/wan_ctest_ctlA1_{JA}/ckpt_8.pt", f"{td}/A18.bak")    # A1's step-8 file gone: a None sha must never 'match'
+        rc_, vj = _vrun({"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": v2sha}, okU9)
+        check("Neon 18:41 F1 repro (verdict v2): A1's ckpt_8.pt missing and a restore record without ckpt_sha256 (None == None) -> INVALID",
+              vj["verdict"] == "INVALID" and not os.path.exists(f"{td}/gates.jsonl"), (vj["verdict"], vj["why"]))
+        os.rename(f"{td}/A18.bak", f"{td}/wan_ctest_ctlA1_{JA}/ckpt_8.pt")
+        # Neon 18:41 F2: a SystemExit raised while the model is built (WC.build / check_parity / load_trainable sys.exit) -> record, ran false, exit 3
+        _drv = ("import sys, runpy; import mrv.wan_cond as W\n"
+                "def _boom(*a, **k): raise SystemExit(7)\n"
+                "W.build = _boom\n"
+                f"sys.argv = ['scripts/wan_restore_check2.py', 'restore', '--ckpt', {td + '/c8.pt'!r}, '--out', {td + '/rx.json'!r}]\n"
+                "runpy.run_path('scripts/wan_restore_check2.py', run_name='__main__')\n")
+        _r = _sp.run([sys.executable, "-c", _drv], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd(), "HF_HUB_OFFLINE": "1"})
+        _j = json.load(open(f"{td}/rx.json")) if os.path.exists(f"{td}/rx.json") else {}
+        check("Neon 18:41 F2 repro (restore check v2): SystemExit(7) from the model build -> restore.json written with ran false / COULD_NOT_RUN and exit 3 (not 7, not 1)",
+              _r.returncode == 3 and _j.get("ran") is False and _j.get("status") == "COULD_NOT_RUN" and "SystemExit" in str(_j.get("error")),
+              (_r.returncode, _j.get("status"), _j.get("error"), _r.stderr[-300:]))
 if _torch is not None:
     with _tf.TemporaryDirectory() as td:
         J6 = "6666"
@@ -1810,5 +1849,35 @@ if _torch is not None:
               _r.returncode == 0 and len(json.load(open(f"{td}/reuse.json"))["files"]) == 6, _r.stdout[-300:])
         kx = _cp.deepcopy(k16); kx["init_sha"] = "other"; _torch.save(kx, f"{td}/wan_ctest_ctlA2_{J6}/ckpt_16.pt")
         check("3757463 reuse repro: an A2 step-16 file from another run (init sha differs) -> refused", _rr().returncode == 2)
+# ---- Fable 18:30 signed dry-run rule: REHEARSAL mode + record check (slurm/wan_det_resume.sh, scripts/wan_det_dryrun.py)
+_dsh = open("slurm/wan_det_resume.sh").read()
+_specd = _ilu.spec_from_file_location("wan_det_dryrun", "scripts/wan_det_dryrun.py"); DRY = _ilu.module_from_spec(_specd); _specd.loader.exec_module(DRY)
+check("dry-run rule: REHEARSAL=1 runs tests + scripts/wan_det_dryrun.py --make and exits BEFORE the pin check, the heartbeat, memcheck and any trainer leg",
+      'if [ "$REHEARSAL" = 1 ]' in _dsh and _dsh.index('if [ "$REHEARSAL" = 1 ]') < _dsh.index("for f in scripts/wan_det_launch.py") < _dsh.index("mrv.wan_plan beat")
+      and "wan_det_dryrun.py --make" in _dsh[_dsh.index('if [ "$REHEARSAL" = 1 ]'):_dsh.index("for f in scripts/wan_det_launch.py")]
+      and "exit $RC" in _dsh[_dsh.index('if [ "$REHEARSAL" = 1 ]'):_dsh.index("for f in scripts/wan_det_launch.py")])
+check("dry-run rule: the real run checks the record (wan_det_dryrun.py --check, exit 2) after the pin check and BEFORE the billed heartbeat / any leg",
+      _dsh.index("for f in scripts/wan_det_launch.py") < _dsh.index("$PY scripts/wan_det_dryrun.py --check") < _dsh.index("mrv.wan_plan beat") < _dsh.index("leg smoke 1")
+      and "scripts/wan_det_dryrun.py scripts/wan_det_smoke_model.py; do" in _dsh)
+check("dry-run rule (iv): S/ckpt_8.pt is checked at the moment of use (before its sha and before each restart copy)",
+      _dsh.count("[ -s $S/ckpt_8.pt ]") == 2 and _dsh.index("[ -s $S/ckpt_8.pt ]") < _dsh.index("S8=$(sha256sum"))
+check("dry-run rule: the record pins the script and every helper it calls",
+      set(DRY.HELPERS) >= {"slurm/wan_det_resume.sh", "scripts/wan_det_launch.py", "scripts/wan_det_compare.py", "scripts/wan_restore_check2.py", "scripts/wan_det_dryrun.py"})
+with _tf.TemporaryDirectory() as td:
+    ok_, why_ = DRY.check(td)
+    check("dry-run rule repro: no record for the current script sha -> refused", not ok_ and "no dry-run record" in why_, why_)
+    cur_ = DRY.helper_shas()
+    rp_ = DRY.record_path(td)
+    json.dump({"ok": True, "helpers": {**cur_, "scripts/wan_restore_check2.py": "0" * 64}, "steps": []}, open(rp_, "w"))
+    ok_, why_ = DRY.check(td)
+    check("dry-run rule repro: a record made for another helper hash (restore check edited since) -> refused, the helper named",
+          not ok_ and "wan_restore_check2.py" in why_, why_)
+    json.dump({"ok": False, "helpers": cur_, "steps": [{"name": "restore PASS on the reference step-8 file", "ok": False}]}, open(rp_, "w"))
+    ok_, why_ = DRY.check(td)
+    check("dry-run rule repro: a record whose steps did not pass -> refused, the failed step named", not ok_ and "restore PASS" in why_, why_)
+    json.dump({"ok": True, "helpers": cur_, "steps": []}, open(rp_, "w"))
+    check("dry-run rule: a passing record for exactly the current hashes -> accepted", DRY.check(td)[0])
+    _r = _sp.run([sys.executable, "scripts/wan_det_dryrun.py", "--check", "--out_dir", f"{td}/none"], capture_output=True, text=True)
+    check("dry-run rule: --check without a record exits 2 with REFUSED", _r.returncode == 2 and "REFUSED" in _r.stdout, _r.stdout[-200:])
 print(f"WAN_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

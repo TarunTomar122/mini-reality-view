@@ -69,9 +69,12 @@ def main(argv=None):
         tooling.append(f"restore check could not run: {rst.get('stage')}: {str(rst.get('error'))[:300]}")
     elif rst.get("restore_check_sha256") != sha(RESTORE):
         tooling.append("restore record not produced by the pinned restore check v2")
-    elif rst.get("ckpt_sha256") != a1_8_sha:
-        tooling.append("restore record is for another file than A1's ckpt_8.pt")
+    elif a1_8_sha is None or rst.get("ckpt_sha256") != a1_8_sha:  # Neon 18:41 F1: None != None is False
+        tooling.append("A1's ckpt_8.pt missing, or the restore record is for another file")
     forks_present = all(os.path.exists(f"{R}/wan_ctest_ctlF{i}_{J}/ckpt.pt") for i in range(1, 5))
+    if not tooling and rst.get("ok") and rst.get("ran") is not False and not forks_present:
+        # Neon 18:41 F1: the restore passed but a fork crashed / timed out before update 16: nothing to compare -> INVALID, never FAIL_RESTORE
+        tooling.append("restore passed but not all four forks reached update 16 (a fork crashed or the job ended)")
     if forks_present and (not os.path.exists(f"{D}/update9.json") or u9.get("ran") is False or u9.get("status") == "COULD_NOT_RUN"
                           or u9.get("restore_check_sha256") != sha(RESTORE)):
         tooling.append("update-9 check missing or could not run")

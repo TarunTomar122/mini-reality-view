@@ -41,6 +41,10 @@ SELF_SHA = hashlib.sha256(open(os.path.abspath(__file__), "rb").read()).hexdiges
 EXIT_OK, EXIT_MISMATCH, EXIT_COULD_NOT_RUN = 0, 5, 3
 
 
+class _Finished(SystemExit):
+    """the ONLY way this script exits after argument parsing (a record has been written)"""
+
+
 def finish(rec):
     rec["restore_check_sha256"] = SELF_SHA
     rec.setdefault("ran", True)
@@ -48,7 +52,7 @@ def finish(rec):
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     json.dump(rec, open(a.out, "w"), indent=1, default=str)
     print("RESTORE_CHECK" if a.cmd == "restore" else "UPDATE9_CHECK", rec["status"], json.dumps(rec, default=str)[:3000])
-    sys.exit(EXIT_OK if rec["ok"] else (EXIT_MISMATCH if rec["ran"] else EXIT_COULD_NOT_RUN))
+    raise _Finished(EXIT_OK if rec["ok"] else (EXIT_MISMATCH if rec["ran"] else EXIT_COULD_NOT_RUN))
 
 
 def could_not_run(stage, e, extra=None):
@@ -78,48 +82,59 @@ def resolve_wan(cand, recipe_id):
     return recipe_id, "recipe repo id (offline HF cache)", diag
 
 
-try:
-    import torch
-    s_ = torch.load(a.ckpt, map_location="cpu", weights_only=False)
-    A = s_["args"]
-except Exception as e:  # noqa: BLE001
-    could_not_run("load checkpoint", e)
-if a.cmd == "update9":
-    lr9 = float(A["lr"]) * min(1.0, 9 / float(A["warmup"]))   # the trainer's update(): lr x min(1, (step + 1) / warmup), step 8
-    forks = dict(x.split("=", 1) for x in a.forks)
-    if len(forks) != 4:
-        finish({"ok": False, "ran": False, "why": [f"{len(forks)} forks given (need F1..F4): invocation error"]})
+def _main():
     try:
-        rep = RC.update9_report({k: os.path.join(v, "log.jsonl") for k, v in forks.items()}, a.ref_log, lr9)
+        import torch
+        s_ = torch.load(a.ckpt, map_location="cpu", weights_only=False)
+        A = s_["args"]
     except Exception as e:  # noqa: BLE001
-        could_not_run("update-9 report", e)
+        could_not_run("load checkpoint", e)
+    if a.cmd == "update9":
+        lr9 = float(A["lr"]) * min(1.0, 9 / float(A["warmup"]))   # the trainer's update(): lr x min(1, (step + 1) / warmup), step 8
+        forks = dict(x.split("=", 1) for x in a.forks)
+        if len(forks) != 4:
+            finish({"ok": False, "ran": False, "why": [f"{len(forks)} forks given (need F1..F4): invocation error"]})
+        try:
+            rep = RC.update9_report({k: os.path.join(v, "log.jsonl") for k, v in forks.items()}, a.ref_log, lr9)
+        except Exception as e:  # noqa: BLE001
+            could_not_run("update-9 report", e)
+        finish(rep)
+
+    import numpy as np
+    if int(s_["step"]) != 8:
+        finish({"ok": False, "ran": False, "why": [f"checkpoint step {s_['step']} != 8: wrong input file"]})
+    WAN_PATH, WAN_SOURCE, WAN_DIAG = resolve_wan(a.wan, A["wan"])
+    try:
+        from mrv import wan_cond as WC
+        # ---- build exactly as the trainer (scripts/train_wan_teacher.py:423-448)
+        dev, AMP = "cuda", torch.bfloat16
+        prompt = torch.load(A["prompt_embed"], map_location="cpu") if A.get("prompt_embed") else None
+        model, DIAG = WC.build(WAN_PATH, rank=A["rank"], tok_ticks=A["tok_ticks"], use_tokens=bool(A["use_tokens"]), dtype=AMP, device=dev,
+                               prompt=prompt, grad_ckpt=bool(A["grad_ckpt"]), parity=True, seed=A["seed"])
+        WC.check_parity(DIAG)
+        model.train()
+        TR = model.trainable(); params = [q for _, q in TR]
+        opt = torch.optim.AdamW(params, lr=A["lr"], betas=(0.9, 0.999), weight_decay=0.0)
+        # ---- the trainer's resume lines (scripts/train_wan_teacher.py:487 and :492), verbatim
+        model.load_trainable(s_["trainable"]); opt.load_state_dict(s_["opt"])
+        torch.set_rng_state(s_["rng"]["torch"]); torch.cuda.set_rng_state(s_["rng"]["cuda"]); random.setstate(s_["rng"]["python"]); np.random.set_state(s_["rng"]["numpy"])
+    except _Finished:
+        raise
+    except BaseException as e:  # noqa: BLE001  (incl. a SystemExit from WC.build / check_parity / load_trainable: tooling, not a result)
+        could_not_run(f"build model from {WAN_PATH} ({WAN_SOURCE})", e, {"wan_path": WAN_PATH, "wan_source": WAN_SOURCE, "wan_diag": WAN_DIAG})
+    # ---- compare (nothing consumes RNG between the set_state calls and these reads)
+    rng_now = {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state(), "python": random.getstate(), "numpy": np.random.get_state()}
+    rep = RC.restore_report(s_, model.trainable(), opt.state_dict(), rng_now)
+    rep.update(ckpt=a.ckpt, ckpt_sha256=hashlib.sha256(open(a.ckpt, "rb").read()).hexdigest(), gate_key=s_.get("gate_key"),
+               pick_chain=s_.get("pick_chain"), device=torch.cuda.get_device_name(), wan_path=WAN_PATH, wan_source=WAN_SOURCE, wan_diag=WAN_DIAG)
     finish(rep)
 
-import numpy as np
-if int(s_["step"]) != 8:
-    finish({"ok": False, "ran": False, "why": [f"checkpoint step {s_['step']} != 8: wrong input file"]})
-WAN_PATH, WAN_SOURCE, WAN_DIAG = resolve_wan(a.wan, A["wan"])
+
+# Neon 18:41 F2: EVERY failure before the comparison (any exception, a stray SystemExit, a KeyboardInterrupt) writes the record with
+# "ran": false and exits 3; only finish() ends the script otherwise
 try:
-    from mrv import wan_cond as WC
-    # ---- build exactly as the trainer (scripts/train_wan_teacher.py:423-448)
-    dev, AMP = "cuda", torch.bfloat16
-    prompt = torch.load(A["prompt_embed"], map_location="cpu") if A.get("prompt_embed") else None
-    model, DIAG = WC.build(WAN_PATH, rank=A["rank"], tok_ticks=A["tok_ticks"], use_tokens=bool(A["use_tokens"]), dtype=AMP, device=dev,
-                           prompt=prompt, grad_ckpt=bool(A["grad_ckpt"]), parity=True, seed=A["seed"])
-    WC.check_parity(DIAG)
-    model.train()
-    TR = model.trainable(); params = [q for _, q in TR]
-    opt = torch.optim.AdamW(params, lr=A["lr"], betas=(0.9, 0.999), weight_decay=0.0)
-    # ---- the trainer's resume lines (scripts/train_wan_teacher.py:487 and :492), verbatim
-    model.load_trainable(s_["trainable"]); opt.load_state_dict(s_["opt"])
-    torch.set_rng_state(s_["rng"]["torch"]); torch.cuda.set_rng_state(s_["rng"]["cuda"]); random.setstate(s_["rng"]["python"]); np.random.set_state(s_["rng"]["numpy"])
-except SystemExit:
+    _main()
+except _Finished:
     raise
-except Exception as e:  # noqa: BLE001  (a model / optimizer that cannot be built or loaded: tooling, not a restore result)
-    could_not_run(f"build model from {WAN_PATH} ({WAN_SOURCE})", e, {"wan_path": WAN_PATH, "wan_source": WAN_SOURCE, "wan_diag": WAN_DIAG})
-# ---- compare (nothing consumes RNG between the set_state calls and these reads)
-rng_now = {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state(), "python": random.getstate(), "numpy": np.random.get_state()}
-rep = RC.restore_report(s_, model.trainable(), opt.state_dict(), rng_now)
-rep.update(ckpt=a.ckpt, ckpt_sha256=hashlib.sha256(open(a.ckpt, "rb").read()).hexdigest(), gate_key=s_.get("gate_key"),
-           pick_chain=s_.get("pick_chain"), device=torch.cuda.get_device_name(), wan_path=WAN_PATH, wan_source=WAN_SOURCE, wan_diag=WAN_DIAG)
-finish(rep)
+except BaseException as e:  # noqa: BLE001
+    could_not_run("unexpected failure", e)

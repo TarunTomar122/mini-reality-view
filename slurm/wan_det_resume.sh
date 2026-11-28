@@ -20,6 +20,14 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 #   sbatch -d afterany:<that job> --cpus-per-task=4 --mem=32G --time=0:30:00 -J wan-detcmp -o logs2/%x-%j.out \
 #          slurm/py.sbatch scripts/wan_det_compare.py --job <that job>
 # Refuses to start unless the launcher and the comparison are pinned in council/FREEZE-s1.md (Neon-verified).
+# Fable 18:30 signed dry-run rule: the real run also refuses to start (before its heartbeat) unless the OFF-LEDGER dry-run record
+# runs/dryrun/<sha256 of this script>.json exists, passed, and pins exactly the current hashes of this script and every helper
+# (scripts/wan_det_dryrun.py --check). The record is made by the SAME script with REHEARSAL=1 on a non-slice GPU, no ledger, no
+# stage-in (scripts/wan_det_dryrun.py --make: strict smoke of the real Wan + WanCond under the launcher (2 updates, checkpointing
+# on so it fits 18 GB), restore PASS / MISMATCH / COULD_NOT_RUN on control job 3757463's sha-verified A1 step-8 file, the copy
+# check, the comparator; the frozen trainer legs are listed NOT rehearsed: ~28 GB at the signed setting, refused at any other):
+#   sbatch -w saxa --gres=gpu:h200_1g.18gb:1 --cpus-per-task=4 --mem=48G --time=0:30:00 -J wan-detdry -o logs2/%x-%j.out \
+#          --export=ALL,REHEARSAL=1 slurm/wan_det_resume.sh
 cd $HOME/mini-reality-view
 export PYTHONUNBUFFERED=1 PYTHONPATH=$PWD HF_HOME=$PWD/hf HF_HUB_OFFLINE=1 TMPDIR=$PWD/tmp
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True MALLOC_ARENA_MAX=2
@@ -28,12 +36,22 @@ mkdir -p $TMPDIR logs2
 PY=.venv/bin/python; J=${SLURM_JOB_ID:-manual}; LEDGER=runs/wan_s1_ledger.jsonl
 MANIFEST=${MANIFEST:-data/wan_manifest_v1.json}; export MRV_MANIFEST=$MANIFEST
 MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}; SDPA=${SDPA:-default}
-OLD=${OLD:-3757188}
+OLD=${OLD:-3757188}; REHEARSAL=${REHEARSAL:-0}
+if [ "$REHEARSAL" = 1 ]; then  # off-ledger dry run: no pin check (Neon verifies the record), no heartbeat, no stage-in, no trainer
+  nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
+  sha256sum slurm/wan_det_resume.sh scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check2.py \
+            scripts/wan_det_smoke_model.py scripts/wan_det_dryrun.py
+  echo "REHEARSAL start $(date -u) on $(hostname) job $J (off-ledger)"
+  $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }
+  $PY scripts/wan_det_dryrun.py --make; RC=$?
+  echo "REHEARSAL done $(date -u) rc=$RC"; exit $RC
+fi
 [ -s "$MANIFEST" ] || { echo "MANIFEST $MANIFEST missing"; exit 2; }
 [ -s runs/wan_ctest_resB_$OLD/log.jsonl ] || { echo "old leg B log runs/wan_ctest_resB_$OLD/log.jsonl missing (update-9 reference)"; exit 2; }
-for f in scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check2.py; do
+for f in scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check2.py scripts/wan_det_dryrun.py scripts/wan_det_smoke_model.py; do
   grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "DET_RESUME refused: $f not pinned in council/FREEZE-s1.md"; exit 2; }
 done
+$PY scripts/wan_det_dryrun.py --check || { echo "DET_RESUME refused: no matching off-ledger dry-run record (run REHEARSAL=1 first)"; exit 2; }
 STAGE=/dev/shm/mrv_$J
 O=runs/wan_det_resume_$J; mkdir -p $O
 SM=runs/wan_ctest_detsmoke_$J; S=runs/wan_ctest_detS_$J; D1=runs/wan_ctest_detD1_$J; D2=runs/wan_ctest_detD2_$J
@@ -69,6 +87,7 @@ leg() {  # leg NAME SMOKE OUT extra-trainer-args...
 }
 leg smoke 1 $SM --steps 2 --save_at 2
 leg S 0 $S --steps 16 --save_at 8,9,16
+[ -s $S/ckpt_8.pt ] || { echo "DET_RESUME INVALID (tooling): S finished but $S/ckpt_8.pt is missing"; exit 3; }
 S8=$(sha256sum $S/ckpt_8.pt | cut -d' ' -f1); echo "$S8  $S/ckpt_8.pt" | tee $O/step8.sha256
 # Neon F1: the control's exact restore check (by name: values / dtypes / order, Adam slots / steps / groups, four RNG states) on
 # S's step-8 file BEFORE any restart; a mismatch stops the job (the replay would test nothing)
@@ -81,7 +100,8 @@ case $RST in
   *) echo "DET_RESUME INVALID (tooling): the restore check could NOT run (rc $RST, see $O/restore.json); nothing compared, no restarts run"; exit 3 ;;
 esac
 for n in 1 2; do
-  eval F=\$D$n; mkdir -p $F; cp $S/ckpt_8.pt $F/ckpt.pt
+  eval F=\$D$n; [ -s $S/ckpt_8.pt ] || { echo "DET_RESUME INVALID (tooling): $S/ckpt_8.pt missing at D$n"; exit 3; }
+  mkdir -p $F; cp $S/ckpt_8.pt $F/ckpt.pt
   [ "$(sha256sum $F/ckpt.pt | cut -d' ' -f1)" = "$S8" ] || { echo "D$n copy differs from S/ckpt_8.pt"; exit 6; }
   leg D$n 0 $F --steps 16 --save_at 9,16 --resume
 done

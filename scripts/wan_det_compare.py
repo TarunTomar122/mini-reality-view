@@ -144,15 +144,15 @@ def reading(eq, sidecars, structural_ok=True, setup_ok=True, restore_ok=True, re
     refused = [s.get("refused_op") for s in sidecars if s.get("status") == "DET_OP_REFUSED"]
     if refused:
         return "NOT_REPEATABLE", f"an op refused deterministic mode: {refused} (unresolved)"
-    if any(s.get("exit_code") != 0 for s in sidecars):
-        return "NOT_REPEATABLE", "a launcher leg failed or is missing (see sidecars): replay void, unresolved"
+    if any(s.get("exit_code") != 0 for s in sidecars):  # Fable 18:30 signed: a crash never gets a result label
+        return "INVALID", "tooling: a launcher leg crashed or is missing (see sidecars); nothing concluded"
     if not setup_ok:
         return "INVALID", "pins / launcher switches not as required (see setup)"
     if not restore_ok:
         return "FAIL_RESTORE", "restore check or update-9 inputs failed (see restore / update9)"
     e16, e9 = eq.get(16) or {}, eq.get(9) or {}
     if not (e16 and e9):
-        return "NOT_REPEATABLE", "checkpoints at 9 / 16 missing: replay void"
+        return "INVALID", "tooling: checkpoints at 9 / 16 missing; nothing concluded"
     if not structural_ok:
         return "INVALID", "a frozen / explicit structural check failed at 9 or 16 (see structure)"
     if all(e16.values()) and all(e9.values()):
@@ -213,8 +213,9 @@ def main(argv=None):
     # ---- restore + update 9 (F1)
     rst = json.load(open(f"{D}/restore.json")) if os.path.exists(f"{D}/restore.json") else {"ok": False, "why": ["no restore record"]}
     rst_exists = os.path.exists(f"{D}/restore.json")
-    restore_tooling = rst_exists and (rst.get("ran") is False or rst.get("status") == "COULD_NOT_RUN" or rst.get("restore_check_sha256") != sha(RESTORE)
-                                      or s8_sha is None or rst.get("ckpt_sha256") != s8_sha)
+    s_done = all(side[k].get("exit_code") == 0 for k in ("smoke", "S"))
+    restore_tooling = (s_done and not rst_exists) or (rst_exists and (rst.get("ran") is False or rst.get("status") == "COULD_NOT_RUN" or rst.get("restore_check_sha256") != sha(RESTORE)
+                                      or s8_sha is None or rst.get("ckpt_sha256") != s8_sha))
     restore_pass = (not restore_tooling) and bool(rst.get("ok")) and rst_exists
     u9 = {"ok": False, "why": ["S/ckpt_8.pt missing"]}
     if s8_sha:

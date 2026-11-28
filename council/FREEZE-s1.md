@@ -29,3 +29,11 @@ fa6af9ae37619e796916cf641dcc4fda86675729aaed39a410024629cbe07fde  scripts/wan_ga
 ```
 4126c768e8b02909071aaa2c9fcf930a8c7700637b6115c54ce6cac258b7c2f4  scripts/wan_resume_check.py
 ```
+
+## Resume control (17:03 UTC): signed design council/s1-resume-r1-swap-{astra,fable}.md + council/s1-resume-r1-sign-astra.md (no adjudicated PASS); verified by Neon (council/resume-control-verify-neon.md: VERIFIED yes); pinned before the job; read-only on both sides
+```
+0d1961ffd37c0a36b3dfe07fb3bad8325da67b7a8cfd16e17a6749c85f586753  mrv/wan_resume_ctl.py
+7d94dd7fe85fda204c0aeab3065ad791df870a56c8201e5db0ab74f79b80f0c6  scripts/wan_restore_check.py
+8b40a20895c313eea4f5c69d19b4d340d17fdad207f51b96e7ccbcdc32540eca  scripts/wan_resume_summary.py
+926a0672afd2939c6ff6253f49de58110945d8f58a1c0edb59ec11dcdae9746f  scripts/wan_resume_control_verdict.py
+```

@@ -1,0 +1,261 @@
+"""CPU tests for council/resume-r2-fable.md (adjudicator G1-G6, stage audit, restore off Lustre in the billed control job). NEW file,
+kept apart from scripts/wan_tests.py because the replay's off-ledger dry-run record binds that file's sha256 (rehearsal 3757655 is
+running with it). Folded into scripts/wan_tests.py with the production submit change (branch resume-r2-production) after the replay.
+  python3 scripts/wan_tests_r2.py   -> 'WAN_TESTS_R2 FAILS=0'   (torch parts skip with a message where torch is missing)
+"""
+import contextlib as _cl, copy as _cp, importlib.util as _ilu, io as _io, json, os, subprocess as _sp, sys, tempfile as _tf
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from mrv import wan_plan as WP, wan_stage as WS, wan_resume_ctl as RCm
+try:
+    import torch as _torch
+except ImportError:
+    _torch = None
+FAILS = 0
+
+
+def check(name, cond, info=""):
+    global FAILS
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  {info}"))
+    FAILS += int(not cond)
+
+
+def _train_ck(steps, seed=3):
+    g = _torch.Generator().manual_seed(seed)
+    tr = {"w": _torch.randn(4, 3, generator=g), "gate": _torch.randn(5, generator=g)}
+    st = {i: {"step": _torch.tensor(float(steps)), "exp_avg": _torch.randn(*t.shape, generator=g), "exp_avg_sq": _torch.rand(*t.shape, generator=g)}
+          for i, t in enumerate(tr.values())}
+    return None, {"trainable": tr, "opt": {"state": st, "param_groups": [{"lr": 1e-4, "params": list(st)}]}, "step": steps}
+
+
+_dsh = open("slurm/wan_det_resume.sh").read()
+
+# ---- resume r2 (council/resume-r2-fable.md, signed by Fable): adjudicator, stage audit, restore off Lustre
+_spa = _ilu.spec_from_file_location("wan_resume_adjudicate2", "scripts/wan_resume_adjudicate2.py"); ADJ = _ilu.module_from_spec(_spa); _spa.loader.exec_module(ADJ)
+_S8 = "8" * 64; _RS = "R" * 64
+_rst_ok = {"ok": True, "ran": True, "status": "PASS", "restore_check_sha256": _RS, "ckpt_sha256": _S8, "wan_source": "staged folder"}
+check("G1: the pinned restore check's bitwise PASS on A1's step-8 file (hash = step8.sha256), built from the staged folder -> ok", ADJ.g1(_rst_ok, _S8, _S8, _RS)[0])
+for nm_, r_, a8, s8 in (("a record from another restore check", {**_rst_ok, "restore_check_sha256": "X" * 64}, _S8, _S8),
+                        ("a MISMATCH", {**_rst_ok, "ok": False, "status": "MISMATCH"}, _S8, _S8), ("ran false", {**_rst_ok, "ran": False}, _S8, _S8),
+                        ("built from the HF cache (Lustre)", {**_rst_ok, "wan_source": "recipe repo id (offline HF cache)"}, _S8, _S8),
+                        ("A1's step-8 file differs from step8.sha256", _rst_ok, "9" * 64, _S8), ("the record is for another file", {**_rst_ok, "ckpt_sha256": "7" * 64}, _S8, _S8),
+                        ("A1's step-8 file missing (None)", {**_rst_ok, "ckpt_sha256": None}, None, None)):
+    check(f"G1 repro: {nm_} -> fails", not ADJ.g1(r_, a8, s8, _RS)[0])
+_r9 = {"update": 9, "batch_sha": "a2b76c77d5ffff", "pick_chain": "4adb91c42dc6", "lr": 1.8e-06}
+_r16 = {"update": 16, "batch_sha": "672f2e80b1eeee", "pick_chain": "37a99ac30110", "lr": 3.2e-06}
+_F9 = {f: dict(_r9) for f in ADJ.FORKS}; _F16 = {f: dict(_r16) for f in ADJ.FORKS}
+check("G2: update 9 equal in F1-F4, old leg B and the warm-up formula; update 16 equal in F1-F4 and A1's straight record -> ok",
+      ADJ.g2(_F9, dict(_r9), _F16, dict(_r16), 1e-4, 500.0)[0], ADJ.g2(_F9, dict(_r9), _F16, dict(_r16), 1e-4, 500.0)[1])
+for nm_, mut in (("F3's update-9 batch hash differs", lambda f9, r9, f16, a16: f9["F3"].update(batch_sha="a2b76c77d5XXXX")),
+                 ("F2's update-9 pick chain differs", lambda f9, r9, f16, a16: f9["F2"].update(pick_chain="000000000000")),
+                 ("old leg B's update 9 differs from the forks", lambda f9, r9, f16, a16: r9.update(batch_sha="ffffffffff")),
+                 ("an update-16 lr differs", lambda f9, r9, f16, a16: f16["F4"].update(lr=3.3e-06)),
+                 ("A1's straight update 16 differs", lambda f9, r9, f16, a16: a16.update(pick_chain="999999999999")),
+                 ("all agree but not the values read before the forks", lambda f9, r9, f16, a16: [x.update(batch_sha="0000000000") for x in list(f16.values()) + [a16]]),
+                 ("a fork's update-9 record missing", lambda f9, r9, f16, a16: f9.__setitem__("F1", None)),
+                 ("A1's update-16 record missing", lambda f9, r9, f16, a16: a16.clear())):
+    f9 = _cp.deepcopy(_F9); r9 = dict(_r9); f16 = _cp.deepcopy(_F16); a16 = dict(_r16); mut(f9, r9, f16, a16)
+    check(f"G2 repro: {nm_} -> fails", not ADJ.g2(f9, r9 if r9 else None, f16, a16 if a16 else None, 1e-4, 500.0)[0])
+check("G2 repro: a warm-up formula that does not give the recorded lr (warmup 400) -> fails", not ADJ.g2(_F9, dict(_r9), _F16, dict(_r16), 1e-4, 400.0)[0])
+_chk = {"step": [16, 16], "expect_step": 16, "chain_equal": True, "init_equal": True, "adam_per_param_equal": True, "adam_max_is_expected": True,
+        "gate_key": ["6a01139c7338c56b", "6a01139c7338c56b"], "PASS": False}
+_FC = {f: dict(_chk) for f in ADJ.FORKS}; _CP = {f: _S8 for f in ADJ.FORKS}
+check("G3: four forks clear every non-tolerance condition (tolerance misses allowed), all finite, copies sha-verified -> ok", ADJ.g3(_FC, False, _CP, _S8)[0])
+for nm_, fc, nf, cp in (("F2 at step 15", {**_FC, "F2": {**_chk, "step": [16, 15]}}, False, _CP), ("F1's chain differs", {**_FC, "F1": {**_chk, "chain_equal": False}}, False, _CP),
+                        ("F4's Adam steps differ", {**_FC, "F4": {**_chk, "adam_per_param_equal": False}}, False, _CP),
+                        ("another gate key", {**_FC, "F3": {**_chk, "gate_key": ["ffff", "ffff"]}}, False, _CP), ("only three forks", {k: v for k, v in _FC.items() if k != "F4"}, False, _CP),
+                        ("a non-finite value", _FC, True, _CP), ("F2's copy not verified", _FC, False, {**_CP, "F2": None}), ("F3's copy of another file", _FC, False, {**_CP, "F3": "7" * 64}),
+                        ("the frozen checker crashed on F1", {**_FC, "F1": {"error": "boom"}}, False, _CP)):
+    check(f"G3 repro: {nm_} -> fails", not ADJ.g3(fc, nf, cp, _S8)[0])
+check("G4: replay EXACT -> ok; RESTART_CHANGES / NOT_REPEATABLE / FAIL_RESTORE / INVALID / missing -> fail",
+      ADJ.g4("EXACT")[0] and not any(ADJ.g4(x)[0] for x in ("RESTART_CHANGES", "NOT_REPEATABLE", "FAIL_RESTORE", "INVALID", None)))
+_R10 = {f"{x}-{y}": (16.0, 15.0) for x, y in ADJ.PAIRS}
+check("G5: ten pairs within 17.195 / 17.862 -> ok; the pair list is exactly the ten pairs among A1, F1-F4", ADJ.g5(_R10)[0] and len(ADJ.PAIRS) == 10
+      and set(_R10) == {"A1-F1", "A1-F2", "A1-F3", "A1-F4", "F1-F2", "F1-F3", "F1-F4", "F2-F3", "F2-F4", "F3-F4"})
+check("G5 boundary: worst weight ratio 17.195 exactly passes", ADJ.g5({**_R10, "F2-F3": (17.195, 15.0)})[0])
+check("G5 boundary: worst weight ratio 17.1951 fails", not ADJ.g5({**_R10, "F2-F3": (17.1951, 15.0)})[0])
+check("G5 boundary: worst Adam ratio 17.862 exactly passes", ADJ.g5({**_R10, "A1-F4": (16.0, 17.862)})[0])
+check("G5 boundary: worst Adam ratio 17.8621 fails", not ADJ.g5({**_R10, "A1-F4": (16.0, 17.8621)})[0])
+check("G5 repro: a fork-vs-fork pair over the ceiling (random restart error stretching its own yardstick) -> fails", not ADJ.g5({**_R10, "F1-F3": (18.1, 15.0)})[0])
+check("G5 repro: nine pairs / a non-finite ratio -> fails", not ADJ.g5({k: v for k, v in _R10.items() if k != "F3-F4"})[0] and not ADJ.g5({**_R10, "A1-F1": (float("nan"), 1.0)})[0])
+def _fw(scores):
+    top = max(scores.values()); lead = [n for n, v in scores.items() if v == top]
+    return {"scores": scores, "leaders": lead, "focus_unique_farthest": lead == ["A1"], "tie_for_top": len(lead) > 1}
+check("G6: A1 strictly below at least one fork -> ok", ADJ.g6(_fw({"A1": 1.0, "F1": 1.2, "F2": 0.9, "F3": 1.0, "F4": 1.1}))[0])
+check("G6 repro: A1 the highest -> fails", not ADJ.g6(_fw({"A1": 2.0, "F1": 1.2, "F2": 0.9, "F3": 1.0, "F4": 1.1}))[0])
+check("G6 repro: A1 tied for the highest -> fails", not ADJ.g6(_fw({"A1": 1.2, "F1": 1.2, "F2": 0.9, "F3": 1.0, "F4": 1.1}))[0])
+check("G6: the five-way ranking is mrv.wan_resume_ctl.five_way (Astra's signed distance, mean over four pairs)",
+      RCm.five_way({(i, j): 1.0 for i, j in ADJ.PAIRS}, list(ADJ.NAMES), "A1")["tie_for_top"] is True)
+_FOK = {"missing": [], "unpinned": [], "existing_pass": False, "plain_pass": False, "restore": _rst_ok, "a1_8_sha": _S8, "step8_sha": _S8, "restore_sha": _RS,
+        "forks9": _F9, "ref9": dict(_r9), "forks16": _F16, "a1_16": dict(_r16), "base_lr": 1e-4, "warmup": 500.0, "fork_checks": _FC, "nonfinite": False,
+        "copies": _CP, "replay_reading": "EXACT", "ratios": _R10, "five": _fw({"A1": 1.0, "F1": 1.2, "F2": 0.9, "F3": 1.0, "F4": 1.1})}
+check("adjudicate2: all six gates -> ADJUDICATED_PASS", ADJ.decide(_FOK)[:2] == ("ADJUDICATED_PASS", True), ADJ.decide(_FOK))
+for nm_, over, lab in (("an input missing", {"missing": ["runs/x"]}, "INVALID"), ("an input script unpinned", {"unpinned": ["scripts/wan_det_compare.py"]}, "INVALID"),
+                       ("a PASS already in the registry", {"existing_pass": True}, "REFUSED"), ("all four forks pass the frozen tolerance", {"plain_pass": True}, "PLAIN_PASS_PATH"),
+                       ("G1 miss", {"restore": {**_rst_ok, "ok": False, "status": "MISMATCH"}}, "FAIL_RESTORE"),
+                       ("G2 miss", {"ref9": {**_r9, "lr": 2e-06}}, "FAIL_RESTORE"), ("G3 miss", {"nonfinite": True}, "FAIL_RESTORE"),
+                       ("G4 replay RESTART_CHANGES", {"replay_reading": "RESTART_CHANGES"}, "FAIL"), ("G4 replay NOT_REPEATABLE (kernel)", {"replay_reading": "NOT_REPEATABLE"}, "INVALID"),
+                       ("G4 replay INVALID (crash)", {"replay_reading": "INVALID"}, "INVALID"),
+                       ("G5 miss, A1 not farthest", {"ratios": {**_R10, "A1-F2": (17.2, 1.0)}}, "INCONCLUSIVE"),
+                       ("G5 miss, A1 uniquely farthest", {"ratios": {**_R10, "A1-F2": (17.2, 1.0)}, "five": _fw({"A1": 3.0, "F1": 1.2, "F2": 0.9, "F3": 1.0, "F4": 1.1})}, "DIAGNOSE"),
+                       ("G6 tie", {"five": _fw({"A1": 1.2, "F1": 1.2, "F2": 0.9, "F3": 1.0, "F4": 1.1})}, "INCONCLUSIVE")):
+    lab_, ok_, why_ = ADJ.decide({**_FOK, **over})
+    check(f"adjudicate2 repro: {nm_} -> {lab}, nothing appended", lab_ == lab and not ok_, (lab_, why_))
+with _tf.TemporaryDirectory() as td:
+    _gates = f"{td}/gates.jsonl"; open(_gates, "w").write(json.dumps({"kind": "overfit", "gate_key": "6a01139c7338c56b", "status": "PASS"}) + "\n")
+    _fz = f"{td}/FREEZE.md"
+    def _gf(a_):
+        F_ = _cp.deepcopy(_FOK); F_["existing_pass"] = any(r.get("kind") == "resume_test" and r.get("status") == "PASS" for r in ADJ.records(a_.gates))
+        F_.update(fork_checks={f: {**_chk, "gate_key": ["6a01139c7338c56b", "6a01139c7338c56b"]} for f in ADJ.FORKS}, distances={}, fail_counts={}, jobs={})
+        return F_
+    _args = ["--control_job", "9001", "--replay_job", "9002", "--root", td, "--gates", _gates, "--freeze", _fz]
+    open(_fz, "w").write("```\n```\n")
+    with _cl.redirect_stdout(_io.StringIO()):
+        rc_ = ADJ.main(_args, gather_fn=_gf)
+    check("adjudicate2 repro: its own sha not pinned -> refused before reading anything, nothing appended", rc_ == 1 and len(ADJ.records(_gates)) == 1)
+    open(_fz, "w").write(f"```\n{WS.sha256_file('scripts/wan_resume_adjudicate2.py')}  scripts/wan_resume_adjudicate2.py\n```\n")
+    before_ = open(_gates, "rb").read()
+    with _cl.redirect_stdout(_io.StringIO()):
+        rc1 = ADJ.main(_args, gather_fn=_gf)
+    G_ = ADJ.records(_gates)
+    check("adjudicate2: all gates -> ONE resume_test PASS appended (adjudicated, astra_countersign pending, rule, jobs, original FAIL 3757188, "
+          "ratios + ceiling), earlier bytes untouched", rc1 == 0 and len(G_) == 2 and open(_gates, "rb").read().startswith(before_)
+          and G_[1]["kind"] == "resume_test" and G_[1]["status"] == "PASS" and G_[1]["adjudicated"] is True and G_[1]["astra_countersign"] == "pending"
+          and G_[1]["rule"] == "council/resume-r2-fable.md" and G_[1]["original_verdict"] == "FAIL" and G_[1]["original_job"] == "3757188"
+          and G_[1]["control_job"] == "9001" and G_[1]["replay_job"] == "9002" and G_[1]["gate_key"] == "6a01139c7338c56b" and len(G_[1]["ratios"]) == 10, G_[-1])
+    check("adjudicate2: the frozen MODE=train gate check accepts the appended record (gates_ok)", WP.gates_ok(_gates, "6a01139c7338c56b")[0])
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc2 = ADJ.main(_args, gather_fn=_gf)
+    check("adjudicate2 repro: a repeat call refuses (one adjudicated resume PASS per key), nothing appended", rc2 == 1 and len(ADJ.records(_gates)) == 2
+          and "REFUSED" in _o.getvalue(), _o.getvalue()[-200:])
+    class _A: pass
+    a_ = _A(); a_.root, a_.control_job, a_.ab_job, a_.replay_job, a_.freeze, a_.gates, a_.gate_key = td, "9001", "3757463", "9002", _fz, _gates, "6a01139c7338c56b"
+    F_ = ADJ.gather(a_)
+    check("adjudicate2 repro: missing control / A1 files -> listed, decide -> INVALID (never a result label)", F_["missing"] and ADJ.decide(F_)[0] == "INVALID", F_["missing"][:3])
+if _torch is None:
+    print("SKIP G5 unrounded-vs-printed ratio check (torch unavailable here)")
+else:
+    with _tf.TemporaryDirectory() as td:
+        _, ka = _train_ck(16, seed=3); _, kb = _train_ck(16, seed=4)
+        for k_, c_ in (("a", ka), ("b", kb)):
+            c_.update(pick_chain="c", gate_key="6a01139c7338c56b", init_sha="i"); _torch.save(c_, f"{td}/{k_}.pt")
+        _js = ADJ.frozen_check(f"{td}/a.pt", f"{td}/b.pt")
+        w_, ad_ = ADJ.worst_ratios(ka, kb)
+        check("G5: the unrounded recomputation equals the frozen checker's printed worst weight / Adam ratios (3 decimals)",
+              "error" not in _js and abs(round(w_, 3) - _js["worst_weight_ratio"][0][0]) < 1e-9 and abs(round(ad_, 3) - _js["worst_adam_ratio"][0][0]) < 1e-9,
+              (w_, ad_, _js.get("worst_weight_ratio", [None])[:1], _js.get("worst_adam_ratio", [None])[:1]))
+# stage audit
+_spau = _ilu.spec_from_file_location("wan_stage_audit", "scripts/wan_stage_audit.py"); AUD = _ilu.module_from_spec(_spau); _spau.loader.exec_module(AUD)
+with _tf.TemporaryDirectory() as td:
+    lg = f"{td}/log.jsonl"
+    open(lg, "w").write(json.dumps({"startup": {"job": "111"}}) + "\n" + json.dumps({"update": 1}) + "\n" + json.dumps({"update": 100}) + "\n"
+                        + json.dumps({"startup": {"job": "222"}}) + "\n" + json.dumps({"update": 101}) + "\n")
+    check("audit trigger: the train job's first 32-update block = its first log record at >= start + 32 (the frozen trainer logs 1, 100, 200, ...)",
+          AUD.block_done(lg, "111")[0] is True and AUD.block_done(lg, "222")[0] is False and AUD.block_done(lg, "333")[0] is False)
+    open(lg, "a").write(json.dumps({"update": 200}) + "\n")
+    check("audit trigger: job 222 resumed at 100 -> done once it logs 200 (>= 132); a record of another job never triggers", AUD.block_done(lg, "222")[0] is True
+          and AUD.block_done(lg, "222")[1]["start"] == 100)
+_au = open("slurm/wan_stage_audit.sh").read()
+check("audit job: CPU, off-ledger (no heartbeat), runs scripts/wan_stage_audit.py for TRAIN_JOB on STAGE", "mrv.wan_plan beat" not in _au
+      and "scripts/wan_stage_audit.py --train_job $TRAIN_JOB --stage $STAGE" in _au)
+with _tf.TemporaryDirectory() as td:  # audit functional: a staged set re-hashed against the manifest; a corrupted copy / foreign receipt fails
+    td = os.path.realpath(td); root = f"{td}/scr"; os.makedirs(root); os.makedirs(f"{td}/cache"); os.makedirs(f"{td}/tokens"); os.makedirs(f"{td}/wan/vae")
+    files = {}
+    for sc in ("scene-a", "scene-d"):
+        for k in ("cache", "tokens"):
+            for ext in ("pt", "json"):
+                f = f"{td}/{k}/{sc}.{ext}"; open(f, "wb").write((sc + k + ext).encode() * 40)
+                files[WS.norm(f)] = {"sha256": WS.sha256_file(f), "size": os.path.getsize(f), "mtime": os.stat(f).st_mtime}
+    open(f"{td}/wan/vae/config.json", "w").write("{}")
+    json.dump({"version": WS.MANIFEST_VERSION, "files": files, "roots": {"cache": f"{td}/cache", "tokens": f"{td}/tokens"}, "use_tokens": True,
+               "split": {"train": ["scene-a"], "dev": ["scene-d"]}, "wan": {"dir": f"{td}/wan", "files": {"vae/config.json": {"sha256": WS.sha256_file(f"{td}/wan/vae/config.json"), "size": 2}}}},
+              open(f"{td}/man.json", "w"))
+    stg = f"{root}/mrv_stage_s1"
+    _r = _sp.run([sys.executable, "-m", "mrv.wan_scratch", "stage", "--manifest", f"{td}/man.json", "--stage", stg, "--out", f"{td}/p.json"], capture_output=True, text=True,
+                 env={**os.environ, "PYTHONPATH": os.getcwd(), "MRV_SCRATCH_ROOT": root, "SLURM_JOB_ID": "5151"})
+    r_ok = AUD.audit(stg, f"{td}/man.json", "5151")
+    check("audit functional: the train job's own staged set re-hashes equal to the manifest -> ok", _r.returncode == 0 and r_ok["ok"] and r_ok["files"] == 9, (r_ok, _r.stderr[-200:]))
+    check("audit repro: a receipt of another job -> fails", not AUD.audit(stg, f"{td}/man.json", "5152")["ok"])
+    open(f"{stg}/tokens/scene-a.pt", "r+b").write(b"Z")
+    r_bad = AUD.audit(stg, f"{td}/man.json", "5151")
+    check("audit repro: one staged byte changed on disk -> fails, the file named", not r_bad["ok"] and any("tokens/scene-a.pt" in m for m in r_bad["mismatches"]), r_bad)
+    os.remove(f"{stg}/cache/scene-d.json")
+    check("audit repro: a staged file missing -> fails", not AUD.audit(stg, f"{td}/man.json", "5151")["ok"])
+    open(f"{td}/log.jsonl", "w").write(json.dumps({"startup": {"job": "5151"}}) + "\n" + json.dumps({"update": 1}) + "\n" + json.dumps({"update": 100}) + "\n")
+    with _cl.redirect_stdout(_io.StringIO()):
+        rc_ = AUD.main(["--train_job", "5151", "--stage", stg, "--manifest", f"{td}/man.json", "--run_dir", td, "--out", f"{td}/aud.json", "--no_scancel"])
+    check("audit CLI: triggered by the job's update-100 record, a corrupted stage -> exit 5 with the record written", rc_ == 5 and json.load(open(f"{td}/aud.json"))["ok"] is False)
+# restore off Lustre in the billed control job; the replay script unchanged
+_rcs = open("slurm/wan_resume_control.sh").read()
+check("resume-r2 (iii) control: the Wan folder is staged to this job's scratch folder BEFORE the restore when no receipt exists (reuse mode), the folder "
+      "must be loadable, and the restore must report the staged folder as its source (else INVALID exit 3)",
+      _rcs.index('if [ ! -f "$STAGE/STAGED.json" ]; then') < _rcs.index("mrv.wan_scratch stage --manifest $MANIFEST --stage $STAGE --wan_only")
+      < _rcs.index("wan_restore_check2.py restore --ckpt $A1/ckpt_8.pt --wan $STAGE/wan") and "[ -f $STAGE/wan/transformer/config.json ]" in _rcs
+      and "s=='staged folder'" in _rcs and "did not build from the staged scratch folder" in _rcs)
+check("resume-r2 (iii) replay: the restore follows smoke + S, which staged the scratch folder, and reads --wan $STAGE/wan",
+      _dsh.index("leg smoke 1 $SM") < _dsh.index("leg S 0 $S") < _dsh.index("wan_restore_check2.py restore --ckpt $S/ckpt_8.pt --wan $STAGE/wan"))
+# ---- Fable 19:30 (a3): reuse-control GO / NO-GO from the replay's own measured times
+_spf = _ilu.spec_from_file_location("wan_fork_forecast", "scripts/wan_fork_forecast.py"); FF = _ilu.module_from_spec(_spf); _spf.loader.exec_module(FF)
+_m = {"rate_mb_s": 51.4, "wan_bytes": 6.18e9, "restore_s": 300.0, "warm_s": 878.0, "per_update_s": 3.3}
+r_ = FF.forecast(_m, 5.8195)
+check("fork forecast: Fable's formula 1.15 x [Wan stage + restore + 93.5 GB + 4 x (warm start + 8 updates)] at the measured rate; an 878 s warm start "
+      "does not fit 7.5 - 5.8195 -> NO-GO (exit 1)", r_["decision"] == "NO-GO" and r_["exit"] == 1 and abs(r_["forecast_h"] - 1.15 * (6.18e9 / 51.4e6 + 300 + 93.5e9 / 51.4e6
+      + 4 * (878 + 8 * 3.3)) / 3600) < 1e-3, r_)
+r_ = FF.forecast({**_m, "warm_s": 120.0}, 5.8195)
+check("fork forecast: a 2-min warm start fits -> GO (exit 0) with the time limit from the same figure", r_["decision"] == "GO" and r_["exit"] == 0
+      and r_["forecast_h"] <= r_["left_h"] and r_["time_limit"] == "0:55:00", r_)
+_fc0 = FF.forecast({**_m, "warm_s": 120.0}, 0.0, cap=100.0)["forecast_h"]
+check("fork forecast boundary: hours left == forecast -> GO, 0.0001 h less -> NO-GO", FF.forecast({**_m, "warm_s": 120.0}, 7.5 - _fc0)["decision"] == "GO"
+      and FF.forecast({**_m, "warm_s": 120.0}, 7.5 - _fc0 + 1e-4)["decision"] == "NO-GO")
+for k_ in ("rate_mb_s", "wan_bytes", "restore_s", "warm_s", "per_update_s"):
+    r_ = FF.forecast({**_m, k_: None}, 5.0)
+    check(f"fork forecast repro: {k_} not measured -> NO-GO, exit 3 (never a guess)", r_["decision"] == "NO-GO" and r_["exit"] == 3, r_)
+check("fork forecast repro: a zero stage-in rate -> NO-GO exit 3", FF.forecast({**_m, "rate_mb_s": 0.0}, 5.0)["exit"] == 3)
+with _tf.TemporaryDirectory() as td:
+    lg = f"{td}/ledger.jsonl"
+    open(lg, "w").write("\n" + json.dumps({"job": "alloc-1", "kind": "alloc_x", "t0": 0.0, "t": 0.0, "beat_s": 60.0}) + "\n\n"
+                        + json.dumps({"job": "alloc-1", "kind": "alloc_x", "t0": 0.0, "t": 3600.0, "beat_s": 60.0, "note": "end"}) + "\n\n   \n"
+                        + json.dumps({"job": "alloc-2", "kind": "alloc_y", "t0": 100.0, "t": 1900.0, "beat_s": 60.0, "note": "end"}) + "\n" + '{"job": "torn')
+    check("fork forecast: the ledger is read with blank / whitespace / torn lines skipped (1 h + 0.5 h = 1.5 h)", abs(FF.ledger_hours(lg) - 1.5) < 1e-9, FF.ledger_hours(lg))
+    open(f"{td}/job.out", "w").write("start\n== 23:58:10 S\n== 23:59:30 restore\nRESTORE_CHECK PASS\n== 00:04:30 D1\n== 00:20:00 D2\n")
+    check("fork forecast: restore seconds from the job log ('restore' -> 'D1'), across midnight", FF.restore_seconds(f"{td}/job.out") == 300)
+    open(f"{td}/job2.out", "w").write("== 10:00:00 restore\nDET_RESUME INVALID\n")
+    check("fork forecast repro: no D1 line (the job stopped) -> restore not measured", FF.restore_seconds(f"{td}/job2.out") is None)
+    J_ = "777"
+    for k_, su, ups in (("smoke", {"stage_cold": True, "stage_mb_s": 51.4, "stage_total_bytes": 93.5e9, "process_to_first_update_s": 2000.0}, [3.1]),
+                        ("S", {"stage_cold": False, "process_to_first_update_s": 150.0}, [3.0, 3.2]),
+                        ("D1", {"stage_cold": False, "process_to_first_update_s": 110.0}, [3.25]), ("D2", {"stage_cold": False, "process_to_first_update_s": 130.0}, [3.3])):
+        d = f"{td}/wan_ctest_det{k_}_{J_}"; os.makedirs(d)
+        open(f"{d}/log.jsonl", "w").write("\n" + json.dumps({"startup": su}) + "\n" + "".join("\n" + json.dumps({"update": i + 1, "e2e_s": v}) + "\n" for i, v in enumerate(ups)))
+    json.dump({"wan": {"files": {"a": {"size": 4e9}, "b": {"size": 2.18e9}}}}, open(f"{td}/man.json", "w"))
+    open(f"{td}/wan-det-{J_}.out", "w").write("== 10:00:00 restore\n== 10:05:00 D1\n")
+    mm = FF.measure(td, J_, f"{td}/wan-det-{J_}.out", f"{td}/man.json")
+    check("fork forecast: measured from the replay's own records (smoke cold rate, the slower of D1 / D2 warm starts, slowest e2e of S / D1 / D2, restore, Wan bytes)",
+          mm["rate_mb_s"] == 51.4 and mm["warm_s"] == 130.0 and mm["per_update_s"] == 3.3 and mm["restore_s"] == 300 and mm["wan_bytes"] == int(4e9) + int(2.18e9), mm)
+    open(f"{td}/ledger.jsonl", "w").write(json.dumps({"job": "alloc-1", "kind": "alloc_x", "t0": 0.0, "t": 5.8195 * 3600, "beat_s": 60.0, "note": "end"}) + "\n")
+    with _cl.redirect_stdout(_io.StringIO()) as _o:
+        rc_ = FF.main(["--replay_job", J_, "--root", td, "--job_log", f"{td}/wan-det-{J_}.out", "--ledger", f"{td}/ledger.jsonl", "--manifest", f"{td}/man.json"])
+    rj = json.load(open(f"{td}/wan_fork_forecast_{J_}.json"))
+    check("fork forecast CLI: prints GO / NO-GO with the numbers and writes the record", rc_ == rj["exit"] and rj["decision"] in ("GO", "NO-GO")
+          and "FORK_FORECAST " + rj["decision"] in _o.getvalue() and abs(rj["ledger_h"] - 5.8195) < 1e-6, (rc_, rj.get("decision"), rj.get("forecast_h")))
+    shutil_ = __import__("shutil"); shutil_.rmtree(f"{td}/wan_ctest_detD2_{J_}")
+    check("fork forecast repro: D2 never ran (no warm start) -> NO-GO exit 3", FF.forecast(FF.measure(td, J_, f"{td}/wan-det-{J_}.out", f"{td}/man.json"), 5.0)["exit"] == 3)
+# ---- Fable 19:30 (a4) / main thread: a slow stage-in is a COST, not a stop
+_spv = _ilu.spec_from_file_location("wan_stage_verdict", "scripts/wan_stage_verdict.py"); SV = _ilu.module_from_spec(_spv); _spv.loader.exec_module(SV)
+_p1 = {"cold": True, "hash_equals_manifest": True, "files": 900, "total_files": 900, "mb_s": 51.4, "mem": {"peak": 120e9, "oom_kill": 0}, "mem_request": 170 * (1 << 30)}
+_p2 = {"cold": False, "files": 0, "total_files": 900, "reused_files": 900, "recopied_after_rehash": 0, "rehash_s": 200.0, "mem": {"peak": 125e9, "oom_kill": 0}}
+ok_, r_ = SV.verdict(_p1, _p2)
+check("C7 amended: 51.4 MB/s (the measured rehearsal) passes, the rate recorded as informational with band 'cost (45-55)'",
+      ok_ and r_["informational"]["mb_s"] == 51.4 and r_["informational"]["p1_mb_s_ge_55"] is False and r_["informational"]["band"].startswith("cost") and "p1_mb_s_ge_55" not in r_["lines"], r_)
+ok_, r_ = SV.verdict({**_p1, "mb_s": 40.0}, _p2)
+check("C7 amended: 40 MB/s still passes (cost, not a stop), flagged for council", ok_ and r_["informational"]["band"].startswith("below 45"))
+check("C7 amended: >= 55 recorded as the signed line met", SV.verdict({**_p1, "mb_s": 60.0}, _p2)[1]["informational"]["band"].startswith("signed line met"))
+for nm_, a1, a2 in (("re-hash 6 min", {}, {"rehash_s": 360.0}), ("one file re-copied", {}, {"recopied_after_rehash": 1, "files": 1}), ("an OOM kill", {}, {"mem": {"peak": 1e9, "oom_kill": 1}}),
+                    ("peak above the request", {}, {"mem": {"peak": 190e9, "oom_kill": 0}}), ("process 1 not cold / a hash mismatch", {"hash_equals_manifest": False}, {})):
+    check(f"C7 amended repro: {nm_} still FAILS", not SV.verdict({**_p1, **a1}, {**_p2, **a2})[0])
+_sr = open("slurm/stage_rehearsal.sh").read()
+check("C7 amended: the stage rehearsal job uses scripts/wan_stage_verdict.py (mrv/wan_scratch.py, bound by the replay record, unchanged)",
+      "$PY scripts/wan_stage_verdict.py --p1 $O/p1.json --p2 $O/p2.json --sample $O/mem_sample.json --out $O/verdict.json; RC=$?" in _sr
+      and "-m mrv.wan_scratch rehearsal_verdict" not in _sr)
+print(f"WAN_TESTS_R2 FAILS={FAILS}")
+sys.exit(1 if FAILS else 0)

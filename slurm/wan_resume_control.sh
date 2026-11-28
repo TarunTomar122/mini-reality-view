@@ -97,10 +97,21 @@ else
 fi
 [ -s $A1/ckpt_8.pt ] || { echo "RESUME_CONTROL INVALID (tooling): $A1/ckpt_8.pt missing"; exit 3; }
 S8=$(sha256sum $A1/ckpt_8.pt | cut -d' ' -f1)
+# Fable resume-r2 (iii): the restore never loads Wan from Lustre inside this billed allocation (18+ min seen). Reuse mode runs it
+# before any trainer process, so the Wan folder is staged to this job's scratch folder FIRST (frozen staging code, hashed on copy,
+# ~6 GB); without a receipt only (after A1 / A2 the trainer's receipt already covers it: re-staging would shrink the receipt and
+# make F1 re-copy everything). The restore must then report the staged folder as its source, else INVALID.
+if [ ! -f "$STAGE/STAGED.json" ]; then
+  step stage-wan; $PY -m mrv.wan_scratch stage --manifest $MANIFEST --stage $STAGE --wan_only --out $O/stage_wan.json \
+    || { echo "RESUME_CONTROL INVALID (tooling): staging the Wan folder to $STAGE failed"; exit 3; }
+fi
+[ -f $STAGE/wan/transformer/config.json ] && [ -f $STAGE/wan/vae/config.json ] \
+  || { echo "RESUME_CONTROL INVALID (tooling): $STAGE/wan is not a loadable Wan folder; the restore would load from Lustre"; exit 3; }
 step restore; run_fg $PY scripts/wan_restore_check2.py restore --ckpt $A1/ckpt_8.pt --wan $STAGE/wan --out $O/restore.json
 RST=$?; $PY -m mrv.wan_scratch report "$STAGE"
 case $RST in
-  0) ;;
+  0) $PY -c "import json,sys;s=json.load(open('$O/restore.json')).get('wan_source');print('restore wan source:',s);sys.exit(0 if s=='staged folder' else 1)" \
+       || { echo "RESUME_CONTROL INVALID (tooling): the restore did not build from the staged scratch folder"; exit 3; } ;;
   5) echo "RESUME_CONTROL FAIL_RESTORE: the restore ran and is not bitwise (see $O/restore.json); forks not run"; exit 5 ;;
   3) echo "RESUME_CONTROL INVALID (tooling): the restore check could NOT run (see $O/restore.json); nothing compared, forks not run"; exit 3 ;;
   *) echo "RESUME_CONTROL INVALID (tooling): the restore check exited $RST (see $O/restore.json); forks not run"; exit 3 ;;

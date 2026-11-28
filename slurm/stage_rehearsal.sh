@@ -6,7 +6,10 @@
 # Recorded (runs/stage_rehearsal_<job>/): MB/s, re-hash seconds, the job cgroup peak + file (page cache) / anon / shmem / dirty
 # split + OOM kills after each process, a job-level memory sampler from the start, df before / after, the folder + receipt; the
 # cleanup removes exactly that folder and the siblings (reds-v1) are checked unchanged.
-# Pass lines (Fable, signed): stage-in >= 55 MB/s, re-hash <= 5 min, no OOM, peak <= the request. A miss goes back to council.
+# Pass lines (Fable, signed; 19:30 (a4) amended): re-hash <= 5 min, no OOM, peak <= the request; stage-in MB/s is recorded with its
+# band (>= 55 / 45-55 cost / < 45 flag), not a fail. A miss of the other lines goes back to council.
+# Memory (council/resume-r2-fable.md (3)(iii), strict reading): the 85 % rule for production is read LITERALLY on the WHOLE-JOB peak
+# recorded here (job cgroup memory.peak / the job sampler, cached stage pages counted), never on the trainer RSS alone.
 #   sbatch -w saxa --cpus-per-task=8 --mem=170G --time=1:00:00 -J wan-stagereh -o logs2/%x-%j.out slurm/stage_rehearsal.sh
 export MRV_ALLOC_T0=$(date +%s.%N)
 cd $HOME/mini-reality-view
@@ -33,7 +36,9 @@ for n in 1 2; do
   $PY -m mrv.wan_scratch report "$STAGE"
 done
 df -h /disk/scratch | tee $O/df_after.txt
-$PY -m mrv.wan_scratch rehearsal_verdict --p1 $O/p1.json --p2 $O/p2.json --sample $O/mem_sample.json --out $O/verdict.json; RC=$?
+# verdict: mrv.wan_scratch rehearsal_verdict lines through scripts/wan_stage_verdict.py: the 55 MB/s line is informational (a slow
+# stage-in is a cost, recorded with its band; Fable 19:30 (a4))
+$PY scripts/wan_stage_verdict.py --p1 $O/p1.json --p2 $O/p2.json --sample $O/mem_sample.json --out $O/verdict.json; RC=$?
 kill $MEMS 2>/dev/null; $PY -m mrv.wan_scratch rm "$STAGE"; trap - EXIT
 sib > $O/siblings_after.txt
 cmp -s $O/siblings_before.txt $O/siblings_after.txt || { echo "STAGE_REHEARSAL FAIL: a sibling of the stage folder changed (see $O/siblings_*.txt)"; RC=1; }

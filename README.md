@@ -21,26 +21,33 @@ every frame on its own, with no memory, so cars can shift a little between frame
 | 4 | Real photos in, clean game-style chase view out (single-frame model "A") | **done: our best model** |
 | 5 | Smooth video with a one-frame memory on top of A | closed: smoother, but drift and car mistakes grew |
 | 6 | Live video by bolting small time layers onto the frozen image model | closed: see below |
-| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **plan signed, first checks running** |
+| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **overfit check passed · full S1 next** |
 
-**Now (28 Nov):** we stopped trying to turn an image model into a video model, and the plan for the replacement is
-signed ([PLAN-video](council/PLAN-video.md)). Two overnight runs had added time layers to the frozen model A: with
-shared noise it got 58% jumpier than A; with private noise it got smoother (15% fewer car jumps, 7% less wobble) but
-placed cars worse and left fake cars lingering, so the agreed safety rule stopped it. Those layers only compare the same
-pixel across frames, while everything in a driving view moves, and they had to learn motion from about 4 hours of
-driving.
+**Now (28 Nov):** we stopped trying to turn an image model into a video model and switched to **Wan 2.1 (1.3B)**, an
+open video model (Apache-2.0) that has already learned motion from millions of videos ([PLAN-video](council/PLAN-video.md)).
+Two overnight runs had added pixel-locked time layers to frozen model A: with shared noise it got 58% jumpier than A;
+with private noise it got smoother (15% fewer car jumps, 7% less wobble) but placed cars worse and left fake cars
+lingering, so the agreed safety rule stopped it.
 
-The new base is **Wan 2.1 (1.3B)**, an open video model (Apache-2.0) that has already learned motion from millions of
-videos, and the model most open live-streaming work is built on. The plan:
+Where the new **Wan 2.1 (1.3B)** pipeline stands right now:
 
-- **First checks (running):** does Wan's picture compressor keep our cars intact, and how fast does it run on our GPUs.
-- **S1:** teach it our task on whole 1.7-second clips, with small add-on layers (the base stays frozen).
-- **S2:** make it causal (it only sees the past) and fast (4 steps), trained on its own earlier frames.
-- **S3:** 2 steps, a tiny decoder, and live timing.
+- **First checks (done):** Wan's video compressor keeps cars intact (round-trip car score 0.79–0.83 vs SD 1.5's 0.75);
+  camera-only depth beat adding LiDAR on the pre-registered bar; after staging data into RAM and turning off unnecessary
+  checkpointing, training runs at **2.7 s/update** (~21.7k updates fit in the 24 h budget, well above the 12k floor).
+- **Overfit wiring check (PASS):** trained 2,000 updates on 8 fixed clips. Loss dropped to **10.3%** of start (bar 25%)
+  and car placement hit **0.797** against the **0.807** compressor ceiling (0.004 with inputs switched off).
+- **S1 full training (next):** the stop-and-resume check is running now, and full Stage-1 training on all ~130+ drives
+  starts automatically right behind it.
+- **S2 / S3 (after S1):** make it causal (past-only KV cache) and fast (4 steps, then 2 steps + tiny decoder) for live use.
 
-It has to beat A on the same signed checks: car accuracy at least as good as A's, and more than 9.4% smoother. It draws
-frames in groups of four, so the live view runs at 10 frames a second about half a second behind; the owner accepted
-that delay. A stays as the single-frame reference.
+![First motion from Wan 2.1 1.3B on three memorised training clips after 2,000 updates: model render from the six cameras (left) vs game answer key (right), 10 fps](docs/figs/wan_s1_overfit_clips.gif)
+
+*First motion from **Wan 2.1 (1.3B)** after 2,000 updates on three **memorised training clips** (wiring check only—not
+unseen drives). Model render from the six cameras (left) vs game answer key (right), 10 fps. [Full-size MP4](docs/videos/wan_s1_overfit_clips.mp4) · [Still grid](docs/figs/s1_overfit_gate.jpg)*
+
+To pass S1/S2 it has to beat A on the same signed checks on unseen drives: car accuracy at least as good as A's, and
+more than 9.4% smoother. It draws frames in groups of four, so the live view runs at 10 frames a second about half a
+second behind; the owner accepted that delay. A stays as the single-frame reference.
 
 ## The problem
 

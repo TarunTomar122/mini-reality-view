@@ -24,6 +24,7 @@ Cached decoding equals the slow masked full-prefix recomputation (same eviction 
 predecessors, recursively) up to floating-point order; see scripts/wan_causal_tests.py.
 Gradient checkpointing must be OFF while the cache is used (a recomputed block would read a later cache state).
 """
+import contextlib
 import torch
 import torch.nn.functional as F
 
@@ -65,10 +66,14 @@ def apply_rotary(x, cos, sin):
     return out.type_as(x)
 
 
-def block_mask(plane_of_token, seg_of_token, window=WINDOW):
-    """bool [L, L]: query token may attend key token iff same segment and 0 <= plane_q - plane_k <= window"""
+def block_mask(plane_of_token, seg_of_token, window=WINDOW, all_visible=False):
+    """bool [L, L]: query token may attend key token iff same segment and 0 <= plane_q - plane_k <= window (all_visible: any
+    plane of the same segment, both directions = the stock bidirectional attention, used only for the parity check)"""
+    same = seg_of_token[:, None] == seg_of_token[None, :]
+    if all_visible:
+        return same
     d = plane_of_token[:, None] - plane_of_token[None, :]
-    return (d >= 0) & (d <= window) & (seg_of_token[:, None] == seg_of_token[None, :])
+    return (d >= 0) & (d <= window) & same
 
 
 class CausalState:
@@ -83,6 +88,7 @@ class CausalState:
         s.append = False         # cache: store this forward's K/V (commit)
         s.next_pos = 0           # cache: absolute time index of the current plane
         s.rot = None
+        s.all_visible = False    # masked: bidirectional parity check only
         s.reset()
 
     def reset(s):
@@ -116,7 +122,7 @@ class CausalSelfAttnProcessor:
             L = q.shape[1]
             pl = torch.arange(L, device=q.device) // tpp
             seg = torch.as_tensor(st.segments, device=q.device)[pl]
-            mask = block_mask(pl, seg, st.window)
+            mask = block_mask(pl, seg, st.window, st.all_visible)
             o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask)
         else:  # cache: the current plane's scratch K/V + cached finished planes (already rotated at their absolute positions)
             if q.shape[1] != tpp:
@@ -153,6 +159,18 @@ class CausalWan:
         for blk, p in zip(s.tf.blocks, s._orig):
             blk.attn1.processor = p
 
+    @contextlib.contextmanager
+    def bidirectional(s):
+        """temporarily restore the stock self-attention processors (a shared trunk's real-score / fake-score forwards are
+        ordinary bidirectional Wan forwards); the cache is untouched"""
+        mine = [blk.attn1.processor for blk in s.tf.blocks]
+        s.uninstall()
+        try:
+            yield s.model
+        finally:
+            for blk, p in zip(s.tf.blocks, mine):
+                blk.attn1.processor = p
+
     # ------------------------------------------------------------------------------------------------ helpers
     def _geom(s, x):
         _, _, n, h, w = x.shape
@@ -171,18 +189,26 @@ class CausalWan:
         return out[0] if isinstance(out, tuple) else (out.sample if hasattr(out, "sample") else out)
 
     # ------------------------------------------------------------------------------------------------ modes
-    def masked(s, *args, positions=None, segments=None, **kwargs):
+    def masked(s, *args, positions=None, segments=None, window=None, all_visible=False, **kwargs):
         """one forward over n planes: block-causal sliding-window mask; positions (absolute, per plane; default 0..n-1) and
-        segments (per plane; no attention across a reset) as given"""
+        segments (per plane; no attention across a reset) as given, each exactly n long. window overrides the history length
+        for this call; all_visible=True drops causality inside a segment (the stock bidirectional attention: parity check only)."""
         st = s.state
         n = s._geom(s._x(args, kwargs))
-        st.positions = list(range(n)) if positions is None else list(positions)
-        st.segments = [0] * n if segments is None else list(segments)
+        pos = list(range(n)) if positions is None else list(positions)
+        seg = [0] * n if segments is None else list(segments)
+        if len(pos) != n or len(seg) != n:  # Neon 15:30 P2: refuse mismatched lengths
+            raise ValueError(f"masked(): {n} planes but {len(pos)} positions / {len(seg)} segments")
+        st.positions, st.segments = pos, seg
+        w0 = st.window
+        if window is not None:
+            st.window = int(window)
+        st.all_visible = bool(all_visible)
         st.mode, st.rot = "masked", rotary_for(s.tf.rope, st.positions, st.pph, st.ppw)
         try:
             return s._call(args, kwargs)
         finally:
-            st.mode = None
+            st.mode, st.window, st.all_visible = None, w0, False
 
     def step(s, *args, **kwargs):
         """one denoising substep of the current plane (absolute index next_pos); nothing is stored"""

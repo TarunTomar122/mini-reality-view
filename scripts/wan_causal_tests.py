@@ -10,7 +10,10 @@ guide conv, gates and the projector are randomised so the conditioning is live).
   4 absolute rotary positions == diffusers' own table at those positions; positions keep counting after eviction;
   5 no gradient through detached past K/V; the current plane's inputs and parameters get gradients;
   6 masked segments == separate forwards per drive (no attention across a reset, positions restart);
-  7 guards: bare-model call outside a mode, gradient checkpointing with the cache.
+  7 guards: bare-model call outside a mode, gradient checkpointing with the cache;
+  8 stock parity (Neon 15:30): the wrapped model with an all-visible mask, and one plane on an empty cache, equal the stock
+    diffusers processor, bare and with a live LoRA adapter; bidirectional() restores the stock processors temporarily;
+  9 length guards: masked() refuses positions / segments whose length differs from the plane count.
   python scripts/wan_causal_tests.py      -> WAN_CAUSAL_TESTS FAILS=0
 """
 import os, sys
@@ -222,5 +225,69 @@ except RuntimeError:
 bare_tf.gradient_checkpointing = False
 check("guard: gradient checkpointing with the cache is refused", ok_)
 cws.uninstall()
+
+# ---------------------------------------------------------------------------------------------------- 8 stock parity (Neon 15:30 P2)
+def stock_vs_wrapped(tf, label):
+    g = torch.Generator().manual_seed(40)
+    text = torch.randn(1, 4, 32, generator=g)
+    for n in (1, 3, 6):
+        x = torch.randn(1, 16, n, H, W, generator=g); t = torch.full((1,), 700.0)
+        with torch.no_grad():
+            stock = tf(hidden_states=x, timestep=t, encoder_hidden_states=text, return_dict=False)[0]
+            cw = WK.CausalWan(tf)
+            allv = cw.masked(hidden_states=x, timestep=t, encoder_hidden_states=text, return_dict=False, all_visible=True)
+            d = (allv - stock).abs().max().item()
+            check(f"{label}: all-visible mask over {n} plane(s) == stock diffusers processor (max diff {d:.1e})", d <= TOL * max(1.0, stock.abs().max().item()), d)
+            if n == 1:
+                cw.reset()
+                one = cw.step(hidden_states=x, timestep=t, encoder_hidden_states=text, return_dict=False)
+                d1 = (one - stock).abs().max().item()
+                check(f"{label}: one plane on an empty cache (step) == stock diffusers processor (max diff {d1:.1e})", d1 <= TOL * max(1.0, stock.abs().max().item()), d1)
+            with cw.bidirectional():
+                again = tf(hidden_states=x, timestep=t, encoder_hidden_states=text, return_dict=False)[0]
+            check(f"{label}: bidirectional() runs the stock processors (n={n}) and restores the causal ones",
+                  torch.equal(again, stock) and all(isinstance(b.attn1.processor, WK.CausalSelfAttnProcessor) for b in tf.blocks))
+            cw.uninstall()
+    check(f"{label}: uninstall restores the stock processors", not any(isinstance(b.attn1.processor, WK.CausalSelfAttnProcessor) for b in tf.blocks))
+
+
+stock_vs_wrapped(tiny_tf(), "stock parity (bare)")
+tl = tiny_tf()
+try:
+    from peft import LoraConfig
+    from mrv import wan_cond as WC
+    tl.add_adapter(LoraConfig(r=4, lora_alpha=4, init_lora_weights=True, target_modules=WC.LORA_TARGET_REGEX))
+    torch.manual_seed(41)
+    with torch.no_grad():
+        nb = 0
+        for n_, q in tl.named_parameters():
+            if "lora_B" in n_:
+                q.normal_(0, 0.1); nb += 1
+    check("LoRA adapter present with live (random) lora_B on attn1 / attn2 / ffn", nb > 0 and any("attn1" in n_ and "lora_B" in n_ for n_, _ in tl.named_parameters()))
+    stock_vs_wrapped(tl, "stock parity (LoRA)")
+except ImportError:
+    print("SKIP stock parity (LoRA): peft not installed here")
+
+# ---------------------------------------------------------------------------------------------------- 9 length guards (Neon 15:30 P2)
+cwl = WK.CausalWan(bare_tf)
+x3 = torch.randn(1, 16, 3, H, W)
+for nm, kw in (("2 positions for 3 planes", {"positions": [0, 1]}), ("4 positions for 3 planes", {"positions": [0, 1, 2, 3]}),
+               ("2 segments for 3 planes", {"segments": [0, 0]}), ("4 segments for 3 planes", {"segments": [0, 0, 0, 1]})):
+    try:
+        with torch.no_grad():
+            cwl.masked(**bare.args(x3, torch.full((1,), 500.0))[1], **kw)
+        ok_ = False
+    except ValueError:
+        ok_ = True
+    check(f"length guard: masked() with {nm} is refused", ok_)
+check("length guard: the state is left clean after a refusal (mode off, window unchanged)", cwl.state.mode is None and cwl.state.window == WK.WINDOW
+      and cwl.state.all_visible is False)
+with torch.no_grad():
+    c1 = cwl.masked(**bare.args(x3, torch.full((1,), 500.0))[1])
+    c2 = cwl.masked(**bare.args(x3, torch.full((1,), 500.0))[1], all_visible=True)
+    c3 = cwl.masked(**bare.args(x3, torch.full((1,), 500.0))[1])
+check("all_visible is per call: the causal mask applies again afterwards; plane 0 sees later planes only when all-visible",
+      torch.equal(c1, c3) and not torch.equal(c1[:, :, 0], c2[:, :, 0]))
+cwl.uninstall()
 print(f"WAN_CAUSAL_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

@@ -2,7 +2,7 @@
 
 ## 2026-11-28 16:49 UTC — tick: causal suite (53 checks) passes on the cluster; a duplicate MP4 job seen
 - causal-tests 3757448 (cluster CPU job): WAN_CAUSAL_TESTS FAILS=0, 53 PASS.
-- ovf-vid2 3757455 (2080 Ti, submitted 16:46 from this account, not by this thread; same slurm/overfit_clips_video.sh, identical sha256 to the repo) re-renders the finished overfit MP4 — redundant, off the S1 ledger; left running; the side-chat thread was told the MP4 is already done (pulled/overfit/overfit_clips.mp4 is the 16:27 copy).
+- ovf-vid2 3757455 (2080 Ti, submitted 16:46 from this account, not by this thread; same slurm/overfit_clips_video.sh, identical sha256 to the repo) — CORRECTION (side chat, 16:50): NOT a duplicate. The owner watched the first MP4, spotted the white car jumping at tick 37 (scene-0684) and the doubled truck at tick 157 (scene-0192) caused by the unaligned rollout windows, and asked for a fix; the side chat changed the video script to render the 4 exact aligned overfit clips (same causal-context VAE decode + key_image crop as the trainer's overfit sheet), off the S1 ledger, no frozen files; it will replace docs/videos/wan_s1_overfit_clips.mp4 and docs/figs/wan_s1_overfit_clips.gif itself.
 - Slice idle: resume control being built (builder) -> Neon verify -> pin -> submit.
 
 ## 2026-11-28 16:42 UTC — Astra AMENDS the resume criterion: no production on a rank-adjudicated PASS

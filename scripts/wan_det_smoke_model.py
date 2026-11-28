@@ -44,7 +44,7 @@ for step in range(a.steps):
     opt.step(); torch.cuda.synchronize()
     rows.append({"step": step + 1, "loss": loss.item(), "grad_norm": float(gn)})
 rec = {"ok": True, "rows": rows, "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2), "peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 2),
-       "device": torch.cuda.get_device_name(), "grad_ckpt": a.grad_ckpt, "wall_s": round(time.time() - t0, 1),
+       "device": torch.cuda.get_device_name(), "grad_ckpt": a.grad_ckpt, "wan": a.wan, "wall_s": round(time.time() - t0, 1),
        "deterministic": torch.are_deterministic_algorithms_enabled(), "warn_only": torch.is_deterministic_algorithms_warn_only_enabled()}
 os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
 json.dump(rec, open(a.out, "w"), indent=1)

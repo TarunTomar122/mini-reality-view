@@ -25,6 +25,13 @@ the frozen checker appends the PASS itself) stays as signed and this tool refuse
 Neon pin-verify 21:38 item 3: a restore that did not run (ran not true / COULD_NOT_RUN), a restore record from another script or for
 another file, A1's step-8 file no longer matching step8.sha256, and any missing G2 log record are INPUT gaps -> INVALID (never
 FAIL_RESTORE); a NaN / inf tensor skips the printed-ratio cross-check (it cannot agree) and reads FAIL_RESTORE through G3.
+Fable 22:30 item 3 (CONFIRMED): FAIL_RESTORE means only "the pinned check RAN on A1's step-8 file and reported a mismatch". So
+  (iii) a restore NOT built from the staged scratch folder is a tooling gap -> INVALID (moved out of G1's FAIL_RESTORE path);
+  (i)   INVALID is never a pass and never a quiet retry: every cause is printed ("RESUME_ADJUDICATE INVALID_CAUSE ...") BEFORE the
+        label, the evidence file or anything else;
+  (ii)  A1's step-8 file no longer matching its line in step8.sha256 is an INCIDENT (a checkpoint changed on disk): the reference
+        stays the line written by job 3757463 (read only, never regenerated: this tool never writes step8.sha256), and every fork
+        whose FORK_COPY sha is not that reference line (e.g. copied from the changed file) is VOID and refused.
 Any miss -> nothing appended; Astra's / Fable's label is printed: INVALID (input missing / unpinned / crashed / replay void),
 FAIL_RESTORE (G1-G3), FAIL (G4: a restart changes the computation), DIAGNOSE (G5 / G6 miss and A1 uniquely farthest) or
 INCONCLUSIVE (every other G5 / G6 miss). Exit 0 = appended; 1 = refused (label printed).
@@ -171,9 +178,29 @@ def g6(five):
     return True, []
 
 
+def incident(F):
+    """Fable 22:30 item 3 (ii): A1's step-8 file and its reference line (step8.sha256 written by job 3757463) both exist but differ ->
+    the checkpoint changed on disk. -> list of incident lines (empty = none). Pure."""
+    a8, ref = F.get("a1_8_sha"), F.get("step8_sha")
+    if not (a8 and ref) or a8 == ref:
+        return []
+    out = [f"INCIDENT: A1's step-8 file now hashes {a8[:16]}, its reference line in step8.sha256 (job 3757463) says {ref[:16]}: a checkpoint "
+           "changed on disk. The reference line stays as written (never regenerated); report to the council"]
+    void = sorted(f for f, c in (F.get("copies") or {}).items() if c != ref)
+    if void:
+        out.append(f"INCIDENT: forks {void} were not copied from the reference step-8 file (copied from the changed file): VOID, refused")
+    return out
+
+
+def void_forks(F):
+    """forks whose sha-verified copy (FORK_COPY Fi ok <sha>) is not the 3757463 reference line: void (Fable 22:30 item 3 (ii)). Pure."""
+    ref = F.get("step8_sha")
+    return sorted(f for f, c in (F.get("copies") or {}).items() if ref and c != ref)
+
+
 def tooling_gaps(F):
-    """input gaps that must read INVALID, never FAIL_RESTORE (Neon pin-verify 21:38 item 3). Pure."""
-    gaps = []
+    """input gaps that must read INVALID, never FAIL_RESTORE (Neon pin-verify 21:38 item 3; Fable 22:30 item 3). Pure."""
+    gaps = list(incident(F))
     rst = F.get("restore")
     if not isinstance(rst, dict):
         gaps.append("no restore record")
@@ -184,8 +211,13 @@ def tooling_gaps(F):
             gaps.append("the restore record was not produced by the pinned scripts/wan_restore_check2.py")
         if not F.get("a1_8_sha") or rst.get("ckpt_sha256") != F.get("a1_8_sha"):
             gaps.append("the restore record is for another file than A1's step-8 file")
+        if rst.get("wan_source") != "staged folder":   # Fable 22:30 item 3 (iii): a check of another build tested nothing
+            gaps.append(f"the restore was built from {rst.get('wan_source')!r}, not the job's staged scratch folder (not the billed path)")
     if not F.get("a1_8_sha") or F.get("step8_sha") != F.get("a1_8_sha"):
         gaps.append("A1's step-8 file does not match its line in step8.sha256 (input changed or unlisted)")
+    vf = void_forks(F)
+    if vf and not any(g.startswith("INCIDENT: forks") for g in gaps):
+        gaps.append(f"forks {vf}: copy sha is not the 3757463 reference line in step8.sha256: VOID, refused")
     for k, nm in (("ref9", "old leg B's update-9 record"), ("a1_16", "A1's straight update-16 record")):
         if F.get(k) is None:
             gaps.append(f"{nm} missing")
@@ -204,7 +236,7 @@ def decide(F):
         return "INVALID", False, [f"not pinned in {F.get('freeze')}: {F['unpinned']}"]
     gaps = tooling_gaps(F)
     if gaps:
-        return "INVALID", False, ["input gap (nothing compared): " + "; ".join(gaps)]
+        return "INVALID", False, [g for g in gaps if g.startswith("INCIDENT")] + ["input gap (nothing compared): " + "; ".join(g for g in gaps if not g.startswith("INCIDENT"))]
     if F.get("existing_pass"):
         return "REFUSED", False, ["a resume_test PASS already exists for this gate key (at most one; repeat call refused)"]
     if F.get("plain_pass"):
@@ -383,9 +415,14 @@ def main(argv=None, gather_fn=None):
         return 1
     F = (gather_fn or gather)(a)
     label, ok, why = decide(F)
+    if label == "INVALID":   # Fable 22:30 item 3 (i): the cause is logged FIRST; INVALID is never a pass and never a quiet retry
+        for w in why:
+            print("RESUME_ADJUDICATE INVALID_CAUSE", w, flush=True)
+    inc = incident(F)
     out = a.out or f"{a.root}/wan_resume_control_{a.control_job}/adjudicate2.json"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    json.dump({"label": label, "ok": ok, "why": why, "facts": F, "rule": RULE, "adjudicator_sha256": self_sha}, open(out, "w"), indent=1, default=str)
+    json.dump({"label": label, "ok": ok, "why": why, "incident": inc, "void_forks": void_forks(F), "facts": F, "rule": RULE,
+               "adjudicator_sha256": self_sha}, open(out, "w"), indent=1, default=str)
     if not ok:
         print("RESUME_ADJUDICATE", label, "(nothing appended):", json.dumps(why, default=str))
         return 1

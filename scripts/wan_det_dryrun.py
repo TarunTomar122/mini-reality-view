@@ -10,7 +10,8 @@ council/resume-fix-verify-neon.md). NEW file.
                   staging code, the cold-stage (4) and no-startup-record (3) labels, the exact cleanup;
           strict smoke : scripts/wan_det_launch.py --smoke 1 on scripts/wan_det_smoke_model.py (real Wan + WanCond, 2 updates,
                   checkpointing on to fit 18 GB): ONLY exit 0 passes; 11 (an op refused) -> the record FAILS with the op named
-                  (guard F4a), so the real run refuses;
+                  (guard F4a), so the real run refuses. Neon 21:30 S2: the smoke loads Wan from the staged folder
+                  (--wan=<stage>/wan; its record must name that folder), never from Lustre (3757655 nearly timed out on it);
           restore : scripts/wan_restore_check2.py with --wan <stage>/wan (as the real run) on control 3757463's sha-verified A1
                   step-8 file -> PASS 0 (built from the staged folder); a to_k / to_q order-swapped copy -> MISMATCH 5
                   (FAIL_RESTORE); a missing checkpoint -> COULD_NOT_RUN 3 (INVALID);
@@ -117,9 +118,12 @@ def make(out_dir, ref_ckpt, ref_sha_file, stage="", manifest="data/wan_manifest_
     # ---- strict smoke on the real model (not the trainer): ONLY exit 0 passes (guard F4a: an op refused = the replay is void)
     step("strict smoke (real Wan + WanCond, 2 updates, launcher --smoke 1) must exit 0",
          [py, "scripts/wan_det_launch.py", "--smoke", "1", "--target", "scripts/wan_det_smoke_model.py", "--sidecar", f"{D}/smoke_sidecar.json", "--",
-          "--out", f"{D}/smoke_model.json"], (0,), {0: "runs under strict mode", 11: "DET_OP_REFUSED: replay void (op named in refused_op)"})
+          "--out", f"{D}/smoke_model.json", f"--wan={wan}"], (0,), {0: "runs under strict mode", 11: "DET_OP_REFUSED: replay void (op named in refused_op)"})
     side = json.load(open(f"{D}/smoke_sidecar.json")) if os.path.exists(f"{D}/smoke_sidecar.json") else {}
     steps[-1].update(attention_dispatch=side.get("attention_dispatch"), refused_op=side.get("refused_op"), switches=side.get("switches"))
+    smj = json.load(open(f"{D}/smoke_model.json")) if os.path.exists(f"{D}/smoke_model.json") else {}
+    steps.append({"name": "strict smoke built Wan from the staged scratch folder (not Lustre / the HF cache)",
+                  "ok": steps[-1]["rc"] == 0 and smj.get("wan") == wan, "wan": smj.get("wan"), "want": wan})
     if steps[-1]["rc"] == 11:
         print(f"DRYRUN FAIL: an op was refused under strict deterministic mode: {side.get('refused_op')}", flush=True)
     labels = {0: "PASS", 5: "FAIL_RESTORE", 3: "INVALID (tooling)"}

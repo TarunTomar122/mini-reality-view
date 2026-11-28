@@ -154,23 +154,26 @@ def scored(inp, lead_in):
     return extra[:, :, lead_in:], (tok[:, lead_in:] if tok is not None else None), (ray[:, lead_in:] if ray is not None else None), keep
 
 
-def rollout(cw, inp, spec, g, rng, grad, dev):
+def rollout(cw, inp, spec, g, rng, grad, dev, exits_log=None):
     """own-history window with the K/V cache (mrv.wan_causal.CausalWan cw): spec.lead_in gradient-free lead-in planes (all substeps,
     committed at t_commit, no output), then spec.planes scored planes. Per scored plane the exit substep e (shared by the window's
     planes if spec.shared_exit; Self-Forcing) is the ONLY one with a graph (if grad); its x0 prediction x_e = z - s_e v is the
     plane's output; stop_at_exit: the plane stops there (its final = x_e, detached for the commit). History K/V are detached by
-    the cache. Returns [B, 16, planes, H, W]."""
+    the cache. Returns [B, 16, planes, H, W]. exits_log (a list, optional; Fable 22:30 item 1): the exit substep index drawn for
+    each scored plane is appended as one list per call, so the timing prices the work actually drawn."""
     extra, tok, ray, keep = inp
     B, _, NP, HH, WW = extra.shape
     SUB = spec.substeps
     if NP != spec.lead_in + spec.planes:
         raise ValueError(f"inputs carry {NP} planes, the spec needs lead_in {spec.lead_in} + planes {spec.planes}")
-    cw.reset(); outs = []
+    cw.reset(); outs = []; drawn = []
     e_win = rng.randrange(len(SUB))
     for pl in range(NP):
         lead = pl < spec.lead_in
         z = torch.randn(B, 16, 1, HH, WW, generator=g).to(dev)
         e = -1 if lead else (e_win if spec.shared_exit else rng.randrange(len(SUB)))
+        if not lead:
+            drawn.append(e)
         xe = None
         sl = slice(pl, pl + 1)
         a_ = (extra[:, :, sl], tok[:, sl] if tok is not None else None, ray[:, sl] if ray is not None else None, keep)
@@ -188,6 +191,56 @@ def rollout(cw, inp, spec, g, rng, grad, dev):
             cw.commit(final, a_[0], torch.full((B,), spec.t_commit, device=dev), *a_[1:])
         if not lead:
             outs.append(xe if grad else final)
+    if exits_log is not None:
+        exits_log.append(drawn)
+    return torch.cat(outs, 2)
+
+
+def rollout_nograd_rows(cw, inp, spec, g, rng, dev, group=1, exits_log=None):
+    """Fable 22:30 (c)1 (--batch_nograd_rollouts): SEVERAL gradient-free rollouts in ONE batched pass, same samples and same loss as
+    calling rollout(..., grad=False) once per group of `group` rows (one micro-batch = one window group): each group draws its OWN
+    exit(s) exactly as rollout() does (shared by the group's planes if spec.shared_exit), so exits are never shared across windows
+    that would have been separate calls. With stop_at_exit the batched pass runs the substeps up to the LARGEST exit in the batch
+    and every row keeps the x0 prediction of its OWN exit (rows past their exit compute and discard: the outputs are those of the
+    per-group calls; only the cost differs). History K/V detached by the cache. Returns [rows, 16, planes, H, W] (no graph)."""
+    extra, tok, ray, keep = inp
+    B, _, NP, HH, WW = extra.shape
+    SUB = spec.substeps
+    if NP != spec.lead_in + spec.planes:
+        raise ValueError(f"inputs carry {NP} planes, the spec needs lead_in {spec.lead_in} + planes {spec.planes}")
+    if B % group:
+        raise ValueError(f"{B} rows are not whole groups of {group}")
+    G = B // group
+    win = [rng.randrange(len(SUB)) for _ in range(G)]          # one window exit per group (as rollout's e_win)
+    per_plane = [[win[q] if spec.shared_exit else rng.randrange(len(SUB)) for q in range(G)] for _ in range(spec.planes)]
+    cw.reset(); outs = []
+    with torch.no_grad():
+        for pl in range(NP):
+            lead = pl < spec.lead_in
+            z = torch.randn(B, 16, 1, HH, WW, generator=g).to(dev)
+            sl = slice(pl, pl + 1)
+            a_ = (extra[:, :, sl], tok[:, sl] if tok is not None else None, ray[:, sl] if ray is not None else None, keep)
+            ex = None if lead else torch.tensor(per_plane[pl - spec.lead_in], device=dev).repeat_interleave(group)   # [B] exit per row
+            last_k = (len(SUB) - 1) if (lead or not spec.stop_at_exit) else int(ex.max())
+            xe = torch.zeros(B, 16, 1, HH, WW, device=dev)
+            for k, tk in enumerate(SUB):
+                if k > last_k:
+                    break
+                s_k, s_n = tk / 1000.0, (SUB[k + 1] / 1000.0 if k + 1 < len(SUB) else 0.0)
+                with _autocast(spec):
+                    v = cw.step(z, a_[0], torch.full((B,), tk, device=dev), *a_[1:]).float()
+                if not lead:
+                    hit = (ex == k).view(B, 1, 1, 1, 1)
+                    xe = torch.where(hit, z - s_k * v, xe)
+                z = z + (s_n - s_k) * v
+            final = xe if (spec.stop_at_exit and not lead) else z
+            with _autocast(spec):
+                cw.commit(final, a_[0], torch.full((B,), spec.t_commit, device=dev), *a_[1:])
+            if not lead:
+                outs.append(final)
+    if exits_log is not None:
+        for q in range(G):
+            exits_log.append([per_plane[i][q] for i in range(spec.planes)])
     return torch.cat(outs, 2)
 
 

@@ -17,7 +17,15 @@ Billed = everything after the outer heartbeat starts (the CPU test suite runs BE
   updates       : per run, the MEDIAN logged e2e_s after dropping each process's first logged update and the post-save spikes
                   (e2e > 1.5 x the run's median); production_loop.wall_s of re-time records; best / typical / worst = min / median /
                   max(max, the overfit's ~3.0 s + 0.05) over runs (strict deterministic mode may be slower)
-  save          : per run, median(spike e2e) - the run's typical e2e; --save_s: min / median / max
+  save          : (Neon 22:30 W2: the old default inputs held no save, so the forecast always stopped) in this order:
+                  (1) the trainer's own save points in runs logged once per update (the overfit 3757187 logs every update, TEST
+                      mode): the update after k x --save_every (500) holds the rolling save; it is matched against the updates
+                      after the overfit eval points (every 100, eval only) so the eval time is not counted as save time;
+                  (2) timing records' save_s (train_wan_teacher.py --timing times one full checkpoint save directly);
+                  (3) per-update logs with a spike after a save (e2e > 1.5 x median): median(spike) - typical;
+                  --save_s: added as given. min / median / max over all of them.
+                  FALLBACK, only when (1)-(3) and --save_s give nothing: checkpoint size on disk / an assumed write rate
+                  (--save_write_mb_s, default = the SLOWEST full-set stage rate measured), printed as a fallback, never silent
   restore       : ONLY restores that built Wan from the staged scratch folder (the billed replay restores from $STAGE/wan; Neon
                   21:30 W3: the Lustre load of restore-dry-3757580 is excluded): control / replay job logs ("== HH:MM:SS restore" ->
                   next "== " line, with '"wan_source": "staged folder"' or "restore wan source: staged folder" in that window);
@@ -40,6 +48,7 @@ FIRSTS = PROCESSES                         # each process's first update is insi
 REGULAR = UPDATES - FIRSTS                 # 30
 SAVES = 4 + 4                              # 4 post-save spikes inside processes + 4 final saves
 SPIKE = 1.5                                # an update with e2e > 1.5 x the run's median is a save spike
+SAVE_EVERY, EVAL_EVERY = 500, 100           # scripts/train_wan_teacher.py defaults: rolling save every 500; overfit eval every 100
 STAGED = "staged folder"
 PESSIMISTIC_UPDATE_S = 3.05                 # the overfit's last 500 updates on a busy saxa: 3.02 + 0.05 (Fable 20:30)
 
@@ -90,6 +99,45 @@ def update_stats(run_dir):
     typ = statistics.median(normal)
     extra = (statistics.median(spikes) - typ) if spikes else None
     return typ, extra, f"{len(normal)} regular (median {typ}), {len(spikes)} spikes {spikes}"
+
+
+def known_save_stats(run_dir, save_every=SAVE_EVERY, eval_every=EVAL_EVERY):
+    """the trainer's own save points in a run logged once per update (window 1): the update logged right after update
+    k x save_every carries the rolling save (and, in overfit mode, the eval at that point); the updates after the other eval
+    points (j x eval_every, not a save point) carry the eval only. -> (save extra s or None, how)"""
+    post, ev, reg, prev = [], [], [], None
+    for r in jsonl(os.path.join(run_dir, "log.jsonl")):
+        if isinstance(r.get("startup"), dict):
+            prev = None; continue
+        u, e = r.get("update"), r.get("e2e_s")
+        if not (isinstance(u, int) and isinstance(e, (int, float))):
+            continue
+        if prev is not None and u - prev == 1 and u > 1:   # window of exactly one update (and not a process's first)
+            if (u - 1) % save_every == 0:
+                post.append(float(e))
+            elif (u - 1) % eval_every == 0:
+                ev.append(float(e))
+            else:
+                reg.append(float(e))
+        prev = u
+    if not post:
+        return None, "no once-per-update row right after a save point"
+    base, kind = (statistics.median(ev), f"{len(ev)} eval-only rows") if ev else ((statistics.median(reg), f"{len(reg)} regular rows") if reg else (None, ""))
+    if base is None:
+        return None, "no baseline rows"
+    return max(0.0, statistics.median(post) - base), f"{len(post)} post-save rows (median {statistics.median(post)}) vs {kind} (median {base})"
+
+
+def ckpt_size_fallback(run_patterns, write_mb_s):
+    """FALLBACK save seconds = largest checkpoint on disk / an assumed write rate (not a measurement). -> (seconds or None, how)"""
+    sizes = []
+    for pat in run_patterns:
+        for d in glob.glob(pat):
+            sizes += [(os.path.getsize(f), f) for f in glob.glob(os.path.join(d, "ckpt*.pt")) if os.path.isfile(f)]
+    if not sizes or not write_mb_s or write_mb_s <= 0:
+        return None, f"no checkpoint file found under {run_patterns}" if not sizes else "no write rate"
+    b, f = max(sizes)
+    return b / (write_mb_s * 1e6), f"FALLBACK (not measured): largest checkpoint {f} {b / 1e9:.2f} GB / assumed write rate {write_mb_s} MB/s"
 
 
 def log_phase_seconds(job_log, name="restore", require_staged=False):
@@ -154,7 +202,7 @@ def ledger_hours(path):
 
 def gather(a):
     """-> measured samples + their sources (every number traceable to a file or an explicit flag)"""
-    src = {"rates": [], "rates_wan_only_not_used": [], "starts": [], "updates": [], "saves": [], "restores": [], "excluded": []}
+    src = {"rates": [], "rates_wan_only_not_used": [], "starts": [], "updates": [], "saves": [], "restores": [], "excluded": [], "saves_searched": []}
     rates, starts, upd, rst, saves, wan_rates = [], [], [], [], [], []
     for f in a.rate_records:
         for p in glob.glob(f):
@@ -177,6 +225,8 @@ def gather(a):
             w = (j.get("production_loop") or {}).get("wall_s")
             if isinstance(w, (int, float)):
                 upd.append(w); src["updates"].append(f"{p}: production_loop.wall_s {w}")
+            if isinstance(j.get("save_s"), (int, float)) and j["save_s"] > 0:
+                saves.append(float(j["save_s"])); src["saves"].append(f"{p}: save_s {j['save_s']} (one full checkpoint save, timed directly)")
     for pat in a.runs:
         for d in sorted(glob.glob(pat)):
             for su in startups_of_run(d):
@@ -186,12 +236,25 @@ def gather(a):
             typ, extra, how = update_stats(d)
             if typ is not None:
                 upd.append(typ); src["updates"].append(f"{d}: typical e2e_s {typ} ({how})")
-            if extra is not None:
+            kx, khow = known_save_stats(d, a.save_every)
+            if kx is not None:
+                saves.append(kx); src["saves"].append(f"{d}: save extra {round(kx, 2)} s at the trainer's save points ({khow})")
+            elif extra is not None:
                 saves.append(extra); src["saves"].append(f"{d}: save spike extra {round(extra, 2)} s")
+            else:
+                src["saves_searched"].append(f"{d}: no save measurable ({khow}; {how})")
     for s in a.start_s:
         starts.append(s); src["starts"].append(f"--start_s {s}")
     for s in a.save_s:
         saves.append(s); src["saves"].append(f"--save_s {s}")
+    saves_basis = "measured" if saves else None
+    if not saves:   # documented conservative fallback, printed as such (never a silent exit 3)
+        wr = a.save_write_mb_s or (min(rates) if rates else None)
+        fb, fhow = ckpt_size_fallback(a.runs, wr)
+        if fb is not None:
+            saves.append(fb); src["saves"].append(fhow); saves_basis = "fallback_ckpt_size"
+        else:
+            src["saves_searched"].append(f"fallback: {fhow}")
     for lg in a.job_logs:
         for p in glob.glob(lg):
             v = log_phase_seconds(p, "restore", require_staged=True)
@@ -235,13 +298,13 @@ def gather(a):
     elif stage_bytes:
         src["stage_bytes"] = f"--stage_gb {a.stage_gb}"
     return {"rates": rates, "starts": starts, "updates": upd, "saves": saves, "restores": rst, "stage_bytes": stage_bytes, "misc_s": a.misc_s,
-            "tests_s": a.tests_s, "wan_rates": wan_rates}, src
+            "tests_s": a.tests_s, "wan_rates": wan_rates, "saves_basis": saves_basis}, src
 
 
 def forecast(m, ledger_h, margin=MARGIN):
     miss = [k for k in ("rates", "starts", "updates", "saves", "restores") if not m.get(k)] + ([] if m.get("stage_bytes") else ["stage_bytes"])
     if miss:
-        return {"decision": "NO-GO", "why": f"cannot forecast: no measurement of {miss}", "exit": 3, "ledger_h": ledger_h}
+        return {"decision": "NO-GO", "why": f"cannot forecast: no measurement of {miss}", "exit": 3, "ledger_h": ledger_h, "missing": miss}
     rate = {"best": max(m["rates"]), "typical": statistics.median(m["rates"]), "worst": min(m["rates"])}
     start = {"best": min(m["starts"]), "typical": statistics.median(m["starts"]), "worst": max(m["starts"])}
     upd = {"best": min(m["updates"]), "typical": statistics.median(m["updates"]), "worst": max(max(m["updates"]), PESSIMISTIC_UPDATE_S)}
@@ -262,7 +325,7 @@ def forecast(m, ledger_h, margin=MARGIN):
         why.append(f"typical {out['typical']['slice_h']} > Astra's hard cap {HARD_CAP_H}")
     if out["worst"]["slice_h"] > left:
         why.append(f"worst {out['worst']['slice_h']} > {LEDGER_CAP_H} - ledger {ledger_h:.4f} = {left:.4f}")
-    return {"decision": "GO" if go else "NO-GO", **{c: out[c] for c in out}, "ledger_h": round(ledger_h, 4), "left_h": round(left, 4),
+    return {"decision": "GO" if go else "NO-GO", "saves_basis": m.get("saves_basis"), **{c: out[c] for c in out}, "ledger_h": round(ledger_h, 4), "left_h": round(left, 4),
             "time_limit": f"{tmin // 60}:{tmin % 60:02d}:00", "time_limit_capped": tmin == MAX_TIME_MIN, "why": why or ["typical <= 1.0 and worst fits"],
             "exit": 0 if go else 1}
 
@@ -273,7 +336,9 @@ def main(argv=None):
     p.add_argument("--rate_mb_s", nargs="*", type=float, default=[])
     p.add_argument("--timing", nargs="*", default=["runs/wan_timing_3757153/timing.json"])
     p.add_argument("--runs", nargs="*", default=["runs/wan_ctest_ctlA1_3757463", "runs/wan_ctest_ctlA2_3757463", "runs/wan_ctest_resA_3757188",
-                                                 "runs/wan_ctest_resB_3757188", "runs/wan_ctest_det*_*"])
+                                                 "runs/wan_ctest_resB_3757188", "runs/wan_ctest_det*_*", "runs/wan_ctest_overfit_3757187"])
+    p.add_argument("--save_every", type=int, default=SAVE_EVERY, help="the trainer's rolling-save interval in the --runs (default 500)")
+    p.add_argument("--save_write_mb_s", type=float, default=0.0, help="FALLBACK only: assumed checkpoint write rate (default: slowest stage rate)")
     p.add_argument("--start_s", nargs="*", type=float, default=[])
     p.add_argument("--save_s", nargs="*", type=float, default=[], help="extra seconds of one checkpoint save (else measured from post-save spikes)")
     p.add_argument("--job_logs", nargs="*", default=["logs2/wan-resctl-*.out", "logs2/wan-det-*.out"])
@@ -307,6 +372,16 @@ def main(argv=None):
               f"(ledger {rec['ledger_h']}, left {rec['left_h']}; --time {rec['time_limit']}) {'; '.join(rec['why'])}")
     else:
         print("REPLAY_FORECAST", rec["decision"], rec["why"])
+    if rec["exit"] == 3:   # never silent: say exactly what is missing and where it was looked for
+        what = {"rates": a.rate_records + [f"--rate_mb_s {a.rate_mb_s}"], "starts": a.timing + a.runs, "updates": a.timing + a.runs,
+                "saves": a.timing + a.runs + ["--save_s", "checkpoint-size fallback"],
+                "restores": a.job_logs + a.dryrun_records + a.restore_logs + a.restore_records, "stage_bytes": [a.manifest, "--stage_gb"]}
+        for k in rec.get("missing", []):
+            print(f"REPLAY_FORECAST MISSING {k}: searched {what.get(k)}; found nothing usable")
+        for line in src.get("saves_searched", []):
+            print(f"REPLAY_FORECAST MISSING-detail [saves] {line}")
+    elif rec.get("saves_basis") == "fallback_ckpt_size":
+        print("REPLAY_FORECAST NOTE: saves priced by the checkpoint-size FALLBACK (not measured); see input [saves]")
     return rec["exit"]
 
 

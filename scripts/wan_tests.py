@@ -1302,5 +1302,169 @@ for nm_, job_, key_ in (("wrong job 3757188", "3757188", GK_A), ("wrong gate key
     check(f"adjudicator refusal: {nm_} -> nothing appended", rc_ != 0 and n_adj == 0)
 check("adjudicator: no frozen file is touched (it imports nothing from the repo and writes only the registry append)",
       "import mrv" not in open("scripts/wan_gate_adjudicate.py").read() and "from mrv" not in open("scripts/wan_gate_adjudicate.py").read())
+
+# ---- S1 resume control (council/s1-resume-r1-sign-astra.md + amendment): restore check, uncapped summary, distance, verdict
+_tsrc = open("scripts/train_wan_teacher.py").read()
+check("resume control: --save_at is outside the recipe and the gate key (numbered step-8 files do not change identity)",
+      "save_at" not in WP.GATE_RECIPE_KEYS and '"save_at"' not in _tsrc[_tsrc.index("RECIPE = {k: getattr(a, k)"):_tsrc.index("GATE_KEY = WP.gate_key(")])
+_rcs = open("slurm/wan_resume_control.sh").read()
+check("resume control slurm: the exact frozen resume-test recipe, step-8 files kept, restore before forks, forks resume a sha-checked COPY",
+      'C="--resume_test --kind resume_test --steps 16 --save_every 8 --val_every 0"' in _rcs and "$C --save_at 8,16" in _rcs
+      and _rcs.index("wan_restore_check.py restore") < _rcs.index("for i in 1 2 3 4") and "cp $A1/ckpt_8.pt $F/ckpt.pt" in _rcs
+      and '"$S8" ] ||' in _rcs and "$C --save_at 16 --resume" in _rcs and "exit 5; fi" in _rcs)
+check("resume control slurm: one outer heartbeat on the S1 ledger, staging reused, no --gates anywhere in the allocation, refuses unpinned files",
+      "beat $LEDGER alloc_resume_control" in _rcs and "--stage_dir $STAGE --keep_stage 1" in _rcs and "--gates" not in _rcs
+      and "not pinned in council/FREEZE-s1.md" in _rcs and "MICRO=${MICRO:-1}; GRAD_CKPT=${GRAD_CKPT:-0}" in _rcs)
+_vds = open("scripts/wan_resume_control_verdict.py").read()
+check("resume control verdict: the frozen checker gets --gates ONLY in the all-pass branch (F1 vs A1, once); no adjudicated PASS",
+      _vds.count("gates=a.gates") == 1 and 'if v == "PASS_ELIGIBLE":' in _vds and "adjudicated" not in _vds.split('"""', 2)[2])
+with _tf.TemporaryDirectory() as td:
+    _r = _sp.run([sys.executable, "scripts/wan_resume_control_verdict.py", "--job", "1", "--freeze", f"{td}/none.md", "--root", td],
+                 capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+    check("resume control verdict: refuses (exit 2) unless its files are pinned in FREEZE-s1.md", _r.returncode == 2 and "REFUSED" in _r.stdout, _r.stdout[-200:])
+from mrv import wan_resume_ctl as RCm
+_fc = lambda **kw: {"step": [16, 16], "expect_step": 16, "chain_equal": True, "init_equal": True, "adam_per_param_equal": True, "adam_max_is_expected": True,
+                    "gate_key": ["k", "k"], "PASS": True, **kw}
+_5u = {"focus_unique_farthest": True, "tie_for_top": False}; _5t = {"focus_unique_farthest": False, "tie_for_top": True}; _5o = {"focus_unique_farthest": False, "tie_for_top": False}
+for nm_, args_, want in (("all four forks pass + restore + update 9", (True, True, [_fc()] * 4, False, _5o), "PASS_ELIGIBLE"),
+                         ("restore not bitwise", (False, True, [_fc()] * 4, False, _5o), "FAIL_RESTORE"),
+                         ("update-9 batch / lr differ", (True, False, [_fc()] * 4, False, _5o), "FAIL_RESTORE"),
+                         ("a structural checker condition (chain) failed", (True, True, [_fc(), _fc(chain_equal=False), _fc(), _fc()], False, _5o), "FAIL_RESTORE"),
+                         ("only three fork results", (True, True, [_fc()] * 3, False, _5o), "FAIL_RESTORE"),
+                         ("a non-finite tensor", (True, True, [_fc()] * 4, True, _5o), "FAIL_RESTORE"),
+                         ("a tolerance miss + A1 uniquely farthest", (True, True, [_fc(PASS=False)] + [_fc()] * 3, False, _5u), "DIAGNOSE"),
+                         ("a tolerance miss + tie for farthest", (True, True, [_fc(PASS=False)] + [_fc()] * 3, False, _5t), "INCONCLUSIVE"),
+                         ("a tolerance miss + another endpoint farthest", (True, True, [_fc(PASS=False)] * 4, False, _5o), "INCONCLUSIVE")):
+    check(f"resume control verdict: {nm_} -> {want}", RCm.verdict(*args_)[0] == want, RCm.verdict(*args_))
+_fw = RCm.five_way({("A1", "F1"): 5.0, ("A1", "F2"): 5.0, ("A1", "F3"): 5.0, ("A1", "F4"): 5.0, ("F1", "F2"): 1.0, ("F1", "F3"): 1.0, ("F1", "F4"): 1.0,
+                    ("F2", "F3"): 1.0, ("F2", "F4"): 1.0, ("F3", "F4"): 1.0}, ["A1", "F1", "F2", "F3", "F4"])
+check("five-way: A1 far from four mutually close forks -> uniquely farthest (mean of its four distances)", _fw["focus_unique_farthest"] and _fw["scores"]["A1"] == 5.0)
+_d2 = {k: 1.0 for k in [("A1", "F1"), ("A1", "F2"), ("A1", "F3"), ("A1", "F4"), ("F1", "F2"), ("F1", "F3"), ("F1", "F4"), ("F2", "F3"), ("F2", "F4"), ("F3", "F4")]}
+_fw2 = RCm.five_way(_d2, ["A1", "F1", "F2", "F3", "F4"])
+check("five-way: all distances equal -> five-way tie, NOT an outlier (strict unique maximum required)", not _fw2["focus_unique_farthest"] and _fw2["tie_for_top"] and len(_fw2["leaders"]) == 5)
+_d3 = dict(_d2); _d3[("F4", "A1")] = _d3.pop(("A1", "F4")); _d3[("F1", "F4")] = 9.0
+check("five-way: a fork farther than A1 -> not an outlier; pairs read in either order", not RCm.five_way(_d3, ["A1", "F1", "F2", "F3", "F4"])["focus_unique_farthest"])
+with _tf.TemporaryDirectory() as td:
+    def _lg(path, recs):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").write("".join(json.dumps(r) + "\n" for r in recs))
+    base = {"update": 9, "batch_sha": "abc123", "lr": 1.8e-6, "loss": 0.3, "gn": 2.1}
+    for i in range(1, 5):
+        _lg(f"{td}/F{i}/log.jsonl", [{"startup": {}}, base])
+    _lg(f"{td}/B/log.jsonl", [{"update": 1, "batch_sha": "x", "lr": 2e-7}, base])
+    L9 = {f"F{i}": f"{td}/F{i}/log.jsonl" for i in range(1, 5)}
+    check("update 9: equal batch hash / lr across forks, = old leg B, = the warm-up formula -> ok", RCm.update9_report(L9, f"{td}/B/log.jsonl", 1e-4 * 9 / 500)["ok"])
+    _lg(f"{td}/F3/log.jsonl", [{**base, "batch_sha": "zzz"}])
+    check("update 9 repro: one fork's batch hash differs -> fail", not RCm.update9_report(L9, f"{td}/B/log.jsonl", 1e-4 * 9 / 500)["ok"])
+    _lg(f"{td}/F3/log.jsonl", [base])
+    check("update 9 repro: lr differs from the warm-up value (off by one update) -> fail", not RCm.update9_report(L9, f"{td}/B/log.jsonl", 1e-4 * 10 / 500)["ok"])
+    _lg(f"{td}/B/log.jsonl", [{**base, "batch_sha": "other"}])
+    check("update 9 repro: forks agree but differ from old leg B's update 9 -> fail", not RCm.update9_report(L9, f"{td}/B/log.jsonl", 1e-4 * 9 / 500)["ok"])
+    _lg(f"{td}/F2/log.jsonl", [{"update": 16, "batch_sha": "q", "lr": 1.0}])
+    check("update 9 repro: a fork without an update-9 record -> fail", not RCm.update9_report(L9, f"{td}/B/log.jsonl", 1e-4 * 9 / 500)["ok"])
+try:
+    import torch as _torch
+except ImportError:
+    _torch = None
+if _torch is None:
+    print("SKIP resume control restore / summary tensors (torch unavailable here; runs in every slurm job)")
+else:
+    import copy as _cp, random as _rnd
+    import numpy as _np
+    nn_ = _torch.nn
+
+    class _Tiny(nn_.Module):
+        """trainable layout like WanCond: same-shape attn1 to_k / to_q LoRA-B, a gate, a frozen base weight"""
+        def __init__(s):
+            super().__init__()
+            g = _torch.Generator().manual_seed(0)
+            s.base = nn_.Parameter(_torch.randn(4, 4, generator=g), requires_grad=False)
+            s.k_B = nn_.Parameter(_torch.zeros(4, 3)); s.q_B = nn_.Parameter(_torch.zeros(4, 3))
+            s.gate = nn_.Parameter(_torch.zeros(4)); s.lora_A = nn_.Parameter(_torch.randn(3, 4, generator=g))
+            s.many = nn_.ParameterList([nn_.Parameter(_torch.zeros(2)) for _ in range(30)])
+
+        def named_parameters(s, *a, **k):
+            for n, p_ in super().named_parameters(*a, **k):
+                yield n.replace("k_B", "blocks.0.attn1.to_k.lora_B.default.weight").replace("q_B", "blocks.0.attn1.to_q.lora_B.default.weight"), p_
+
+        def trainable(s):
+            return [(n, p_) for n, p_ in s.named_parameters() if p_.requires_grad]
+
+        def trainable_state(s):
+            return {n: p_.detach().float().cpu().clone() for n, p_ in s.trainable()}
+
+        def load_trainable(s, sd):
+            own = dict(s.named_parameters())
+            with _torch.no_grad():
+                for n, v in sd.items():
+                    own[n].copy_(v.to(own[n].dtype))
+
+    def _train_ck(steps=8, seed=1):
+        _torch.manual_seed(seed); _rnd.seed(seed); _np.random.seed(seed)
+        m = _Tiny(); params = [q for _, q in m.trainable()]
+        opt = _torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=0.0)
+        g = _torch.Generator().manual_seed(seed)
+        for _ in range(steps):
+            for q in params:
+                q.grad = _torch.randn(q.shape, generator=g) * 1e-2
+            opt.step()
+        return m, {"trainable": m.trainable_state(), "opt": opt.state_dict(), "step": steps,
+                   "rng": {"torch": _torch.get_rng_state(), "cuda": None, "python": _rnd.getstate(), "numpy": _np.random.get_state()}}
+
+    def _restore(ck):
+        m = _Tiny(); params = [q for _, q in m.trainable()]
+        opt = _torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=0.0)
+        m.load_trainable(ck["trainable"]); opt.load_state_dict(ck["opt"])
+        _torch.set_rng_state(ck["rng"]["torch"]); _rnd.setstate(ck["rng"]["python"]); _np.random.set_state(ck["rng"]["numpy"])
+        return RCm.restore_report(ck, m.trainable(), opt.state_dict(), {"torch": _torch.get_rng_state(), "cuda": None, "python": _rnd.getstate(),
+                                                                        "numpy": _np.random.get_state()})
+    _, CK8 = _train_ck()
+    rr = _restore(CK8)
+    check("restore check: a trainer-format step-8 file restores bitwise by name (values, fp32, Adam slots / steps, groups, RNG)", rr["ok"], rr["why"])
+    check("restore check: same-shape groups and the to_k / to_q pair are flagged as swap risks", rr["to_k_to_q_pairs"] == 1 and rr["same_shape_groups"] >= 1)
+    sw = _cp.deepcopy(CK8)
+    ks = list(sw["trainable"]); i_k = ks.index("blocks.0.attn1.to_k.lora_B.default.weight"); i_q = ks.index("blocks.0.attn1.to_q.lora_B.default.weight")
+    ks[i_k], ks[i_q] = ks[i_q], ks[i_k]
+    sw["trainable"] = {k: sw["trainable"][k] for k in ks}   # the saving process's order swapped, Adam state indices unchanged
+    rsw = _restore(sw)
+    check("restore check repro: a to_k / to_q order swap (same shape, loads without error) is caught by the name-order check",
+          not rsw["ok"] and not rsw["order_equal"], rsw["why"])
+    for nm_, mut in (("one weight bit flipped", lambda c: c["trainable"]["gate"].view(_torch.int32).__setitem__(0, c["trainable"]["gate"].view(_torch.int32)[0] ^ 1)),
+                     ("a weight saved in bf16", lambda c: c["trainable"].__setitem__("gate", c["trainable"]["gate"].bfloat16())),
+                     ("an Adam exp_avg_sq element changed", lambda c: c["opt"]["state"][2]["exp_avg_sq"].__setitem__(0, 7.0)),
+                     ("an Adam step count changed", lambda c: c["opt"]["state"][1].__setitem__("step", _torch.tensor(7.0))),
+                     ("a param-group lr changed", lambda c: c["opt"]["param_groups"][0].__setitem__("lr", 2e-4)),
+                     ("the python RNG state changed", lambda c: c["rng"].__setitem__("python", (_rnd.seed(99), _rnd.getstate())[1]))):
+        c_ = _cp.deepcopy(CK8)
+        mut(c_)
+        # a defective load path: the restoring process ends up with state c_ while the file says CK8 -> must be reported
+        m2 = _Tiny(); p2 = [q for _, q in m2.trainable()]; o2 = _torch.optim.AdamW(p2, lr=1e-4, betas=(0.9, 0.999), weight_decay=0.0)
+        m2.load_trainable(c_["trainable"]); o2.load_state_dict(c_["opt"])
+        r_ = RCm.restore_report(CK8, m2.trainable(), o2.state_dict(), {"torch": c_["rng"]["torch"], "cuda": None, "python": c_["rng"]["python"], "numpy": c_["rng"]["numpy"]})
+        ok_ = not r_["ok"]
+        check(f"restore check repro: {nm_} -> mismatch reported", ok_, r_["why"])
+    bad = _cp.deepcopy(CK8); bad["opt"]["state"][1]["exp_avg"] = _torch.zeros(5)
+    try:
+        RCm.adam_by_name(bad); ok_ = False
+    except ValueError:
+        ok_ = True
+    check("adam_by_name: an index whose moment shape does not match the saved name's tensor is refused", ok_)
+    # uncapped counts + distance
+    _, X = _train_ck(16, seed=1); Y = _cp.deepcopy(X)
+    for j in range(30):
+        Y["trainable"][f"many.{j}"] = Y["trainable"][f"many.{j}"] + 1e-3
+    Y["opt"]["state"][0]["exp_avg"] = Y["opt"]["state"][0]["exp_avg"] + 1.0
+    fcnt = RCm.family_counts(X, Y)
+    check("summary: 30 failing weight tensors counted (the frozen checker prints at most 20); exp_avg failure counted apart",
+          fcnt["weights"]["failing"] == 30 and fcnt["exp_avg"]["failing"] == 1 and fcnt["exp_avg_sq"]["failing"] == 0, {k: v["failing"] for k, v in fcnt.items()})
+    check("summary: identical checkpoints -> zero failing, all bitwise", all(v["failing"] == 0 and v["bitwise"] == v["tensors"] for v in RCm.family_counts(X, X).values()))
+    Z = _cp.deepcopy(X); Z["trainable"]["gate"] = Z["trainable"]["gate"].clone(); Z["trainable"]["gate"][0] += 1e-6
+    nx = X["trainable"]["gate"].abs().max().item(); nz = Z["trainable"]["gate"].abs().max().item()
+    exp_d = (Z["trainable"]["gate"] - X["trainable"]["gate"]).abs().max().item() / (1e-6 + 1e-3 * min(nx, nz))
+    check("distance: Astra's d = max ||xi - xj||_inf / (1e-6 + 1e-3 min norms) over weights + both moments", abs(RCm.distance(X, Z) - exp_d) < 1e-6 * exp_d + 1e-9
+          and RCm.distance(X, X) == 0.0, (RCm.distance(X, Z), exp_d))
+    W_ = _cp.deepcopy(X); W_["opt"]["state"][3]["exp_avg_sq"][0] = float("nan")
+    check("distance / summary: a non-finite moment -> infinite distance and a non-finite count", RCm.distance(X, W_) == float("inf")
+          and RCm.family_counts(X, W_)["exp_avg_sq"]["nonfinite"] == 1)
 print(f"WAN_TESTS FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

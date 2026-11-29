@@ -30,9 +30,12 @@ Run the unchanged signed RGB scoring route with the existing scorer parity evide
 ```bash
 DRIVE=$(cat "${OUT}_drive.txt")
 COLD="$OUT/cold_ref"
+REF_DIR="${MRV_COLD_REF:-$HOME/mini-reality-view/runs/troll/A20k_indep_dev}"
 mkdir "$COLD"
 for seed in 0 1; do
-  ln -s "$PWD/runs/troll/A20k_indep_dev/${DRIVE}_s${seed}.pt" "$COLD/"
+  ref="$REF_DIR/${DRIVE}_s${seed}.pt"
+  test -r "$ref" || { echo "Missing cold reference: $ref" >&2; exit 1; }
+  ln -s "$ref" "$COLD/"
 done
 for arm in teacher warm ema; do
   .venv/bin/python scripts/score_rgb.py \

@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 08:20 UTC — FIRST Stage-1 preview (update 1,000) rendered and published; S1 at update ~1,700
+- s1prev-u1000 3758302 (2080 Ti, 15 min): preview_u1000.mp4 / .gif / .json (ckpt sha16 723dccc49cd640a0), dev drives scene-0285, scene-0396 (one 2-s window each) and scene-0234 (two windows); layout real cameras (6 views) | answer key | model, update stamped. Looked at the frames: already a sim-style chase view with the red car, the road and a roughly right layout; other cars are smeared blobs, not yet placed. Previews only — no verdict.
+- Published: docs/videos/wan_s1_preview_u1000.mp4, docs/figs/wan_s1_preview_u1000.{gif,jpg}, a news line with the picture on the live page (the template now shows a news item's image + video link). Sent to the owner thread.
+- wan-s1 3758273 at update 1,700, loss 0.224 (noisy). S2 real-GPU smoke 3758305 staging its data (300 / 583 files).
+
 ## 2026-11-29 08:11 UTC — S1 at update 1,000 (healthy); first preview rendering; S2 launcher built (branch s2-train) and on a real-GPU smoke test
 - wan-s1 3758273: update 1,000 loss 0.165 (900: 0.123), ~2.5 s / update, no NaN / traceback; runs/wan_s1/ckpt_1000.pt saved -> copied to runs/previews/wan_s1/ and rendered by hand: s1prev-u1000 3758302 (2080 Ti). Early look + pipeline test, not a verdict.
 - S2 launcher (builder, branch s2-train fa260f7, on no-compute-plan): scripts/train_wan_s2.py (S1 -> student / frozen real score / critic; phase 1 warm start B 1,000 updates causal flow matching on real clips with clean-prefix planes; phase 2 DMD critic 5:1, guidance 1.0, 4 substeps shared exit, own-history lead-in from DMD update 250; EMA 0.99 scored; atomic rolling + numbered saves; resume; USR1 stop; NaN -> exit 5; no budget logic), slurm/wan_s2_train.sh (h200_3g, 2-day limit), wan_s2_cpu_cycle.py --smoke (38 checks PASS incl. bit-identical stop-resume in both phases), scripts/wan_s2_preview.py (an unbroken 8 s causal rollout per dev drive). Not built: the 4-vs-30-step decider measurement; warm start A.

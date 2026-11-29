@@ -1,5 +1,12 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 17:57 UTC — camera accuracy run started
+- Overnight work is approved through 08:00 London time on 30 Nov. The 30-minute check starts at 18:21. The previous teacher and student runs and hourly review remain paused.
+- The pinned teacher is the 14,086-update checkpoint, SHA-256 `68ce25c46de0f4a8078a6ab3c2778d54be685d7ca5b20d3e3f784e3fabc60bb0`. Native 30-step baseline job 3759236 is running on a 2080 Ti on dev scenes 0043 and 0468, seeds 0 and 1.
+- Job 3759258 is running on an 18 GB H200 slice on saxa. It warm-starts the learned Wan weights, initializes a fresh camera projector and optimizer, and trains on A's cached DINOv2 features and rays. Each target is the first single-frame latent of an accepted game clip. The depth-guide channels are zero. It saves at 500 and 1,000 updates under `runs/wan_still_nov29/dino`.
+- Evaluation 3759263 is queued behind the baseline and training. It scores the still checkpoint, unchanged teacher, and A@20k on exactly the same accepted placement frames with the signed scorer. Check per-seed car F1, recall, road IoU and invented cars. Inspect the same frames before extending training. Two drives are diagnostic. Keep the six-drive video gates and sealed splits.
+- Caption diagnostic 3759097 completed on the opening 17 frames of 0468, seed 0, using Wan S1@10k. The blank replay matched the saved RGB byte-for-byte. Generic and manually written factual prompts both restored the crosswalk. The factual caption still missed a nearby sedan and drew pedestrians. Comparison is in `pulled/wan_caption_probe/`.
+
 ## 2026-11-29 17:13 UTC — owner paused cluster runs
 - The Wan teacher (3758273) and student (3758612) both exited cleanly after saving rolling checkpoints. The teacher saved update 14,086. The student saved update 1,081, after 1,000 warm-up and 81 distillation updates.
 - Cancelled the preview watcher (3758276) and queued cleanup follow-up (3758275). Verified no Mini Reality View jobs remain running or queued. Both scheduled checks are paused. Keep cluster runs paused until the owner explicitly restarts them.

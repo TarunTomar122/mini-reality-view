@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import zlib
 
 import torch
 from diffusers import AutoencoderKLWan
@@ -12,6 +13,17 @@ from mrv import wan_cond as WC
 from mrv import wan_plan as WP
 from scripts.wan_still import eval_guide, read, save
 from scripts.wan_still_guide_probe import draw_noise, render_batch
+
+
+def window_noise(first, scene, seed, ticks, planes):
+    if planes == 1:
+        return first
+    tail = torch.stack([
+        torch.randn(16, planes - 1, 32, 64, generator=torch.Generator().manual_seed(
+            zlib.crc32(f"{scene}|{seed}|{tick}|still-tail".encode())))
+        for tick in ticks
+    ])
+    return torch.cat((first, tail.to(first)), dim=2)
 
 
 def native_inputs(scene, enc_path, enc, guide_sha, guide_version):
@@ -37,6 +49,8 @@ def main():
     parser.add_argument("--teacher", type=Path, required=True)
     parser.add_argument("--drives", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--window-latents", type=int, choices=(1, 5), default=1,
+                        help="With five planes, repeat the current camera conditioning in each plane")
     args = parser.parse_args()
     torch.set_num_threads(4)
     split = json.loads(Path("data/temporal_lists.json").read_text())
@@ -68,8 +82,10 @@ def main():
         print(f"WAN_TEACHER_STILL {scene}: {len(ticks)} placement frames per seed", flush=True)
         for seed in (0, 1):
             frames = []
-            for rows in torch.arange(len(ticks)).split(2):
-                noise = draw_noise(scene, seed, ticks[rows].tolist())
+            batch = 1 if args.window_latents == 5 else 2
+            for rows in torch.arange(len(ticks)).split(batch):
+                batch_ticks = ticks[rows].tolist()
+                noise = window_noise(draw_noise(scene, seed, batch_ticks), scene, seed, batch_ticks, args.window_latents)
                 positions = idx[rows]
                 frames.append(render_batch(model, vae, cfg["shift"], noise, tokens["tokens"][positions].cuda(),
                                            tokens["rays"][positions].cuda(), guide[rows].cuda()))
@@ -77,7 +93,8 @@ def main():
             save({"ticks": ticks, "src_ticks": ticks, "ok": torch.ones_like(ticks, dtype=torch.bool),
                   "hard": torch.zeros_like(ticks, dtype=torch.bool), "restart": torch.ones_like(ticks, dtype=torch.bool),
                   "rgb": rgb, "rgb_sha": hashlib.sha256(rgb.numpy().tobytes()).hexdigest(),
-                  "method": "wan_teacher_still", "s": -1.0, "seed": seed, "swap_from": -1,
+                  "method": "wan_teacher_still", "window_latents": args.window_latents,
+                  "s": -1.0, "seed": seed, "swap_from": -1,
                   "snapshot": str(args.teacher), "snapshot_step": teacher["step"], "ckpt_sha256": teacher_sha,
                   "teacher_sha256": teacher_sha, "guide_sha256": guide_sha, "token_sha256": token_sha},
                  args.out / f"{scene}_s{seed}.pt")

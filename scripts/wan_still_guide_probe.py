@@ -36,15 +36,17 @@ def render_batch(model, vae, shift, noise, camera, ray, guide):
         lower_order_final=True, final_sigmas_type="zero", timestep_spacing="linspace")
     solver.set_timesteps(30, device="cuda")
     batch = len(noise)
+    planes = noise.shape[2]
     keep = torch.ones(batch, dtype=torch.bool, device="cuda")
-    camera = camera[:, None, None]
-    ray = ray.expand(batch, -1, -1, -1)[:, None, None]
+    camera = camera[:, None, None].expand(-1, planes, -1, -1, -1, -1)
+    ray = ray.expand(batch, -1, -1, -1)[:, None, None].expand(-1, planes, -1, -1, -1, -1)
+    guide = guide.expand(-1, -1, planes, -1, -1)
     z = noise
     for t in solver.timesteps:
         with torch.autocast("cuda", dtype=torch.float16):
             v = model(z, guide, t.expand(batch).float(), camera, ray, keep).float()
         z = solver.step(v, t, z, return_dict=False)[0]
-    return ((WC.wan_decode(vae, z)[:, :, 0] + 1) * 127.5).round().byte().cpu()
+    return ((WC.wan_decode(vae, z[:, :, :1])[:, :, 0] + 1) * 127.5).round().byte().cpu()
 
 
 @torch.no_grad()

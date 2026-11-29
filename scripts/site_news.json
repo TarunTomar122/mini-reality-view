@@ -1,5 +1,11 @@
 [
  {
+  "when": "29 Nov, 11:50",
+  "text": "Training step 6,000 preview. First faint signs of the road barriers on the construction-site drive (the model had ignored them until now), and crosswalks are drawn on two drives. Cars are still hit and miss: one drive still gets an invented row of parked cars on the wrong side. A look, not a verdict. The live-video stage resumed with a faster critic step; the main run is at step 6,500.",
+  "img": "figs/wan_s1_preview_u6000.jpg",
+  "video": "videos/wan_s1_preview_u6000.mp4"
+ },
+ {
   "when": "29 Nov, 10:30",
   "text": "Training step 4,000 preview (2x2 layout: cameras | what the model is given, answer drawing | model). Cars are sharper than at step 2,000, and on one drive the model now puts parked cars on both sides like the answer drawing. On another it still invents a row of cars on the wrong side, and road barriers are not drawn yet. Still learning; a look, not a verdict. The live-video stage has now started training from this checkpoint, alongside the main run.",
   "img": "figs/wan_s1_preview_u4000.jpg",

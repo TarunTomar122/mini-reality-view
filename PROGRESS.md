@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 07:20 UTC — STAGE-1 PRODUCTION IS TRAINING (wan-s1 3758273): past update 300, ~2.6 s / update, stage audit PASS
+- In-job suite passed this time (parallel visible run 3758271: WAN_TESTS FAILS=0, r2 FAILS=0). Stage-in 97.6 GB cold to /disk/scratch at 114.6 MB/s (851 s); process start to update 1: 1,147 s. "gates PASS for key 6a01139c7338c56b" (overfit PASS + the owner-waiver line). Init diagnostics finite; update-1 guard: base tensors + VAE bit-identical, LoRA-B / gates moved; gate-open check at update 2 ok. Dev probe: 10 fixed clips from 5 dev drives.
+- Updates: 1 loss 0.355 (18.4 s, first-step overhead); 100 loss 0.140, 2.70 s e2e; 200 loss 0.175; 300 loss 0.138, 2.70 s; memory 27.4 GB (28.0 reserved). Single-batch losses, noisy — no verdict.
+- Stage audit 3758274: STAGE_AUDIT PASS (all 607 planned files re-hashed equal to the manifest). Preview watcher 3758276 following; first preview at update 4,000; update 2,000 rendered by hand for an earlier look.
+
 ## 2026-11-29 06:36 UTC — cause found and fixed (one test); production relaunched as wan-s1 3758273; compute-plan removal parked on branch no-compute-plan
 - wan-testdiag 3758265 (the suite with output kept): one failing check, wan_tests_r2 "PLAN(2) 1 caps ... the real council/S1-caps.md is NOT created by the builder" — the owner's signed caps file now exists. Fix 1 of 3 (smallest): the check accepts a caps file that is absent OR signed + pinned so it loads; local wan_tests / r2 FAILS=0; wan_tests_r2.py re-pinned; deployed.
 - Relaunched: prep 3758272, wan-s1 3758273 (17:55:00: the frozen trainer's built-in 24 h counter now includes the failed job's 14 min, so 18:00:00 was refused by its check), stage audit 3758274, cleanup 3758275. A parallel CPU run of the same suite with output kept, wan-testdiag 3758271, so an in-job failure is never silent again. Preview watcher restarted on 3758273.

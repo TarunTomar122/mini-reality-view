@@ -1,7 +1,14 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 12:30 UTC — hourly council review
+- S1 job 3758273 reached update 7,400. S2 job 3758612 logged RESUMED at 318 and warm step 470/1,000 at 12.17 s. The critic batching GPU speed remains unmeasured. Both training jobs continue.
+- Matched scene-0285 frames show a faint left-hand row already at 4k and a clearer row at 6k. The prominent right-hand row is missing at both. Corrected the earlier first-appearance claim in the site and notes. At 10k compare these ticks again, along with the missing near-left car in scene-0234.
+- Astra found the short preview primes its decoder with key latents. Started implementation of the cold-start whole-drive renderer on the S2 branch for the existing scorer. Rehearse tick alignment, resets and generated-only history before scoring. The 4-vs-30-step teacher comparison is still outstanding.
+- Compare the raw warm-end student with its pinned 4k teacher and later the 1,250 EMA on matching ticks, seeds and sampler. Astra suggests reusing car matches for side-specific errors and checking track breaks at cache evictions. Neither changes the bars.
+- Neon quota exhausted before review (126 h 33 min to reset); Fable paused. Independent guard verification and decisions requiring a second signature remain open. No new quality verdict.
+
 ## 2026-11-29 11:50 UTC — Stage-1 preview at update 6,000 published; S2 resumed (3758612) and staging; Kerberos renewed
-- Preview u6000 (watcher, render 3758603, sha16 017f86eb16fb6c37). Looked at the frames: scene-0285's road barriers appear for the first time (faint column); crosswalks drawn on scene-0285 and scene-0396; scene-0396 cars mostly on the road ahead plus one close left (the key has cars both sides); scene-0234 still an invented row of cars on the right, near-left car missing. Previews only — no verdict. Published (docs/figs/wan_s1_preview_u6000.jpg / _b.jpg, video, gif; live page) and sent to the owner thread.
+- Preview u6000 (watcher, render 3758603, sha16 017f86eb16fb6c37). Looked at the frames: at scene-0285 tick 119 the faint left row is clearer than at 4,000, and the right row is missing (12:30 paired-frame correction); crosswalks drawn on scene-0285 and scene-0396; scene-0396 cars mostly on the road ahead plus one close left (the key has cars both sides); scene-0234 still an invented row of cars on the right, near-left car missing. Previews only — no verdict. Published (docs/figs/wan_s1_preview_u6000.jpg / _b.jpg, video, gif; live page) and sent to the owner thread.
 - wan-s2 3758407 COMPLETED after the clean USR1 stop (update 318); wan-s2 3758612 started 11:41:48, staging 93.5 GB, then resumes warm start B with --critic_rollout_chunk 4. wan-s1 3758273 at update 6,500 (loss 0.093). Kerberos renewed (valid to 21:49).
 
 ## 2026-11-29 11:41 UTC — S2 batched critic rollouts built (Codex, s2-batched 3b481b2) and applied: wan-s2 stopped cleanly at update 318, resuming as 3758612 with --critic_rollout_chunk 4
@@ -14,7 +21,7 @@
 - wan-s1 3758273 ~update 5,900; wan-s2 3758407 warm update ~230 / 1,000; both healthy.
 
 ## 2026-11-29 10:31 UTC — Stage-1 preview at update 4,000 (watcher, 2x2 grid) published; S2 staging; hourly council skipped (nothing to decide)
-- s1prev-u4000 3758412 (2080 Ti, 17 min; 1024x578). Looked at the frames: cars sharper than at 2,000; scene-0396 now has cars on both sides like the key; scene-0234 still an invented row of cars on the right (the near-left car missing); scene-0285 barriers not drawn. Previews only — no verdict. Published (single grid frames, normal aspect: docs/figs/wan_s1_preview_u4000.jpg / _b.jpg; video + gif) and sent to the owner thread.
+- s1prev-u4000 3758412 (2080 Ti, 17 min; 1024x578). Looked at the frames: cars sharper than at 2,000; scene-0396 now has cars on both sides like the key; scene-0234 still an invented row of cars on the right (the near-left car missing); scene-0285 barriers hard to distinguish. Previews only — no verdict. Published (single grid frames, normal aspect: docs/figs/wan_s1_preview_u4000.jpg / _b.jpg; video + gif) and sent to the owner thread.
 - wan-s2 3758407: started 10:18 on saxa, staging 93.5 GB to /disk/scratch (815.8 GB free). wan-s1 3758273 ~update 4,700, healthy.
 - Hourly council 10:30 skipped: no decision pending (the 09:30 Astra advice was acted on); reviews are advisory only.
 

@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 20:24 UTC — guided checkpoint saved at 1,000 updates
+- Job 3759543 logged `WAN_STILL_DONE 1000` with the camera guide enabled. Verified the numbered checkpoint, 594,135,055 bytes. Final mean pace was 1.46 s/update and peak allocated memory was 8.88 GB. Evaluation 3759544 is queued to score the same two dev drives and seeds against the unchanged Wan teacher and SD A. Placement, recall and extra-car results are pending.
+
 ## 2026-11-29 19:55 UTC — guided training inputs loaded
 - H200 job 3759543 verified the pinned teacher and read all 144 train drives. It found 2,277 accepted frames across 130 drives. The model was still starting at the check, so no optimizer update or new checkpoint was verified. A CPU step in the same allocation warmed the model files on saxa and completed. Evaluation 3759544 is still queued behind training.
 

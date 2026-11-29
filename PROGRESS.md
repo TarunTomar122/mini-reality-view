@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 10:20 UTC — S2 STARTED alongside S1 (wan-s2 3758407 from S1 ckpt_4000); update-4,000 preview rendering
+- s2-wait4k 3758368 copied S1 ckpt_4000 and submitted wan-s2 3758407 at 09:58:06 (~/mini-reality-view-s2, OUT=runs/wan_s2, launcher defaults: warm start B 1,000 updates, batch 16, DMD 3,000, critic 5:1, guidance 1.0); it started on a free h200_3g slice and is staging its data.
+- Preview watcher: u4000 copied (sha16 a2e229089429fb6f, verified) and rendering (s1prev-u4000 3758412, 2x2 grid with the guide column).
+- wan-s1 3758273: update 4,500, loss 0.084 (noisy), healthy.
+
 ## 2026-11-29 09:31 UTC — previews re-laid as a 2x2 grid (owner); Astra 09:30: start S2 alongside S1 from ckpt_4000 -> armed
 - Owner flagged the preview aspect ratio (a 2220x300 strip, ~7.4:1). Fixed: scripts/stage1_preview.py now draws a 2x2 grid, 1024x578 ([real cameras | guide] over [answer key | model]); the update-1,000 and 2,000 videos re-laid with ffmpeg, the gifs redone (< 5 MB), the live page updated; deployed for the watcher's next render.
 - Astra (advisory, council/review-20261129-0930-astra.md): start S2 in parallel with S1 once ckpt_4000.pt exists, launcher defaults; compare warm-start and DMD previews on the same clip / seed for chunk-boundary jumps or car drift; quality verdict only from whole-drive evaluation. Armed: s2-wait4k 3758368 (CPU one-shot) waits for runs/wan_s1/ckpt_4000.pt, copies it to runs/previews/wan_s1/, and submits slurm/wan_s2_train.sh from ~/mini-reality-view-s2 (OUT=runs/wan_s2, defaults: warm 1,000, batch 16, DMD 3,000, critic 5:1, guidance 1.0) on the free h200_3g slice.

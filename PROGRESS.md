@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 21:52 UTC — guided run resumed from 1,000 and saved 2,000
+- H200 job 3759700 resumed the guided recipe from update 1,000, saved updates 1,500 and 2,000, and exited with status 0. Verified the numbered 2,000 checkpoint (594,136,975 bytes). The continuation averaged 1.49 s/update and peaked at 8.89 GB allocated. Matched evaluation 3759701 cleared its training dependency and is waiting for a 2080 Ti. No 2,000-update accuracy scores are available yet.
+
 ## 2026-11-29 20:55 UTC — guided training improves the still fork, with placement gaps
 - Evaluation 3759544 completed. Matched 22 / 40 placement ticks per seed on scenes 0043 / 0468, unchanged teacher and A scores, and the same signed scorer. Verified 0468 RGB files against their scorer bindings on both seeds. Guided car F1 was 0.080 / 0.084 on 0043 and 0.284 / 0.286 on 0468. These exceed the no-guide fork on all four replays. Mean F1 across the four pairs was 0.1835 guided, 0.0898 no guide, 0.2243 teacher and 0.5459 A.
 - Recall and road IoU rose on all four relative to the no-guide fork. Unmatched detections per placement frame changed from 2.318 / 3.000 to 2.682 / 2.409 on 0043 and from 2.625 / 1.750 to 2.325 / 2.000 on 0468. The guided fork trails the teacher on placement in three of four replays and trails A in all four.

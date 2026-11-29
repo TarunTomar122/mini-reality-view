@@ -25,7 +25,9 @@ Nothing has been billed since 18:13. Neon is out of quota (~5.8 days); a guard s
 ## Price of record (scripts/wan_replay_forecast.py, records on disk, x1.15; plain re-run 02:42, archived runs/forecast_archive_0245.txt)
 Replay: best 0.73 / typical 1.305 / worst 1.786 slice-h, --time 2:21:00, up to 2.0989 h left at billing start. NO-GO under today's
 caps (typical > 1.0; worst > 1.68 left). Soft: ~44 % rests on ONE copy-rate sample to /disk/scratch (52.4 MB/s; a stage-rehearsal
-re-run is measuring a second, 3758179); ~50 % on process start-ups (64-878 s). Re-priced at ~07:30 with both samples.
+re-run is measuring a second, 3758179); ~50 % on process start-ups (64-878 s). Second sample (stage rehearsal 3758179, 02:42-02:57): 111.5 MB/s. Price with BOTH samples (02:5x, informational, temp --out):
+best 0.43 / typical 1.10 / worst 1.79 slice-h (the worst still uses the slower 52.4 MB/s sample) -> still NO-GO (typical 1.10 > 1.0).
+Re-priced at ~07:30; both prices quoted.
 
 ## Menu (A and C: Fable 23:30 prices; B: the tool's price above; E: Fable 02:30)
 | Option | Gate cost (best / typ / worst slice-h) | Ledger after (typ / worst) | Train updates left (typ / worst) |
@@ -59,7 +61,8 @@ re-run is measuring a second, 3758179); ~50 % on process start-ups (64-878 s). R
   dated 23 Sep / 28 Oct / 26 Nov. A reboot is untested. /dev/shm was wiped ~14 times. Likeliest cause (unproven): the system clears a
   user's shared memory when their last session on the node ends.
 - C7 (stage rehearsal 3757644): its own record says pass: False (52.4 < 55 MB/s); Fable's amended cost-band rule, written after seeing
-  the log, passes it. The re-run 3758179 gives a sample made after the rule.
+  the log, passes it. The unchanged re-run 3758179 (02:42-02:57) PASSES on its own record, including the original 55 MB/s line:
+  607 files / 97.6 GB cold at 111.5 MB/s, all hashes equal, reuse 607 / 607 re-hashed in 16.0 s, peak 105.5 of 182.5 GB, no OOM.
 - S2: your 17:30 precondition (CPU cycle with real data, real losses, role isolation) is met: 3757923 / 3757975 PASS, both layouts,
   18 checks. Rehearsed on 1g; the S2 set is pinned. Billed S2 timing waits for you. Fable predicts the S2 cycle will miss the 133 s
   that the 770-update rule allows (~172 s even at 3x).

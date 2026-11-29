@@ -1,4 +1,4 @@
-"""Replay the untouched Wan teacher on the same single frames as the still fork."""
+"""Replay original or guided Wan on the same independently rendered frames."""
 
 import argparse
 import hashlib
@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--window-latents", type=int, choices=(1, 5), default=1,
                         help="With five planes, repeat the current camera conditioning in each plane")
+    parser.add_argument("--guided-checkpoint", type=Path,
+                        help="Use a pinned guided still checkpoint and its DINOv2 camera inputs")
     args = parser.parse_args()
     torch.set_num_threads(4)
     split = json.loads(Path("data/temporal_lists.json").read_text())
@@ -60,10 +62,23 @@ def main():
     cfg = teacher["cfg"]
     if teacher["step"] != 14086 or not cfg["use_tokens"] or cfg["tok_ticks"] != "last":
         raise ValueError("Expected the 14,086-update hybrid teacher with one camera slot per plane")
+    checkpoint = teacher
+    snapshot_sha = teacher_sha
+    rays = None
+    if args.guided_checkpoint is not None:
+        checkpoint = read(args.guided_checkpoint)
+        recipe = checkpoint["recipe"]
+        if checkpoint["kind"] != "wan_still" or recipe["teacher_sha"] != teacher_sha or not recipe["with_guide"]:
+            raise ValueError("Expected a guided still checkpoint from the pinned teacher")
+        rays_path = Path("data/calib_rays.pt")
+        if WC.file_sha(rays_path) != recipe["rays_sha"]:
+            raise ValueError("Calibrated rays differ from the guided checkpoint")
+        rays = read(rays_path)
+        snapshot_sha = WC.file_sha(args.guided_checkpoint)
     prompt = read(cfg["prompt_embed"]) if cfg.get("prompt_embed") else None
     model = WC.build(cfg["wan"], rank=cfg["rank"], tok_ticks=cfg["tok_ticks"], dtype=torch.float16,
                      prompt=prompt, seed=cfg["seed"]).eval()
-    model.load_trainable(teacher["trainable"])
+    model.load_trainable(checkpoint["trainable"])
     vae = AutoencoderKLWan.from_pretrained(cfg["wan"], subfolder="vae", torch_dtype=torch.float32,
                                           local_files_only=True).cuda().eval()
     if WC.vae_sha(vae) != teacher["vae_sha"]:
@@ -78,7 +93,12 @@ def main():
             raise ValueError(f"{scene}: no accepted placement ticks")
         ticks = enc["ticks"][idx]
         guide, guide_sha = eval_guide(vae, scene, enc, idx, teacher["guide_version"])
-        tokens, token_sha = native_inputs(scene, enc_path, enc, guide_sha, teacher["guide_version"])
+        if rays is None:
+            native, token_sha = native_inputs(scene, enc_path, enc, guide_sha, teacher["guide_version"])
+            camera, ray = native["tokens"][idx], native["rays"][idx]
+        else:
+            token_sha = WC.file_sha(enc_path)
+            camera, ray = enc["tokens"][idx], rays[scene].expand(len(idx), -1, -1, -1)
         print(f"WAN_TEACHER_STILL {scene}: {len(ticks)} placement frames per seed", flush=True)
         for seed in (0, 1):
             frames = []
@@ -86,16 +106,17 @@ def main():
             for rows in torch.arange(len(ticks)).split(batch):
                 batch_ticks = ticks[rows].tolist()
                 noise = window_noise(draw_noise(scene, seed, batch_ticks), scene, seed, batch_ticks, args.window_latents)
-                positions = idx[rows]
-                frames.append(render_batch(model, vae, cfg["shift"], noise, tokens["tokens"][positions].cuda(),
-                                           tokens["rays"][positions].cuda(), guide[rows].cuda()))
+                frames.append(render_batch(model, vae, cfg["shift"], noise, camera[rows].cuda(),
+                                           ray[rows].cuda(), guide[rows].cuda()))
             rgb = torch.cat(frames)
             save({"ticks": ticks, "src_ticks": ticks, "ok": torch.ones_like(ticks, dtype=torch.bool),
                   "hard": torch.zeros_like(ticks, dtype=torch.bool), "restart": torch.ones_like(ticks, dtype=torch.bool),
                   "rgb": rgb, "rgb_sha": hashlib.sha256(rgb.numpy().tobytes()).hexdigest(),
-                  "method": "wan_teacher_still", "window_latents": args.window_latents,
+                  "method": "wan_teacher_still" if rays is None else "wan_still_dino_guide",
+                  "window_latents": args.window_latents,
                   "s": -1.0, "seed": seed, "swap_from": -1,
-                  "snapshot": str(args.teacher), "snapshot_step": teacher["step"], "ckpt_sha256": teacher_sha,
+                  "snapshot": str(args.guided_checkpoint or args.teacher), "snapshot_step": checkpoint["step"],
+                  "ckpt_sha256": snapshot_sha,
                   "teacher_sha256": teacher_sha, "guide_sha256": guide_sha, "token_sha256": token_sha},
                  args.out / f"{scene}_s{seed}.pt")
             print(f"WAN_TEACHER_STILL_DONE {scene} seed={seed} peak_gb={torch.cuda.max_memory_allocated() / 1e9:.2f}",

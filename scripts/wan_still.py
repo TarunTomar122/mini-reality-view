@@ -40,9 +40,14 @@ def paired_starts(enc, cache):
     return enc["tokens"][starts], cache["start_key"][:, :, :1].contiguous()
 
 
-def training_data(lists, rays, enc_dir, cache_dir, vae_sha):
+def guide_channels(latents, shares):
+    sources = shares.repeat_interleave(4, dim=1).unsqueeze(2).to(latents)
+    return torch.cat((latents, sources), dim=1)
+
+
+def training_data(lists, rays, enc_dir, cache_dir, vae_sha, guide_version=None):
     scenes = WP.check_split_membership(lists["train"], lists, allowed=("train",))
-    tokens, targets, scene_ids, views = [], [], [], []
+    tokens, targets, scene_ids, views, extras = [], [], [], [], []
     for i, scene in enumerate(scenes, start=1):
         enc, cache = read(enc_dir / f"{scene}.pt"), read(cache_dir / f"{scene}.pt")
         if cache["meta"]["vae_sha"] != vae_sha:
@@ -55,12 +60,17 @@ def training_data(lists, rays, enc_dir, cache_dir, vae_sha):
             views.append(rays[scene])
             tokens.append(tok)
             targets.append(key)
+            if guide_version is not None:
+                if cache["meta"]["guide_version"] != guide_version:
+                    raise ValueError(f"{scene}: cached guide differs from the teacher")
+                extras.append(guide_channels(cache["start_guide"][:, :, :1], cache["src_lr"][cache["starts"]]))
         if i % 24 == 0:
             print(f"Read {i}/{len(scenes)} training drives", flush=True)
     if not tokens:
         raise ValueError("No accepted single-frame training examples")
     print(f"Loaded {sum(map(len, tokens))} accepted frames from {len(views)} train drives", flush=True)
-    return torch.cat(tokens), torch.cat(targets), torch.cat(scene_ids), torch.stack(views)
+    guides = torch.cat(extras) if extras else None
+    return torch.cat(tokens), torch.cat(targets), torch.cat(scene_ids), torch.stack(views), guides
 
 
 def build(teacher, dtype, grad_ckpt=False):
@@ -78,8 +88,9 @@ def build(teacher, dtype, grad_ckpt=False):
     return model
 
 
-def velocity(model, dtype, x, t, tok, ray):
-    extra = x.new_zeros((x.shape[0], WC.N_EXTRA, 1, *x.shape[-2:]))
+def velocity(model, dtype, x, t, tok, ray, extra=None):
+    if extra is None:
+        extra = x.new_zeros((x.shape[0], WC.N_EXTRA, 1, *x.shape[-2:]))
     keep = torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
     with torch.autocast("cuda", dtype=dtype):
         return model(x, extra, t, tok[:, None, None], ray[:, None, None], keep).float()
@@ -87,15 +98,17 @@ def velocity(model, dtype, x, t, tok, ray):
 
 def train(args, teacher, teacher_sha, lists, rays):
     dtype = torch.bfloat16
-    tok, target, scene_ids, views = training_data(lists, rays, args.enc, args.cache, teacher["vae_sha"])
+    guide_version = teacher["guide_version"] if args.with_guide else None
+    tok, target, scene_ids, views, guides = training_data(
+        lists, rays, args.enc, args.cache, teacher["vae_sha"], guide_version)
     model = build(teacher, dtype, args.grad_ckpt).train()
     params = [p for name, p in model.trainable() if ".patch_embedding.extra." not in name]
-    # The unused guide branch contributes zero throughout this still-image run.
+    # Keep the teacher's guide projection fixed during the camera-adapter comparison.
     model.tf.patch_embedding.extra.requires_grad_(False)
     opt = torch.optim.AdamW(params, lr=args.lr)
     ckpt = args.out / "ckpt.pt"
     recipe = {"teacher_sha": teacher_sha, "lr": args.lr, "seed": args.seed,
-              "batch": args.batch, "micro": args.micro, "grad_ckpt": args.grad_ckpt,
+              "batch": args.batch, "micro": args.micro, "grad_ckpt": args.grad_ckpt, "with_guide": args.with_guide,
               "lists_sha": WC.file_sha(args.lists), "rays_sha": WC.file_sha(args.rays),
               "source": [str(args.enc.resolve()), str(args.cache.resolve())],
               "code_sha": WC.code_sha(__file__, "mrv/wan_cond.py", "mrv/wan_plan.py")}
@@ -125,7 +138,8 @@ def train(args, teacher, teacher_sha, lists, rays):
     elapsed = time.monotonic()
     completed = start
     saved = start
-    print(f"WAN_STILL_TRAIN teacher={teacher['step']} start={start} batch={args.batch} micro={args.micro}", flush=True)
+    print(f"WAN_STILL_TRAIN teacher={teacher['step']} start={start} batch={args.batch} "
+          f"micro={args.micro} guide={args.with_guide}", flush=True)
     for step in range(start, args.steps):
         if stop:
             break
@@ -134,6 +148,7 @@ def train(args, teacher, teacher_sha, lists, rays):
         key = target[draw].cuda().float()
         cam = tok[draw].cuda()
         ray = views[scene_ids[draw]].cuda()
+        extra = guides[draw].cuda().float() if guides is not None else None
         noise = torch.randn(key.shape, generator=gen).cuda()
         sig = WC.sigma_shift(torch.rand(args.batch, generator=gen), teacher["cfg"]["shift"]).clamp_min(1e-4).cuda()
         opt.zero_grad(set_to_none=True)
@@ -142,7 +157,8 @@ def train(args, teacher, teacher_sha, lists, rays):
             sl = slice(lo, lo + args.micro)
             weight = sig[sl, None, None, None, None]
             noisy = key[sl].lerp(noise[sl], weight)
-            estimate = velocity(model, dtype, noisy, sig[sl] * 1000, cam[sl], ray[sl])
+            guide = extra[sl] if extra is not None else None
+            estimate = velocity(model, dtype, noisy, sig[sl] * 1000, cam[sl], ray[sl], guide)
             loss = (estimate - (noise[sl] - key[sl])).square().mean() * (args.micro / args.batch)
             loss.backward()
             loss_sum += loss.detach()
@@ -166,6 +182,20 @@ def train(args, teacher, teacher_sha, lists, rays):
     print(f"WAN_STILL_DONE {completed} signal={stop}", flush=True)
 
 
+def eval_guide(vae, scene, data, positions, guide_version):
+    path = Path(f"data/guides_v1/{scene}.pt")
+    guide = read(path)
+    WC.check_guide(str(path), guide, json.loads(path.with_suffix(".json").read_text()),
+                   data["ticks"].tolist(), data["hard"].tolist(), scene, guide_version)
+    batches = []
+    # The FP32 VAE encodes each guide separately to fit the same GPU as the still evaluation.
+    for i in positions.tolist():
+        rgb = guide["rgb"][i:i + 1].cuda().float().div(127.5).sub(1).unsqueeze(2)
+        shares = WC.src_lowres(guide["src"][i:i + 1])
+        batches.append(guide_channels(WC.wan_encode(vae, rgb), shares).cpu())
+    return torch.cat(batches), WC.file_sha(path)
+
+
 @torch.no_grad()
 def evaluate(args, teacher, teacher_sha, lists, rays):
     from diffusers import AutoencoderKLWan, UniPCMultistepScheduler
@@ -184,15 +214,20 @@ def evaluate(args, teacher, teacher_sha, lists, rays):
         raise ValueError("Wan VAE differs from the teacher")
     scenes = WP.check_split_membership(args.drives.read_text().split(), lists, allowed=("dev",))
     snapshot_sha = WC.file_sha(args.checkpoint)
+    with_guide = ckpt["recipe"].get("with_guide", False)
     for scene in scenes:
         data = read(args.enc / f"{scene}.pt")
         idx = torch.where(data["ok"] & ~data["hard"] & (data["ticks"] % 5 == 0))[0]
         ticks = data["ticks"][idx]
         ray = rays[scene].cuda()
+        guides, guide_sha = (eval_guide(vae, scene, data, idx, teacher["guide_version"])
+                             if with_guide else (None, None))
         for seed in (0, 1):
             frames = []
-            for block in idx.split(args.batch):
+            for i, block in enumerate(idx.split(args.batch)):
                 camera = data["tokens"][block].cuda()
+                start = i * args.batch
+                extra = guides[start:start + len(block)].cuda() if guides is not None else None
                 noise = []
                 for tick in data["ticks"][block].tolist():
                     gen = torch.Generator().manual_seed(zlib.crc32(f"{scene}|{seed}|{tick}|still".encode()))
@@ -205,7 +240,7 @@ def evaluate(args, teacher, teacher_sha, lists, rays):
                 sch.set_timesteps(30, device="cuda")
                 for t in sch.timesteps:
                     v = velocity(model, dtype, z, t.expand(len(block)).float(), camera,
-                                 ray.expand(len(block), -1, -1, -1))
+                                 ray.expand(len(block), -1, -1, -1), extra)
                     z = sch.step(v, t, z, return_dict=False)[0]
                 x = WC.wan_decode(vae, z)[:, :, 0]
                 frames.append(((x + 1) * 127.5).round().byte().cpu())
@@ -213,7 +248,8 @@ def evaluate(args, teacher, teacher_sha, lists, rays):
             save({"ticks": ticks, "src_ticks": ticks, "ok": torch.ones_like(ticks, dtype=torch.bool),
                   "hard": torch.zeros_like(ticks, dtype=torch.bool), "restart": torch.ones_like(ticks, dtype=torch.bool),
                   "rgb": rgb, "rgb_sha": hashlib.sha256(rgb.numpy().tobytes()).hexdigest(),
-                  "method": "wan_still_dino", "s": -1.0, "seed": seed, "swap_from": -1,
+                  "method": "wan_still_dino_guide" if with_guide else "wan_still_dino",
+                  "s": -1.0, "seed": seed, "swap_from": -1, "guide_sha256": guide_sha,
                   "snapshot": str(args.checkpoint), "snapshot_step": ckpt["step"],
                   "ckpt_sha256": snapshot_sha, "teacher_sha256": teacher_sha},
                  args.out / f"{scene}_s{seed}.pt")
@@ -236,6 +272,7 @@ def main():
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--grad-ckpt", action="store_true")
+    p.add_argument("--with-guide", action="store_true", help="Train with the teacher's camera-only depth guide")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--checkpoint", type=Path)
     p.add_argument("--drives", type=Path)

@@ -1,5 +1,11 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 20:55 UTC — guided training improves the still fork, with placement gaps
+- Evaluation 3759544 completed. Matched 22 / 40 placement ticks per seed on scenes 0043 / 0468, unchanged teacher and A scores, and the same signed scorer. Verified 0468 RGB files against their scorer bindings on both seeds. Guided car F1 was 0.080 / 0.084 on 0043 and 0.284 / 0.286 on 0468. These exceed the no-guide fork on all four replays. Mean F1 across the four pairs was 0.1835 guided, 0.0898 no guide, 0.2243 teacher and 0.5459 A.
+- Recall and road IoU rose on all four relative to the no-guide fork. Unmatched detections per placement frame changed from 2.318 / 3.000 to 2.682 / 2.409 on 0043 and from 2.625 / 1.750 to 2.325 / 2.000 on 0468. The guided fork trails the teacher on placement in three of four replays and trails A in all four.
+- At 0468 frame 50 seed 0 the guided fork restores the crosswalk and still misses the close sedan. At frame 100 it draws the left car and puts trucks past the junction. At frame 155 seed 1 it draws a second sedan. A matched 16:9 replay of 40 placement frames is in `pulled/wan_still_nov29_guided/eval_1000`.
+- Submitted the same guided recipe for 1,000 additional updates using the saved 1,000 checkpoint and optimizer. Training 3759700 requests one H200 18 GB slice. Evaluation 3759701 is dependent and uses the same two drives, seeds and scored frames. The next check should measure whether this closes the gap to the untouched teacher. Keep the full video qualification and sealed splits.
+
 ## 2026-11-29 20:24 UTC — guided checkpoint saved at 1,000 updates
 - Job 3759543 logged `WAN_STILL_DONE 1000` with the camera guide enabled. Verified the numbered checkpoint, 594,135,055 bytes. Final mean pace was 1.46 s/update and peak allocated memory was 8.88 GB. Evaluation 3759544 is queued to score the same two dev drives and seeds against the unchanged Wan teacher and SD A. Placement, recall and extra-car results are pending.
 

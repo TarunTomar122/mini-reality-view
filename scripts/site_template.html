@@ -267,7 +267,7 @@ if (D.hero) $("hero").innerHTML = [[D.hero.cam, "real camera", ""], [D.hero.key,
     `<div class="stepc st-${st}"><span class="st">${st}</span><b>${t}</b>${d}</div>`).join("");
 })();
 
-$("news").innerHTML = D.news.slice(0, 6).map(n => `<li><span class="when">${n.when}</span><p>${n.text}</p></li>`).join("");
+$("news").innerHTML = D.news.slice(0, 6).map(n => `<li><span class="when">${n.when}</span><p>${n.text}${n.video ? ` <a href="${n.video}">Watch the video</a>` : ""}${n.img ? `<img src="${n.img}" alt="" style="display:block;width:100%;border-radius:6px;margin-top:8px">` : ""}</p></li>`).join("");
 </script>
 </body>
 </html>

@@ -1,5 +1,11 @@
 [
  {
+  "when": "29 Nov, 08:19",
+  "text": "The full training run of the video model is going (job 3758273). First preview at training step 1,000, on three test drives it has never seen: real cameras | answer drawing | model. Already a drone-style chase view with the red car and the road, but other cars are still smeared blobs and not yet in the right places. Very early: a look, not a verdict. Next preview at step 4,000.",
+  "img": "figs/wan_s1_preview_u1000.jpg",
+  "video": "videos/wan_s1_preview_u1000.mp4"
+ },
+ {
   "when": "28 Nov, 15:45",
   "text": "First real training test of the video model passed: we let it learn 8 short training clips by heart (2,000 steps). From the six camera inputs it now redraws those clips almost exactly like the answer drawings: car score 0.80, against 0.81 for the best possible after the video compressor, and 0.00 with the inputs switched off. This only proves the camera inputs are wired through to the model correctly; how well it handles drives it has never seen is tested after the full training run. Next: a stop-and-resume check, then the full training run starts by itself."
  },

@@ -1,5 +1,12 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 13:30 UTC — hourly council review (checked through 13:41)
+- Astra verified the production trainer and renderer checkpoint fields. The first rehearsal drive, scene-0043, has 109 ticks; the signed late-drift and ghost-growth checks require 170 uninterrupted ticks. Both signed reference seeds have 96 accepted ticks and 22 placement ticks (0 through 105 by 5).
+- Real input check 3758699 completed on CPU. It loaded the pinned S1@4k checkpoint and the production renderer verified the manifest-bound guides, source maps, and camera tokens for all 109 ticks (6 views × 777 patches). GPU rendering and real output scores are pending.
+- Deployed s2-batched b58d26e: record render wall time and peak allocated/reserved GPU memory; skip the inapplicable cold decode on this short rehearsal. Renderer CPU regression passed. At S2@1k, compare teacher and raw student on this drive and both seeds. Full-panel matched-cold control remains outstanding.
+- Astra proposed reusing scored frames to check four-tick boundary jitter and hallucinated cars that recur across seeds. No change to quality bars. Fable paused and Neon still inside the provider's quota hold; independent guard and second-signature decisions remain pending.
+- At 13:41 S1 reached 9,100, S2 warm-up 810/1,000. Next S1 preview is 10k.
+
 ## 2026-11-29 13:19 UTC — S1 saved 8k; S2 warm-up at 700
 - S1 job 3758273 saved ckpt_8000.pt and reached update 8,600. The preview watcher is running; the next scheduled render is at 10,000.
 - S2 job 3758612 reached 700/1,000 warm updates at 12.14 s per update. Its numbered warm-end checkpoint is pending. The first paired real-drive rehearsal will use that checkpoint and the pinned teacher on scene-0043.

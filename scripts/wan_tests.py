@@ -2053,7 +2053,11 @@ check("production: the frozen wan_teacher.sh puts the sbatch script arguments AF
 _ap = argparse.ArgumentParser(); _ap.add_argument("--stage_dir", default=""); _ap.add_argument("--resume", action="store_true")
 check("production: argparse keeps the LAST --stage_dir", _ap.parse_args(["--stage_dir", "/dev/shm/mrv_1", "--resume", "--stage_dir", "/disk/scratch/u/mrv_stage_s1"]).stage_dir
       == "/disk/scratch/u/mrv_stage_s1")
-_subenv = {**os.environ, "MICRO": "1", "GRAD_CKPT": "0", "MEM": "170G", "SCRATCH_USER": "u"}
+# Fable 00:30 PLAN (2): the submit now runs scripts/wan_s1_guards.py (caps file, --time vs sinfo's partition limit and the budget,
+# resume PASS scope): a fake sinfo on PATH and this python as $PY (no cluster here)
+_fbin = _tf.mkdtemp()
+open(f"{_fbin}/sinfo", "w").write("#!/bin/bash\nprintf 'gpu* 2-00:00:00\\n'\n"); os.chmod(f"{_fbin}/sinfo", 0o755)
+_subenv = {**os.environ, "MICRO": "1", "GRAD_CKPT": "0", "MEM": "170G", "SCRATCH_USER": "u", "PY": sys.executable, "PATH": _fbin + os.pathsep + os.environ["PATH"]}
 _r = _sp.run(["bash", "slurm/wan_s1_submit.sh", "--dry"], capture_output=True, text=True, env=_subenv)
 _lines = [l for l in _r.stderr.splitlines() if l.startswith("sbatch ")]
 _tr = [l for l in _lines if "slurm/wan_teacher.sh" in l]
@@ -2070,6 +2074,9 @@ _CSL = "COUNTERSIGNED (resume adjudication): yes"
 def _cs_run(setup):
     with _tf.TemporaryDirectory() as td:
         os.makedirs(f"{td}/slurm"); os.makedirs(f"{td}/council"); _sh_.copy("slurm/wan_s1_submit.sh", f"{td}/slurm/wan_s1_submit.sh")
+        os.makedirs(f"{td}/scripts"); _sh_.copy("scripts/wan_s1_guards.py", f"{td}/scripts/wan_s1_guards.py"); os.symlink(os.path.abspath("mrv"), f"{td}/mrv")
+        os.makedirs(f"{td}/runs/wan_gates")   # a FULL resume PASS on record, so only the countersign decides here (the scope check: wan_tests_r2.py)
+        open(f"{td}/runs/wan_gates/gates.jsonl", "w").write("\n" + json.dumps({"kind": "resume_test", "gate_key": "6a01139c7338c56b", "status": "PASS", "adjudicated": True}) + "\n")
         open(f"{td}/council/FREEZE-s1.md", "w").write("```\n```\n")
         setup(td)
         r = _sp.run(["bash", f"{td}/slurm/wan_s1_submit.sh", "--jobs", "2", "--dry"], capture_output=True, text=True, env=_subenv)

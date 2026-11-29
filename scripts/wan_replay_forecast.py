@@ -33,22 +33,32 @@ Billed = everything after the outer heartbeat starts (the CPU test suite runs BE
                   AND reports the staged folder); restore records with their own timing and wan_source == staged folder; a dry
                   run's restore PASS step wall_s when the same record shows the restore built from the staged folder;
                   --restore_s: min / median / max
-GO only if typical <= 1.0 (Astra's hard cap) AND worst <= 7.5 - ledger (mrv.wan_plan.Ledger over runs/wan_s1_ledger.jsonl, blank lines
-skipped) AND the printed time limit <= 7.5 - ledger (Fable 23:30 blocker 2 / guard M2: the job itself refuses unbilled when its limit
-exceeds what is left, scripts/wan_s1_guards.py budget, so a GO here is a job that will start). Any component with no measurement -> NO-GO.
+GO only if typical <= REPLAY_CAP_H (Astra's hard cap) AND worst <= S1_TOTAL_CAP_H - ledger (mrv.wan_plan.Ledger over
+runs/wan_s1_ledger.jsonl, blank lines skipped) AND the most time the job can have LEFT when its billed heartbeat starts <= S1_TOTAL_CAP_H -
+ledger (Fable 00:30 (a)5: the job's own stop, scripts/wan_s1_guards.py budget, compares its time left at billing start, so a GO here is
+a job that will start). That most = the printed time limit - the FASTEST unbilled phase measured (--tests_min_s 904 s, Fable 23:30, +
+--pre_min_s 0): a faster suite leaves more time on the clock. Any component with no measurement -> NO-GO.
+Caps (Fable 00:30 (a)4): REPLAY_CAP_H / S1_TOTAL_CAP_H come from the signed, pinned council/S1-caps.md through
+scripts/wan_s1_guards.py load_caps (absent: 1.0 / 7.5); a present but unsigned / unpinned file -> exit 2, nothing priced.
+Warmed start-ups (Fable 00:30 (c)1): a start-up from a run whose job was warmed by slurm/venv_warm.sh (a runs/venv_warm/<job>.json
+names it as until_job, or its window covers the run) is used only if that warmer's job id is in the run's own record
+(runs/*_<job>/budget.json venv_warm_jobs, written by the job's budget stop); otherwise it is excluded and listed.
 Time limit (Fable 23:30 blocker 2: the old 1:40 cap would kill a worst-case replay, void, ~1.6 slice-h lost) = the WORST billed case
 (already x1.15) + 1.15 x everything the job runs inside its allocation before the heartbeat (the CPU suite --tests_s, default 1,022 s =
 the slowest measured tonight; pin loop / dry-run check / memcheck / sweep / free / budget check --pre_s) + 10 min, rounded up to the
 minute; never capped.
 Traceable (guard 23:30 W1): the record and the printout carry priced_at_utc and priced_from (every file that contributed a number,
 with its mtime and sha256 prefix), so a quoted price names the moment and the records it came from.
-Exit 0 GO, 1 NO-GO, 3 NO-GO (cannot forecast).
+Exit 0 GO, 1 NO-GO, 2 caps file refused, 3 NO-GO (cannot forecast).
   python scripts/wan_replay_forecast.py      (defaults read the cluster paths of 28 Nov; see --help)
 """
 import argparse, glob, hashlib, json, math, os, re, statistics, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MARGIN, HARD_CAP_H, LEDGER_CAP_H = 1.15, 1.0, 7.5
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wan_s1_guards as G   # caps file + the warmed-start rule (same file the jobs' stops use)
+MARGIN, HARD_CAP_H, LEDGER_CAP_H = 1.15, G.DEFAULT_CAPS["REPLAY_CAP_H"], G.DEFAULT_CAPS["S1_TOTAL_CAP_H"]   # defaults only: main() reads council/S1-caps.md
+TESTS_MIN_S = 904.0                         # fastest in-job CPU suite measured (Fable 23:30: 904-1,022 s)
 PAD_MIN = 10                                # flat pad on the time limit (minutes), on top of the margins
 UPDATES = 2 + 16 + 8 + 8
 PROCESSES = 4
@@ -238,13 +248,17 @@ def gather(a):
     for r in a.rate_mb_s:
         if r > 0:
             rates.append(r); src["rates"].append(f"--rate_mb_s {r}")
+    warm_glob, root = getattr(a, "warm_records", G.WARM_GLOB), getattr(a, "records_root", "runs")
     for p in a.timing:
         if os.path.exists(p):
             j = json.load(open(p))
             su = j.get("startup") or {}
             v = start_beyond_stage(su)
-            if v is not None:
-                starts.append(v); src["starts"].append(f"{p}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v}"); use(p)
+            wu, wnote = G.warm_rule(su.get("job") or j.get("job") or G.job_of_path(p), warm_glob, root, [os.path.getmtime(p)])
+            if v is not None and not wu:
+                src["excluded"].append(f"{p}: start-up {v} s excluded ({wnote})")
+            elif v is not None:
+                starts.append(v); src["starts"].append(f"{p}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v}" + (f" ({wnote})" if "warmed" in wnote else "")); use(p)
             w = (j.get("production_loop") or {}).get("wall_s")
             if isinstance(w, (int, float)):
                 upd.append(w); src["updates"].append(f"{p}: production_loop.wall_s {w}"); use(p)
@@ -255,8 +269,13 @@ def gather(a):
             lj = os.path.join(d, "log.jsonl")
             for su in startups_of_run(d):
                 v = start_beyond_stage(su)
-                if v is not None:
-                    starts.append(v); src["starts"].append(f"{d}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v} (cold {su.get('stage_cold')})"); use(lj)
+                if v is None:
+                    continue
+                wu, wnote = G.warm_rule(su.get("job") or G.job_of_path(d), warm_glob, root, [os.path.getmtime(lj)] if os.path.exists(lj) else [])
+                if not wu:
+                    src["excluded"].append(f"{d}: start-up {v} s excluded ({wnote})"); continue
+                starts.append(v); src["starts"].append(f"{d}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v} (cold {su.get('stage_cold')})"
+                                                       + (f" ({wnote})" if "warmed" in wnote else "")); use(lj)
             typ, extra, how = update_stats(d)
             if typ is not None:
                 upd.append(typ); src["updates"].append(f"{d}: typical e2e_s {typ} ({how})"); use(lj)
@@ -326,10 +345,11 @@ def gather(a):
         src["stage_bytes"] = f"--stage_gb {a.stage_gb}"
     src["priced_from"] = [file_ref(p_) for p_ in used]
     return {"rates": rates, "starts": starts, "updates": upd, "saves": saves, "restores": rst, "stage_bytes": stage_bytes, "misc_s": a.misc_s,
-            "tests_s": a.tests_s, "pre_s": getattr(a, "pre_s", 0.0), "wan_rates": wan_rates, "saves_basis": saves_basis}, src
+            "tests_s": a.tests_s, "pre_s": getattr(a, "pre_s", 0.0), "tests_min_s": getattr(a, "tests_min_s", TESTS_MIN_S), "pre_min_s": getattr(a, "pre_min_s", 0.0),
+            "wan_rates": wan_rates, "saves_basis": saves_basis}, src
 
 
-def forecast(m, ledger_h, margin=MARGIN):
+def forecast(m, ledger_h, margin=MARGIN, replay_cap_h=HARD_CAP_H, total_cap_h=LEDGER_CAP_H):
     miss = [k for k in ("rates", "starts", "updates", "saves", "restores") if not m.get(k)] + ([] if m.get("stage_bytes") else ["stage_bytes"])
     if miss:
         return {"decision": "NO-GO", "why": f"cannot forecast: no measurement of {miss}", "exit": 3, "ledger_h": ledger_h, "missing": miss}
@@ -345,20 +365,24 @@ def forecast(m, ledger_h, margin=MARGIN):
         out[c] = {"slice_h": round(margin * sum(parts.values()) / 3600, 3), "raw_h": round(sum(parts.values()) / 3600, 3),
                   "parts_s": {k: round(v, 1) for k, v in parts.items()},
                   "inputs": {"rate_mb_s": rate[c], "start_s": start[c], "update_s": upd[c], "save_s": round(sav[c], 2), "restore_s": rst[c]}}
-    left = LEDGER_CAP_H - ledger_h
+    left = total_cap_h - ledger_h
     tl = time_limit_min(out["worst"]["slice_h"], m.get("tests_s") or 0.0, m.get("pre_s") or 0.0, margin)
-    go = out["typical"]["slice_h"] <= HARD_CAP_H and out["worst"]["slice_h"] <= left and tl["minutes"] / 60 <= left + 1e-9
+    unb_min_s = (m.get("tests_min_s") or 0.0) + (m.get("pre_min_s") or 0.0)
+    tl_left_h = max(0.0, tl["minutes"] * 60 - unb_min_s) / 3600   # the most time the job can have left when its heartbeat starts
+    go = out["typical"]["slice_h"] <= replay_cap_h and out["worst"]["slice_h"] <= left and tl_left_h <= left + 1e-9
     why = []
-    if out["typical"]["slice_h"] > HARD_CAP_H:
-        why.append(f"typical {out['typical']['slice_h']} > Astra's hard cap {HARD_CAP_H}")
+    if out["typical"]["slice_h"] > replay_cap_h:
+        why.append(f"typical {out['typical']['slice_h']} > Astra's hard cap {replay_cap_h}")
     if out["worst"]["slice_h"] > left:
-        why.append(f"worst {out['worst']['slice_h']} > {LEDGER_CAP_H} - ledger {ledger_h:.4f} = {left:.4f}")
-    if tl["minutes"] / 60 > left + 1e-9:
-        why.append(f"time limit {tl['text']} ({tl['minutes'] / 60:.3f} h) > {LEDGER_CAP_H} - ledger {ledger_h:.4f} = {left:.4f} h left: the job would refuse "
-                   f"itself unbilled (scripts/wan_s1_guards.py budget)")
+        why.append(f"worst {out['worst']['slice_h']} > {total_cap_h} - ledger {ledger_h:.4f} = {left:.4f}")
+    if tl_left_h > left + 1e-9:
+        why.append(f"time limit {tl['text']} leaves up to {tl_left_h:.3f} h at billing start (- the fastest unbilled phase {unb_min_s:.0f} s) > {total_cap_h} - ledger "
+                   f"{ledger_h:.4f} = {left:.4f} h left: the job would refuse itself unbilled (scripts/wan_s1_guards.py budget, time left)")
     return {"decision": "GO" if go else "NO-GO", "saves_basis": m.get("saves_basis"), **{c: out[c] for c in out}, "ledger_h": round(ledger_h, 4), "left_h": round(left, 4),
+            "replay_cap_h": replay_cap_h, "total_cap_h": total_cap_h,
             "time_limit": tl["text"], "time_limit_min": tl["minutes"], "time_limit_parts_min": tl["parts_min"], "time_limit_capped": False,
-            "why": why or ["typical <= 1.0, worst fits, time limit fits"], "exit": 0 if go else 1}
+            "time_left_at_billing_max_h": round(tl_left_h, 4), "unbilled_min_s": unb_min_s,
+            "why": why or [f"typical <= {replay_cap_h}, worst fits, time left at billing start fits"], "exit": 0 if go else 1}
 
 
 def time_limit_min(worst_slice_h, tests_s, pre_s, margin=MARGIN, pad_min=PAD_MIN):
@@ -390,15 +414,27 @@ def main(argv=None):
     p.add_argument("--misc_s", type=float, default=120.0, help="memcheck, sweep, free check, two copy checks, final hashes (assumed)")
     p.add_argument("--tests_s", type=float, default=1022.0, help="the in-job CPU suite: outside the bill, inside --time (default: slowest measured, 3757904)")
     p.add_argument("--pre_s", type=float, default=180.0, help="pre-heartbeat checks inside --time: pin loop, dry-run check, memcheck, sweep, free, budget (assumed)")
+    p.add_argument("--tests_min_s", type=float, default=TESTS_MIN_S, help="the FASTEST in-job CPU suite (time-left rule; default 904 s, Fable 23:30)")
+    p.add_argument("--pre_min_s", type=float, default=0.0, help="the fastest pre-heartbeat checks (time-left rule; default 0)")
     p.add_argument("--ledger", default="runs/wan_s1_ledger.jsonl"); p.add_argument("--ledger_h", type=float, default=None)
+    p.add_argument("--caps", default=G.CAPS_FILE); p.add_argument("--freeze", default=G.FREEZE)
+    p.add_argument("--warm_records", default=G.WARM_GLOB); p.add_argument("--records_root", default="runs")
     p.add_argument("--out", default="runs/wan_replay_forecast.json")
     a = p.parse_args(argv)
     priced_at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    cok, caps, cwhy = G.load_caps(a.caps, a.freeze)
+    print("REPLAY_FORECAST caps", "ok" if cok else "REFUSED", json.dumps({k: caps.get(k) for k in ("total_h", "replay_h", "source", "sha256", "signed")}), cwhy)
+    if not cok:
+        print(f"REPLAY_FORECAST REFUSED: {a.caps} is present but refused ({cwhy}); nothing priced")
+        return 2
     m, src = gather(a)
     lh = a.ledger_h if a.ledger_h is not None else ledger_hours(a.ledger)
     if a.ledger_h is None:
         src["priced_from"].append({**file_ref(a.ledger), "role": f"S1 ledger = {lh:.4f} slice-h"})
-    rec = forecast(m, lh)
+    if caps.get("sha256"):
+        src["priced_from"].append({**file_ref(a.caps), "role": f"signed caps: replay {caps['replay_h']}, total {caps['total_h']}"})
+    rec = forecast(m, lh, replay_cap_h=caps["replay_h"], total_cap_h=caps["total_h"])
+    rec["caps"] = caps
     rec.update(priced_at_utc=priced_at, priced_from=src["priced_from"], sources=src, samples={k: m[k] for k in ("rates", "starts", "updates", "saves", "restores", "wan_rates")}, stage_gb=round((m["stage_bytes"] or 0) / 1e9, 2),
                ledger_source="--ledger_h" if a.ledger_h is not None else a.ledger)
     if a.out:
@@ -418,7 +454,7 @@ def main(argv=None):
         print(f"REPLAY_FORECAST raw (no margin) best {rec['best']['raw_h']} / typical {rec['typical']['raw_h']} / worst {rec['worst']['raw_h']} slice-h; "
               f"inputs typical {rec['typical']['inputs']}")
         print(f"REPLAY_FORECAST {rec['decision']} best {rec['best']['slice_h']} / typical {rec['typical']['slice_h']} / worst {rec['worst']['slice_h']} slice-h "
-              f"(ledger {rec['ledger_h']}, left {rec['left_h']}; --time {rec['time_limit']} = {rec['time_limit_parts_min']} min) {'; '.join(rec['why'])} "
+              f"(ledger {rec['ledger_h']}, left {rec['left_h']} under caps {rec['replay_cap_h']} / {rec['total_cap_h']}; --time {rec['time_limit']} = {rec['time_limit_parts_min']} min, up to {rec['time_left_at_billing_max_h']} h left at billing start) {'; '.join(rec['why'])} "
               f"[priced_at {priced_at} UTC]")
     else:
         print("REPLAY_FORECAST", rec["decision"], rec["why"])

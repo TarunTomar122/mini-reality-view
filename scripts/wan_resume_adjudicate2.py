@@ -36,6 +36,17 @@ Any miss -> nothing appended; Astra's / Fable's label is printed: INVALID (input
 FAIL_RESTORE (G1-G3), FAIL (G4: a restart changes the computation), DIAGNOSE (G5 / G6 miss and A1 uniquely farthest) or
 INCONCLUSIVE (every other G5 / G6 miss). Exit 0 = appended; 1 = refused (label printed).
   python scripts/wan_resume_adjudicate2.py --control_job <reuse control job> --ab_job 3757463 --replay_job <replay job>
+--scope job1 (Fable 23:30 option B, 00:30 PLAN (2); BUILT, NOT PINNED: Astra checks this mode herself before any pin): "an exact
+deterministic replay unlocks production job 1 ONLY". No forks exist under B, so G2 / G3 / G5 / G6 are NOT RUN. It needs BOTH
+  R1 (the replay's own restore): runs/wan_det_resume_<replay>/restore.json is a bitwise PASS that RAN, by the pinned
+     scripts/wan_restore_check2.py, built from the staged folder, on S's step-8 file (sha256 = the job's step8.sha256 line = the file);
+  G4 (bitwise EXACT at updates 9 and 16): the pinned comparator re-run here reads EXACT;
+and no resume_test PASS (scoped or full) for the key yet. It appends AT MOST ONE line {"status": "PASS", "adjudicated": true,
+"scope": "job 1 only", "gates": {G1: replay restore PASS, G4: EXACT, G2 / G3 / G5 / G6: "not run"}, ...}. The frozen trainer reads
+it as the resume_test PASS it needs to start (gates_ok: kind + status + key); slurm/wan_s1_submit.sh (scripts/wan_s1_guards.py
+scope) reads any PASS carrying "scope" as job 1 ONLY: --jobs > 1 then needs a full G1-G6 (or plain) PASS + Astra's countersign. The
+full mode still runs after a scoped line (only a FULL resume_test PASS blocks it), so the forks can follow a crash.
+  python scripts/wan_resume_adjudicate2.py --scope job1 --replay_job <replay job>
 """
 import argparse, hashlib, json, math, os, re, subprocess, sys, tempfile, time
 
@@ -45,6 +56,8 @@ RESTORE = "scripts/wan_restore_check2.py"
 INPUTS = (THIS, RESTORE, "scripts/wan_det_compare.py", "scripts/wan_det_launch.py", "scripts/wan_resume_check.py", "mrv/wan_resume_ctl.py",
           "scripts/wan_fork_copy.py")
 RULE = "council/resume-r2-fable.md"
+SCOPED_RULE = "council/review-20261128-2330-fable.md option B; council/review-20261129-0030-fable.md PLAN (2)"
+SCOPE_JOB1 = "job 1 only"
 GATE_KEY = "6a01139c7338c56b"
 ORIGINAL_JOB = "3757188"
 W_MAX, A_MAX = 17.195, 17.862            # largest restart-free ratios on disk (A / A1 / A2), no margin
@@ -319,7 +332,8 @@ def gather(a):
         if not os.path.exists(p):
             F["missing"].append(p)
     G = records(a.gates)
-    F["existing_pass"] = any(r.get("kind") == "resume_test" and str(r.get("gate_key", "")).startswith(a.gate_key) and r.get("status") == "PASS" for r in G)
+    F["existing_pass"] = any(r.get("kind") == "resume_test" and str(r.get("gate_key", "")).startswith(a.gate_key) and r.get("status") == "PASS"
+                             and "scope" not in r for r in G)   # a scoped 'job 1 only' line does not block the full G1-G6 adjudication
     if F["missing"]:
         return F
     F["restore"] = json.load(open(f"{D}/restore.json"))
@@ -400,9 +414,79 @@ def append_once(gates, rec):
         raise SystemExit("gates.jsonl changed underneath the append: inspect it")
 
 
+# ------------------------------------------------------------------------------------------------- scoped mode (option B)
+def decide_scoped(F):
+    """F: facts of gather_scoped. -> (label, ok, why). Pure. R1 (the replay's own restore PASS) AND G4 (EXACT) -> SCOPED_PASS_JOB1."""
+    if F.get("missing"):
+        return "INVALID", False, ["input missing or crashed: " + "; ".join(F["missing"])]
+    if F.get("unpinned"):
+        return "INVALID", False, [f"not pinned in {F.get('freeze')}: {F['unpinned']}"]
+    if F.get("existing_pass"):
+        return "REFUSED", False, ["a resume_test PASS (scoped or full) already exists for this gate key (at most one scoped line; repeat call refused)"]
+    rst, why = F.get("restore"), []
+    if not isinstance(rst, dict):
+        return "INVALID", False, ["no replay restore record"]
+    if rst.get("ran") is not True or rst.get("status") == "COULD_NOT_RUN":
+        return "INVALID", False, [f"the replay's restore check did not run (ran {rst.get('ran')!r}, status {rst.get('status')!r})"]
+    if rst.get("restore_check_sha256") != F.get("restore_sha"):
+        return "INVALID", False, ["the replay's restore record was not produced by the pinned scripts/wan_restore_check2.py"]
+    if rst.get("wan_source") != "staged folder":
+        return "INVALID", False, [f"the replay's restore was built from {rst.get('wan_source')!r}, not the job's staged scratch folder"]
+    if not F.get("s8_sha") or F.get("s8_sha") != F.get("step8_sha") or rst.get("ckpt_sha256") != F.get("s8_sha"):
+        return "INVALID", False, ["S's step-8 file, the job's step8.sha256 line and the restore record's file do not all agree"]
+    if rst.get("status") != "PASS" or rst.get("ok") is not True:
+        why.append(f"R1: the replay's restore is not a bitwise PASS (status {rst.get('status')!r})")
+        return "FAIL_RESTORE", False, why
+    if F.get("replay_reading") != "EXACT":
+        lab = "FAIL" if F.get("replay_reading") == "RESTART_CHANGES" else ("FAIL_RESTORE" if F.get("replay_reading") == "FAIL_RESTORE" else "INVALID")
+        return lab, False, [f"G4: deterministic replay reads {F.get('replay_reading')!r}, not EXACT"]
+    return "SCOPED_PASS_JOB1", True, ["R1 (replay restore PASS) and G4 (EXACT at 9 and 16) hold: production job 1 ONLY; G2 / G3 / G5 / G6 not run"]
+
+
+def gather_scoped(a):
+    from mrv import wan_resume_ctl as RC
+    R, RJ = a.root, a.replay_job
+    F = {"missing": [], "freeze": a.freeze, "jobs": {"replay": RJ}, "scope": SCOPE_JOB1}
+    F["unpinned"] = [f for f in INPUTS if not (os.path.exists(f) and RC.pinned(a.freeze, sha(f), f))]
+    F["restore_sha"] = sha(RESTORE) if os.path.exists(RESTORE) else None
+    D, s8 = f"{R}/wan_det_resume_{RJ}", f"{R}/wan_ctest_detS_{RJ}/ckpt_8.pt"
+    for p in (f"{D}/restore.json", f"{D}/step8.sha256", s8):
+        if not os.path.exists(p):
+            F["missing"].append(p)
+    G = records(a.gates)
+    F["existing_pass"] = any(r.get("kind") == "resume_test" and str(r.get("gate_key", "")).startswith(a.gate_key) and r.get("status") == "PASS" for r in G)
+    if F["missing"]:
+        return F
+    F["restore"] = json.load(open(f"{D}/restore.json"))
+    F["s8_sha"] = sha(s8)
+    F["step8_sha"] = next((l.split()[0] for l in open(f"{D}/step8.sha256") if len(l.split()) == 2
+                           and os.path.normpath(l.split()[1]).endswith(os.path.normpath(f"wan_ctest_detS_{RJ}/ckpt_8.pt"))), None)
+    with tempfile.TemporaryDirectory() as td:
+        r = subprocess.run([sys.executable, "scripts/wan_det_compare.py", "--job", str(RJ), "--root", R, "--freeze", a.freeze, "--gate_key", a.gate_key,
+                            "--old", str(a.old), "--out", f"{td}/compare.json"], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        if os.path.exists(f"{td}/compare.json"):
+            F["replay_reading"] = json.load(open(f"{td}/compare.json")).get("reading")
+        else:
+            F["missing"].append(f"replay comparator crashed (rc {r.returncode}): {(r.stdout + r.stderr)[-200:]}")
+    return F
+
+
+def record_scoped(F, a, self_sha):
+    return {"kind": "resume_test", "gate_key": a.gate_key, "status": "PASS", "adjudicated": True, "scope": SCOPE_JOB1,
+            "scope_detail": "an exact deterministic replay unlocks production job 1 ONLY (no restart); NOT a G1-G6 PASS: a second job needs the "
+                            "full G1-G6 record (or the plain PASS) + Astra's countersign (slurm/wan_s1_submit.sh refuses --jobs > 1 on this line)",
+            "gates": {"G1": "replay restore PASS (staged folder, pinned restore check)", "G4": F["replay_reading"],
+                      "G2": "not run", "G3": "not run", "G5": "not run", "G6": "not run"},
+            "rule": SCOPED_RULE, "adjudicator_sha256": self_sha, "replay_job": a.replay_job, "replay_restore_ckpt_sha256": F.get("s8_sha"),
+            "original_verdict": "FAIL", "original_job": ORIGINAL_JOB, "job": os.environ.get("SLURM_JOB_ID"),
+            "owner_wording": "training starts as ONE job: the exact replay proved the save / restore is bit-for-bit; a restart is not tested and "
+                             "is not allowed without the full test and Astra's signature"}
+
+
 def main(argv=None, gather_fn=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--control_job", required=True); p.add_argument("--ab_job", default="3757463"); p.add_argument("--replay_job", required=True)
+    p.add_argument("--control_job", default=""); p.add_argument("--ab_job", default="3757463"); p.add_argument("--replay_job", required=True)
+    p.add_argument("--scope", choices=["full", "job1"], default="full", help="job1: option B, the 'job 1 only' line (NOT pinned: Astra checks it herself)")
     p.add_argument("--root", default="runs"); p.add_argument("--old", default=ORIGINAL_JOB)
     p.add_argument("--gates", default="runs/wan_gates/gates.jsonl"); p.add_argument("--freeze", default="council/FREEZE-s1.md")
     p.add_argument("--gate_key", default=GATE_KEY); p.add_argument("--control_log", default="")
@@ -413,6 +497,10 @@ def main(argv=None, gather_fn=None):
     if not RC.pinned(a.freeze, self_sha, THIS):  # checked first: nothing else is read by an unverified tool
         print(f"RESUME_ADJUDICATE REFUSED: {THIS} ({self_sha[:12]}) is not pinned in {a.freeze} (Neon verifies it first)")
         return 1
+    if a.scope == "job1":
+        return main_scoped(a, self_sha, gather_fn)
+    if not a.control_job:
+        p.error("--control_job is required (full G1-G6 mode)")
     F = (gather_fn or gather)(a)
     label, ok, why = decide(F)
     if label == "INVALID":   # Fable 22:30 item 3 (i): the cause is logged FIRST; INVALID is never a pass and never a quiet retry
@@ -429,6 +517,28 @@ def main(argv=None, gather_fn=None):
     rec = record(F, a, self_sha)
     append_once(a.gates, rec)
     print("RESUME_ADJUDICATE ADJUDICATED_PASS appended (astra_countersign pending):", json.dumps(rec, default=str)[:2000])
+    print("owner: " + rec["owner_wording"])
+    return 0
+
+
+
+def main_scoped(a, self_sha, gather_fn=None):
+    F = (gather_fn or gather_scoped)(a)
+    label, ok, why = decide_scoped(F)
+    if label == "INVALID":
+        for w in why:
+            print("RESUME_ADJUDICATE INVALID_CAUSE", w, flush=True)
+    out = a.out or f"{a.root}/wan_det_resume_{a.replay_job}/adjudicate2_job1.json"
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    json.dump({"label": label, "ok": ok, "why": why, "scope": SCOPE_JOB1, "facts": F, "rule": SCOPED_RULE, "adjudicator_sha256": self_sha},
+              open(out, "w"), indent=1, default=str)
+    if not ok:
+        print("RESUME_ADJUDICATE", label, "(scope job 1 only; nothing appended):", json.dumps(why, default=str))
+        return 1
+    rec = record_scoped(F, a, self_sha)
+    append_once(a.gates, rec)
+    print("RESUME_ADJUDICATE SCOPED_PASS appended: job 1 only (NOT a G1-G6 PASS; a second job needs the full record + Astra's countersign):",
+          json.dumps(rec, default=str)[:2000])
     print("owner: " + rec["owner_wording"])
     return 0
 

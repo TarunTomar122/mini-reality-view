@@ -1,5 +1,11 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 15:20 UTC — warm student finds some cars on one seed; native 4k teacher is weak
+- Both diagnostics completed. On scene-0468 (200 frames, 184 accepted, 40 placement ticks per seed), warm S2 car F1 was 0.086 / 0.000 vs signed A@20k 0.822 / 0.810. Road IoU was 0.378 / 0.337. Seed 0 matched 16/243 car transitions, seed 1 matched 0/243. At tick 50 both seeds miss the close left car. At tick 100 both frames show heavy corruption. The matched-cold drift comparison remains pending.
+- Pinned S1@4k on scene-0043, with native windowed UniPC and matched seeds: 4-step car F1 0.000 / 0.074, 30-step 0.040 / 0.052, against A@20k 0.271 / 0.281. The 30-step image draws traffic around the junction at tick 50, with the near car in the wrong place. Held the checkpoint, windows, ticks, and seeds fixed. One drive and both scores are low.
+- Verified all eight RGB file hashes against the scorer bindings. Warm-run RGB manifest and pairing matched; the native four- and 30-step renders used the same checkpoint and window plan. Published the same-tick comparison and scores.
+- Submitted 3758843 for native S1@10k, 30 steps, both drives and seeds. This checks the newer teacher's placement before considering any training changes. S1 at 11,400, S2 at 28 completed distillation updates at the 15:20 check. The next student comparison remains S2@1,250.
+
 ## 2026-11-29 14:50 UTC — student training and placement diagnostics running
 - S2 job 3758612 completed 14 distillation updates with finite logged losses and student gradient norms. Median 127.4 s per complete update so far. The 250-update distillation checkpoint is pending.
 - The pinned teacher's native 4-vs-30-step test on scene-0043 (3758819) and the warm student's second-drive test on scene-0468 (3758820) are both running. Neither has published scores yet. S1 is at 10,700.

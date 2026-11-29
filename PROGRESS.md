@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 23:21 UTC — five-plane replay has rendered the first drive
+- Job 3759806 verified the 14,086 checkpoint and used renderer files that match the repo. It saved both seeds for 0043, 22 frames each, at 4.56 GB peak allocated. Scene 0468 is in flight. The output tick lists, seed, teacher, guide and native token hashes match the one-plane control for both finished renders. Verified the two RGB payload digests.
+- Inspected frame 75 on both seeds and frame 100 on seed 0. The five-plane replay restores a recognizable road where the one-plane replay breaks up. At 75 it misses both queued cars on the left and the barrier row. It recovers a nearby car at 100. Signed placement scores, recall and unmatched detections are pending. Local comparison sheets are under `pulled/wan_still_nov29_guided/native_teacher_repeated5`.
+- Let the existing 2080 Ti job finish and compare both drives and seeds against the one-plane control, guided 2,000, the original video replay and SD A@20k. Further training is paused while this diagnostic runs.
+
 ## 2026-11-29 22:57 UTC — original Wan breaks up in single-frame mode
 - Diagnostic 3759785 completed in 27m34s with 5.45 GB peak render allocation. The untouched 14,086 teacher with original camera features scored car F1 and recall of 0.000 in all four one-frame replays. Road IoU was at most 0.001. Unmatched detections ranged from 0.000 to 0.091 per placement frame as the render broke up. The 2,000-update guided fork averaged 0.196 car F1 on the same frames, the original video-window replay averaged 0.224, and A averaged 0.546.
 - Verified all four RGB files for each still arm against the scorer bindings. Scorer and metric weights, the 124 placement frames, seeds, guide hashes and teacher pin matched. The two still arms draw the same per-frame noise with 30-step UniPC. The original video replay uses its own window noise and temporal guide encoding, so comparing it with the single-frame replay does not isolate the window length.

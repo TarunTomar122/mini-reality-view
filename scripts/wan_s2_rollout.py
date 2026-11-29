@@ -202,14 +202,15 @@ def main(argv=None):
     prompt = torch.load(cfg["prompt_embed"], map_location="cpu", weights_only=True) if cfg.get("prompt_embed") else None
     model = WC.build(wan_dir, rank=cfg["rank"], tok_ticks=cfg["tok_ticks"], use_tokens=cfg["use_tokens"], dtype=dtype,
                      device=dev, prompt=prompt, seed=cfg.get("seed", 0)).eval()
-    if dtype == torch.bfloat16 and WC.base_sha(model) != pins["base_sha"]:
+    loaded_base_sha = WC.base_sha(model)
+    if dtype == torch.bfloat16 and loaded_base_sha != pins["base_sha"]:
         raise SystemExit("frozen Wan transformer differs from the teacher's base_sha")
     from diffusers import AutoencoderKLWan
     vae = AutoencoderKLWan.from_pretrained(wan_dir, subfolder="vae", torch_dtype=torch.float32, local_files_only=True).to(dev).eval()
     if WC.vae_sha(vae) != pins["vae_sha"]:
         raise SystemExit("Wan VAE differs from the teacher's vae_sha")
     settings = {"split": "dev", "inputs_manifest_sha": a.manifest_sha, "substeps": spec["substeps"], "t_commit": spec["t_commit"],
-                "cache_planes": WK.WINDOW, "base_sha": pins["base_sha"], "vae_sha": pins["vae_sha"], "amp": str(dtype),
+                "cache_planes": WK.WINDOW, "base_sha": pins["base_sha"], "loaded_base_sha": loaded_base_sha, "vae_sha": pins["vae_sha"], "amp": str(dtype),
                 "teacher_sha256": arms["teacher"][1]["ckpt_sha256"],
                 "roll_code": WC.code_sha(__file__, str(Path(__file__).with_name("wan_s2_preview.py")),
                                         "mrv/wan_cond.py", "mrv/wan_causal.py", "mrv/wan_dmd.py", "mrv/wan_plan.py")}

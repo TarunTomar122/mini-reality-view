@@ -25,24 +25,17 @@ time .venv/bin/python scripts/wan_s2_rollout.py \
 
 Each arm emits `<scene>_s<seed>.pt` with full RGB and per-tick flags, the exact tick IDs and noise seed for each segment, the appends per attention layer and the maximum cache occupancy. Check that all arms have identical segments, flags and noise seeds on each paired run. Expect one append per plane per layer and eviction after the fourth committed plane in a long segment. `rgb_manifest.json` binds the input manifest, checkpoint digests, selected weight digests and each RGB artifact's file digest.
 
-Run the unchanged signed RGB scoring route with the existing scorer parity evidence on the scoring device. This rehearsal passes the paired signed A@20k cold rolls to exercise the drift reader on eligible runs.
+For the first warm-end rehearsal on scene-0043, render teacher and warm only. Keep both seeds. Score both arms on the parity-verified 2080 Ti, from the same checkout and using the same relative output path as the render:
 
 ```bash
-DRIVE=$(cat "${OUT}_drive.txt")
-COLD="$OUT/cold_ref"
-REF_DIR="${MRV_COLD_REF:-$HOME/mini-reality-view/runs/troll/A20k_indep_dev}"
-mkdir "$COLD"
-for seed in 0 1; do
-  ref="$REF_DIR/${DRIVE}_s${seed}.pt"
-  test -r "$ref" || { echo "Missing cold reference: $ref" >&2; exit 1; }
-  ln -s "$ref" "$COLD/"
-done
-for arm in teacher warm ema; do
+for arm in teacher warm; do
   .venv/bin/python scripts/score_rgb.py \
     --rgb "$OUT/$arm" --rgb_manifest "$OUT/rgb_manifest.json" \
-    --cold "$COLD" --out "$OUT/${arm}_metrics.json"
+    --out "$OUT/${arm}_metrics.json" || exit 1
 done
 ```
+
+The signed A@20k record has 109 ticks for scene-0043, 96 accepted per seed, and 22 placement ticks (0 to 105 in steps of five). Check exact tick lists, restarts and segment noise seeds across corresponding arms, and check accepted counts and placement ticks against both reference seeds. This drive is too short for the 170-consecutive-tick late-drift and ghost-growth checks. Skip the cold-reference decode here. The RGB manifest records elapsed time, GPU model and peak allocated and reserved GPU memory.
 
 For the existing six-dev-drive by two-seed read at the agreed exposure point, omit `--drive_list` and select the designated EMA milestone. Use the signed A@20k comparison and the existing A4 bars. Confirm the matched-cold input for the Wan A4 read before reporting a late-gap result. Decision and final drives are closed.
 

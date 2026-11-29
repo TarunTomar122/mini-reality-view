@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -146,6 +147,7 @@ def render_drive(model, vae, sc, meta, parts, seed, spec, dtype, dev):
 
 
 def main(argv=None):
+    started = time.monotonic()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--teacher", required=True, help="S2 trainer's pinned s1_teacher.pt")
     p.add_argument("--warm", required=True, help="numbered checkpoint at the exact warm-end update")
@@ -227,6 +229,11 @@ def main(argv=None):
                 print(f"{arm} {sc} seed {seed}: {len(meta['ticks'])} ticks, "
                       f"{[len(s['plane_ticks']) for s in rec['segments']]} planes by segment", flush=True)
     result = {**settings, "dirs": {k: str(v) for k, v in dirs.items()}, "drives": drives, "seeds": seeds, "runs": entries}
+    result["elapsed_s"] = time.monotonic() - started
+    if dev == "cuda":
+        result["gpu"] = torch.cuda.get_device_name()
+        result["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+        result["peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
     path = out / "rgb_manifest.json"
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(result, indent=1) + "\n")

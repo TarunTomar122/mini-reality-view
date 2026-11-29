@@ -7,14 +7,20 @@
     warm start  = max(D1, D2) startup process_to_first_update_s (fresh restart processes reusing the stage)
     8 updates   = 8 x the slowest per-update e2e_s logged by S / D1 / D2
   GO only if forecast_h <= cap (7.5) - ledger (mrv.wan_plan.Ledger.read + charge_h over runs/wan_s1_ledger.jsonl, blank lines
-  skipped); the suggested --time is the same figure (rounded up to the minute). Any measurement missing -> NO-GO (exit 3).
+  skipped) AND the time limit below <= the same hours left (guard 23:30 M2: slurm/wan_resume_control.sh refuses itself unbilled when
+  its own limit exceeds 7.5 - ledger, so a GO here is a job that will start). Any measurement missing -> NO-GO (exit 3).
+  Time limit (Fable 23:30 blocker 2, applied to the forks as to the replay; it used to be the billed figure alone, which left no room
+  for the CPU suite and the checks the job runs inside its allocation before the heartbeat) = the billed forecast (already x1.15)
+  + 1.15 x (--tests_s 1,022 s, the slowest CPU suite measured + --pre_s 180 s: pin loop, dry-run check, reuse check, memcheck, sweep,
+  free, budget check) + 10 min, rounded up to the minute.
 Exit 0 GO, 1 NO-GO, 3 NO-GO (cannot forecast).
   python scripts/wan_fork_forecast.py --replay_job <job> [--job_log logs2/wan-det-<job>.out] [--out runs/wan_fork_forecast_<job>.json]
 """
-import argparse, json, math, os, re, sys
+import argparse, json, math, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MARGIN, CAP_H, STAGE_GB, FORKS, UPDATES = 1.15, 7.5, 93.5, 4, 8
+TESTS_S, PRE_S, PAD_MIN = 1022.0, 180.0, 10
 
 
 def jsonl(path):
@@ -60,7 +66,13 @@ def ledger_hours(path, now=None):
     return sum(WP.Ledger.charge_h(j, now) for j in WP.Ledger.read(path).values())
 
 
-def forecast(m, ledger_h, cap=CAP_H, margin=MARGIN, stage_gb=STAGE_GB):
+def time_limit(fc_h, tests_s=TESTS_S, pre_s=PRE_S, margin=MARGIN, pad_min=PAD_MIN):
+    """the billed forecast + margin x the unbilled work inside the allocation + a flat pad, rounded up to the minute -> (minutes, text)"""
+    mins = int(math.ceil(fc_h * 60 + margin * (tests_s + pre_s) / 60 + pad_min - 1e-9))
+    return mins, f"{mins // 60}:{mins % 60:02d}:00"
+
+
+def forecast(m, ledger_h, cap=CAP_H, margin=MARGIN, stage_gb=STAGE_GB, tests_s=TESTS_S, pre_s=PRE_S):
     """m: measured {rate_mb_s, wan_bytes, restore_s, warm_s, per_update_s} -> record with GO / NO-GO"""
     missing = [k for k in ("rate_mb_s", "wan_bytes", "restore_s", "warm_s", "per_update_s")
                if not isinstance(m.get(k), (int, float)) or isinstance(m.get(k), bool) or not math.isfinite(m[k]) or m[k] < 0 or (k == "rate_mb_s" and m[k] == 0)]
@@ -72,11 +84,16 @@ def forecast(m, ledger_h, cap=CAP_H, margin=MARGIN, stage_gb=STAGE_GB):
              "forks_s": FORKS * (m["warm_s"] + UPDATES * m["per_update_s"])}
     base = sum(parts.values())
     fc = margin * base / 3600
-    go = fc <= left
+    tl_min, tl = time_limit(fc, tests_s, pre_s, margin)
+    fits, tl_fits = fc <= left, tl_min / 60 <= left + 1e-9
+    go = fits and tl_fits
+    why = ("fits" if fits else "does not fit") + f" under {cap} - {ledger_h:.4f} = {left:.4f} slice-h"
+    if fits and not tl_fits:
+        why += f"; but the time limit {tl} ({tl_min / 60:.3f} h, incl. the in-allocation CPU suite and checks) does not: the job would refuse itself unbilled"
     return {"decision": "GO" if go else "NO-GO", "forecast_h": round(fc, 4), "base_s": round(base, 1), "parts_s": {k: round(v, 1) for k, v in parts.items()},
             "margin": margin, "cap_h": cap, "ledger_h": round(ledger_h, 4), "left_h": round(left, 4), "measured": m,
-            "time_limit": f"0:{math.ceil(fc * 60):02d}:00" if fc * 60 < 60 else f"{int(math.ceil(fc * 60) // 60)}:{int(math.ceil(fc * 60) % 60):02d}:00",
-            "why": ("fits" if go else "does not fit") + f" under {cap} - {ledger_h:.4f} = {left:.4f} slice-h", "exit": 0 if go else 1}
+            "time_limit": tl, "time_limit_min": tl_min, "time_limit_inputs": {"tests_s": tests_s, "pre_s": pre_s, "pad_min": PAD_MIN},
+            "why": why, "exit": 0 if go else 1}
 
 
 def measure(root, job, job_log, manifest):
@@ -98,9 +115,11 @@ def main(argv=None):
     p.add_argument("--replay_job", required=True); p.add_argument("--root", default="runs"); p.add_argument("--job_log", default="")
     p.add_argument("--ledger", default="runs/wan_s1_ledger.jsonl"); p.add_argument("--manifest", default="data/wan_manifest_v1.json")
     p.add_argument("--cap", type=float, default=CAP_H); p.add_argument("--out", default="")
+    p.add_argument("--tests_s", type=float, default=TESTS_S); p.add_argument("--pre_s", type=float, default=PRE_S)
     a = p.parse_args(argv)
     m = measure(a.root, a.replay_job, a.job_log or f"logs2/wan-det-{a.replay_job}.out", a.manifest)
-    rec = forecast(m, ledger_hours(a.ledger), a.cap)
+    rec = forecast(m, ledger_hours(a.ledger), a.cap, tests_s=a.tests_s, pre_s=a.pre_s)
+    rec["priced_at_utc"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
     rec["replay_job"] = a.replay_job
     out = a.out or f"{a.root}/wan_fork_forecast_{a.replay_job}.json"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)

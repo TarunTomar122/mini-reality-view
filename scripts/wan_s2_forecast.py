@@ -16,6 +16,8 @@ READING RULE (Fable 21:30 (a)5, fixed before any number exists):
   (iii) a batch / layout with no lead-in-2 record is NOT_PRICED, never PASS (the lead-in-0 cycle for every update only bounds
         the count from above; it reads MISS only if even that bound is below 0.9 x required). A layout with only a lead-in-2
         record is priced from it for all updates (a lower bound on the count): PASS / MISS only when the bound decides it.
+METHOD-CHANGE layouts (guard 23:30 M5): a '<layout>_cf0' layout (--critic_fresh 0, Fable 22:30 (c)2) is forecast the same way but
+listed under "method_change_layouts" and NEVER counted in the batch status or the exit code: it is a method change for Astra + Fable.
 Inputs: --timing <one multi-configuration record> (configs[] with global_batch / lead_in / modes) and / or the per-file flags
 --b8 --b16 --b8_lead2 --b16_lead2 (one configuration per file, the old form). Any batch in the records is forecast (floor 0 when
 not 8 / 16: the tick floor applies). A record must say its batch and lead-in; a mismatch with the flag it came from is an error.
@@ -91,19 +93,21 @@ def forecast(recs, hours=30.0, overhead_h=DEFAULT_OVERHEAD_H, ticks_per_window=T
             out[b] = {"error": "; ".join(bad)}; continue
         c0s, c2s = cycles(r.get("lead0")), cycles(r.get("lead2"))
         need = required(b, ticks_per_window)
-        lay = {}
+        lay, mch = {}, {}
         for m in sorted(set(c0s) | set(c2s)):
             c0, c2 = c0s.get(m), c2s.get(m)
             n, st, how = layout_status(budget, need, c0, c2, band)
-            lay[m] = {"cycle_lead0_s": c0, "cycle_lead2_s": c2, "lead_in_priced": c2 is not None, "updates": n, "required": need,
+            (mch if m.endswith("_cf0") else lay)[m] = {"cycle_lead0_s": c0, "cycle_lead2_s": c2, "lead_in_priced": c2 is not None, "updates": n, "required": need,
                       "band": [math.ceil(need * (1 - band)), math.floor(need * (1 + band))], "counted_ticks": round(n * b * ticks_per_window),
                       "status": st, "pass": st == "PASS", "how": how, "cycle_needed_s": round(budget / need, 2)}
+        for v_ in mch.values():
+            v_["note"] = "method change (--critic_fresh 0): information for Astra + Fable, never the S2 decision"
         if not lay:
-            out[b] = {"error": "no layout ran (missing record, OOM, error or gradients not isolated)"}; continue
+            out[b] = {"error": "no layout ran (missing record, OOM, error or gradients not isolated)", "method_change_layouts": mch}; continue
         eq, eq_basis = layouts_equal(lay, band)
         sts = [v["status"] for v in lay.values()]
         bst = next(s for s in ("PASS", "UNRESOLVED", "NOT_PRICED", "MISS") if s in sts)
-        out[b] = {"layouts": lay, "required": need, "floor_updates": FLOORS.get(b), "tick_floor": TICK_FLOOR, "status": bst,
+        out[b] = {"layouts": lay, "method_change_layouts": mch, "required": need, "floor_updates": FLOORS.get(b), "tick_floor": TICK_FLOOR, "status": bst,
                   "pass_any_layout": bst == "PASS", "layouts_equal_within_10pct": eq, "layouts_equal_basis": eq_basis}
     return {"hours": hours, "overhead_h": overhead_h, "budget_h": hours - overhead_h, "ticks_per_window": ticks_per_window, "band": band,
             "lead_from_update": LEAD_FROM, "batches": out, "reading_rule": "Fable 21:30 (a)5: +-10 % UNRESOLVED; overhead 1.5 h; no lead-in price never PASS"}
@@ -183,6 +187,12 @@ def selftest():
     t("Neon M1: shared only at lead-in 2, separate only at lead-in 0 -> NOT compared (None), never a 40 % 'difference'",
       r["batches"][16]["layouts_equal_within_10pct"] is None and "not comparable" in r["batches"][16]["layouts_equal_basis"])
     t("default overhead is 1.5 h", forecast({})["overhead_h"] == 1.5)
+    cf = lambda b, li, cs: {"global_batch": b, "lead_in": li, "modes": {"shared": {"per_generator_update": {"cycle_s": 400.0}, "gradient_isolation_ok": True},
+                                                                       "shared_cf0": {"per_generator_update": {"cycle_s": cs}, "gradient_isolation_ok": True}}}
+    r = forecast({16: {"lead0": cf(16, 0, 50.0), "lead2": cf(16, 2, 60.0)}})
+    t("guard M5: a fast critic_fresh-0 layout is listed apart and never makes the batch PASS", r["batches"][16]["status"] == "MISS"
+      and "shared_cf0" not in r["batches"][16]["layouts"] and r["batches"][16]["method_change_layouts"]["shared_cf0"]["status"] == "PASS"
+      and exit_code(r) == EXIT["MISS"])
     return all(ok for _, ok in res), res
 
 
@@ -224,6 +234,8 @@ def main(argv=None):
     for b, v in rec["batches"].items():
         if "error" in v:
             print(f"WAN_S2_FORECAST batch {b}: {v['error']}"); continue
+        for m, x in (v.get("method_change_layouts") or {}).items():
+            print(f"WAN_S2_FORECAST batch {b} {m} (METHOD CHANGE, not the decision): {x['updates']} generator updates -> {x['status']}")
         for m, x in v["layouts"].items():
             print(f"WAN_S2_FORECAST batch {b} {m}: {x['updates']} generator updates (lead-0 cycle {x['cycle_lead0_s']} s, lead-in-2 cycle "
                   f"{x['cycle_lead2_s']} s; {x['how']}), {x['counted_ticks']} ticks; need {x['required']} (unresolved band {x['band'][0]}-{x['band'][1]}) "

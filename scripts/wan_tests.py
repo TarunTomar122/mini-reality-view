@@ -1886,12 +1886,12 @@ if _torch is not None:
 _dsh = open("slurm/wan_det_resume.sh").read()
 _specd = _ilu.spec_from_file_location("wan_det_dryrun", "scripts/wan_det_dryrun.py"); DRY = _ilu.module_from_spec(_specd); _specd.loader.exec_module(DRY)
 check("dry-run rule: REHEARSAL=1 runs tests + scripts/wan_det_dryrun.py --make and exits BEFORE the pin check, the heartbeat, memcheck and any trainer leg",
-      'if [ "$REHEARSAL" = 1 ]' in _dsh and _dsh.index('if [ "$REHEARSAL" = 1 ]') < _dsh.index("for f in scripts/wan_det_launch.py") < _dsh.index("mrv.wan_plan beat")
-      and "wan_det_dryrun.py --make" in _dsh[_dsh.index('if [ "$REHEARSAL" = 1 ]'):_dsh.index("for f in scripts/wan_det_launch.py")]
-      and "exit $RC" in _dsh[_dsh.index('if [ "$REHEARSAL" = 1 ]'):_dsh.index("for f in scripts/wan_det_launch.py")])
+      'if [ "$REHEARSAL" = 1 ]' in _dsh and _dsh.index('if [ "$REHEARSAL" = 1 ]') < _dsh.index("for f in slurm/wan_det_resume.sh scripts/wan_det_launch.py") < _dsh.index("mrv.wan_plan beat")
+      and "wan_det_dryrun.py --make" in _dsh[_dsh.index('if [ "$REHEARSAL" = 1 ]'):_dsh.index("for f in slurm/wan_det_resume.sh scripts/wan_det_launch.py")]
+      and "exit $RC" in _dsh[_dsh.index('if [ "$REHEARSAL" = 1 ]'):_dsh.index("for f in slurm/wan_det_resume.sh scripts/wan_det_launch.py")])
 check("dry-run rule: the real run checks the record (wan_det_dryrun.py --check, exit 2) after the pin check and BEFORE the billed heartbeat / any leg",
-      _dsh.index("for f in scripts/wan_det_launch.py") < _dsh.index("$PY scripts/wan_det_dryrun.py --check") < _dsh.index("mrv.wan_plan beat") < _dsh.index("leg smoke 1")
-      and "scripts/wan_det_dryrun.py scripts/wan_det_smoke_model.py \\" in _dsh and "scripts/wan_fork_copy.py mrv/wan_scratch.py; do" in _dsh)
+      _dsh.index("for f in slurm/wan_det_resume.sh scripts/wan_det_launch.py") < _dsh.index("$PY scripts/wan_det_dryrun.py --check") < _dsh.index("mrv.wan_plan beat") < _dsh.index("leg smoke 1")
+      and "scripts/wan_det_dryrun.py \\\n         scripts/wan_det_smoke_model.py scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_tests.py scripts/wan_s1_guards.py; do" in _dsh)
 check("dry-run rule (iv): S/ckpt_8.pt is checked at the moment of use (before its sha; before each restart copy inside scripts/wan_fork_copy.py)",
       _dsh.count("[ -s $S/ckpt_8.pt ]") == 1 and _dsh.index("[ -s $S/ckpt_8.pt ]") < _dsh.index("S8=$(sha256sum")
       and "missing or empty at the moment of use" in open("scripts/wan_fork_copy.py").read())

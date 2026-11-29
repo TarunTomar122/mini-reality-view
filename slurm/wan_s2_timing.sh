@@ -15,14 +15,18 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 # explicitly: 5 scored planes, 4 substeps (1.0 / 0.857 / 0.667 / 0.4), ONE exit per window shared by its planes, stop at the exit,
 # clean cache commit (t 0), 5 FRESH critic updates per generator update, real-score guidance 1.0 (one cond forward), hybrid inputs.
 # ONE Python process (Wan built once; Neon S1 / Fable (a)4), configurations in decisive order, the JSON rewritten after every layout:
-#   CONFIGS (default) 16:2:shared, 16:2:shared:nb, 8:2:shared, 16:0:shared, 16:0:separate, 8:2:separate  (global_batch:lead_in:roles[:nb];
-#   lead-in 2 = council 16:39 Q4 mean from update 250; the decisive 16:2:shared first; ':nb' = the OPTIONAL batched gradient-free critic
-#   rollouts (Fable 22:30 (c)1; same samples / loss; the plan's method stays the default) right after the decisive one; the separate
+#   CONFIGS (default) 16:2:shared, 16:2:shared:cf0, 16:2:shared:nb, 8:2:shared, 16:0:shared, 16:0:separate, 8:2:separate
+#   (global_batch:lead_in:roles[:nb|:cf0]; lead-in 2 = council 16:39 Q4 mean from update 250; the decisive 16:2:shared first; ':cf0' =
+#   the ONE OPTIONAL --critic_fresh 0 row right after it (guard 23:30 M5 / Fable 22:30 (c)2: a METHOD change, priced only, recorded
+#   apart as 'shared_cf0', never the S2 decision; priced as the plain method = an upper bound, so the clock check may skip it);
+#   ':nb' = the OPTIONAL batched gradient-free critic rollouts (Fable 22:30 (c)1; same samples / loss; the plan's method stays the
+#   default) after that; the separate
 #   layouts LAST (they decide nothing about the price; each has a shared twin at the same batch + lead-in: Neon M1). Warm-up = ONE
 #   window per layout (WARM_WINDOWS=1, Fable 22:30), then REPS=2 timed cycles; every row logs the exits it drew.
 # then scripts/wan_s2_forecast.py (reading rule fixed before any number: +-10 % UNRESOLVED, overhead 1.5 h, no lead-in price never
 # PASS) -> forecast.json. Per part: seconds per generator update + peak allocated / reserved GB (scripts/wan_s2_step_timing.py).
-# Before the heartbeat (all unbilled, exit 2): the time-limit check; the dry-run record (Fable 18:30 rule: runs/dryrun/<sha256 of this
+# Before the heartbeat (all unbilled, exit 2): the FREEZE pin check (guard 23:30 M3: this script and every helper of
+# scripts/wan_s2_dryrun.py HELPERS must be pinned in council/FREEZE-s1.md with their current sha256); the time-limit check; the dry-run record (Fable 18:30 rule: runs/dryrun/<sha256 of this
 # script>.json matching this script and every helper, made OFF-LEDGER on rehearsal hardware); a recent passing CPU test record for
 # the current files (runs/tests/<key>.json from slurm/wan_cpu_tests.sh: the suites never run inside this allocation); the wall
 # forecast from the rehearsal record (scripts/wan_s2_wall_forecast.py: stage-in + model load + scaled cycles, assumptions printed;
@@ -43,7 +47,7 @@ mkdir -p $TMPDIR logs2
 PY=.venv/bin/python; J=${SLURM_JOB_ID:-manual}; LEDGER=runs/wan_s2_ledger.jsonl
 MANIFEST=${MANIFEST:-data/wan_manifest_v1.json}; CKPT=${CKPT:-runs/wan_ctest_overfit_3757187/ckpt.pt}
 REHEARSAL=${REHEARSAL:-0}
-CONFIGS=${CONFIGS:-16:2:shared,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate}; REPS=${REPS:-2}; WARM=${WARM:-0}; WARM_WINDOWS=${WARM_WINDOWS:-1}
+CONFIGS=${CONFIGS:-16:2:shared,16:2:shared:cf0,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate}; REPS=${REPS:-2}; WARM=${WARM:-0}; WARM_WINDOWS=${WARM_WINDOWS:-1}
 DEADLINE_MIN=54   # later layouts must be priced to end by here (6 min kept for the forecast + cleanup)
 CAP_MIN=50
 STAGE=$($PY -m mrv.wan_scratch path $J)   # C1
@@ -60,6 +64,12 @@ if [ "$REHEARSAL" = 1 ]; then  # off-ledger: no heartbeat, tiny settings on the 
   $PY scripts/wan_s2_dryrun.py --make --stage $STAGE --manifest $MANIFEST --ckpt $CKPT; RC=$?
   echo "S2 REHEARSAL done $(date -u) rc=$RC"; exit $RC
 fi
+# guard 23:30 M3: the 18:30 rule's "pinned hashes" for S2: this script itself and every helper (= scripts/wan_s2_dryrun.py HELPERS)
+for f in slurm/wan_s2_timing.sh scripts/wan_s2_step_timing.py scripts/wan_s2_forecast.py scripts/wan_s2_wall_forecast.py scripts/wan_s2_dryrun.py \
+         mrv/wan_causal.py mrv/wan_scratch.py scripts/wan_tests.py scripts/wan_tests_r2.py slurm/wan_cpu_tests.sh scripts/wan_test_record.py mrv/wan_hw.py \
+         mrv/wan_dmd.py mrv/wan_s2data.py; do
+  grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "S2_TIMING refused (unbilled): $f not pinned in council/FREEZE-s1.md"; exit 2; }
+done
 TL=$(squeue -h -j $J -o %l 2>/dev/null)   # the hard cap even if --time was overridden on the command line
 $PY -c "import sys; t = sys.argv[1]; d, _, h = t.rpartition('-'); p = [int(x) for x in h.split(':')]; p = [0] * (3 - len(p)) + p
 s = (int(d) if d else 0) * 86400 + p[0] * 3600 + p[1] * 60 + p[2]; sys.exit(0 if 0 < s <= 3600 else 1)" "$TL" \

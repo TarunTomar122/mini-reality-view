@@ -44,7 +44,7 @@ HELPERS = (SCRIPT, "scripts/wan_s2_step_timing.py", "scripts/wan_s2_forecast.py"
 from mrv.wan_hw import ALLOWED, gpu_class, detect_gpu   # noqa: E402  (shared with scripts/wan_resume_dryrun.py)
 NOT_REHEARSED_ALWAYS = ("batch 8 / 16 full cycle", "lead-in 2 at full size", "5 planes / 5 critic updates / 4 substeps at full size")
 # the real job's configuration list and settings (slurm/wan_s2_timing.sh defaults), used for the wall-forecast rehearsal
-REAL_CONFIGS = "16:2:shared,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate"
+REAL_CONFIGS = "16:2:shared,16:2:shared:cf0,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate"   # + guard 23:30 M5 ":cf0"
 SHRINK_GB = 15.0   # Fable 22:30 (a)4: above this (or OOM) on the 16 GB slice the tiny case shrinks to 1 plane + lead-in 1
 NOT_REHEARSED_ALWAYS = NOT_REHEARSED_ALWAYS + ("batched gradient-free rollouts at batch 16 (rehearsed at batch 2)",
                                                "the in-job clock check at real layout times (reached on purpose with a forced price)")
@@ -125,11 +125,11 @@ def tiny_ok(tj, roles, wan):
                     "peak_gb": v.get("overall_peak_gb"), "reserved_gb": v.get("overall_reserved_gb")} for m, v in modes.items()}
 
 
-def fault_ok(fj, oom="b2_lead1_shared", err="b2_lead0_shared", clean="b2_lead2_shared", nb=None, skip=None):
+def fault_ok(fj, oom="b2_lead1_shared", err="b2_lead0_shared", clean="b2_lead2_shared", nb=None, skip=None, cf0=None):
     """recovery rehearsal: configs <oom> (injected OOM), <err> (injected error), <clean> -> the first recorded as OOM, the second as an
     error, the third ran with gradients isolated and the stock attention restored after every layout. nb (optional): a ':nb' config
     that must run clean (batched gradient-free rollouts); skip (optional): a separate-layout config the clock check must record as
-    SKIPPED_FOR_TIME (not a failure)"""
+    SKIPPED_FOR_TIME (not a failure); cf0 (optional, guard 23:30 M5): a ':cf0' config that must run clean with critic_fresh False"""
     c = {x["name"]: x["modes"] for x in fj.get("configs") or []}
     a_, b_, d_ = (c.get(n_, {}).get("shared", {}) for n_ in (oom, err, clean))
     ok = ("oom" in a_ and "error" in b_ and "oom" not in d_ and "error" not in d_ and bool(d_.get("gradient_isolation_ok"))
@@ -137,6 +137,10 @@ def fault_ok(fj, oom="b2_lead1_shared", err="b2_lead0_shared", clean="b2_lead2_s
     if nb:
         n_ = c.get(nb, {}).get("shared_nb", {})
         ok = ok and "oom" not in n_ and "error" not in n_ and bool(n_.get("gradient_isolation_ok")) and bool(n_.get("processors_restored"))
+    if cf0:
+        f_ = c.get(cf0, {}).get("shared_cf0", {})
+        ok = ok and "oom" not in f_ and "error" not in f_ and bool(f_.get("gradient_isolation_ok")) and bool(f_.get("processors_restored")) \
+            and f_.get("critic_fresh") is False
     if skip:
         ok = ok and c.get(skip, {}).get("separate", {}).get("status") == "SKIPPED_FOR_TIME" and fj.get("skipped_for_time") == [f"{skip}/separate"]
     return ok
@@ -192,17 +196,18 @@ def make(out_dir, stage, manifest, ckpt, py=sys.executable):
     steps.append({"name": "rehearsed layouts ran (no OOM / error), gradients isolated, nonzero student gradients checked, attention restored, built from "
                           "the staged folder", "ok": ok_t, "modes": modes, "layouts": roles})
     oom_li = 2 if shrunk else 1
-    fcfg = f"2:{oom_li}:shared,2:0:shared,2:{clean_li}:shared,2:0:shared:nb,2:0:separate"
+    fcfg = f"2:{oom_li}:shared,2:0:shared,2:{clean_li}:shared,2:0:shared:nb,2:0:shared:cf0,2:0:separate"
     json.dump({"per_layout": [{"config": f"2:{oom_li}:shared", "layout": "shared", "layout_s": 1.0}, {"config": "2:0:shared", "layout": "shared", "layout_s": 1.0},
                               {"config": f"2:{clean_li}:shared", "layout": "shared", "layout_s": 1.0}, {"config": "2:0:shared:nb", "layout": "shared", "layout_s": 1.0},
-                              {"config": "2:0:separate", "layout": "separate", "layout_s": 1e9}]}, open(f"{D}/budget.json", "w"))
+                              {"config": "2:0:shared:cf0", "layout": "shared", "layout_s": 1.0}, {"config": "2:0:separate", "layout": "separate", "layout_s": 1e9}]}, open(f"{D}/budget.json", "w"))
     step("recovery: injected OOM recorded, injected error -> exit 4, the next configuration runs with the stock attention restored; batched no-grad "
-         "rollouts (':nb') run clean; the clock check skips a layout priced past the deadline (SKIPPED_FOR_TIME)",
+         "rollouts (':nb') and the critic_fresh-0 row (':cf0') run clean; the clock check skips a layout priced past the deadline (SKIPPED_FOR_TIME)",
          tiny_cmd(py, ckpt, wan, fcfg, f"{D}/fault.json", ("--fault_inject", f"oom:b2_lead{oom_li}_shared/shared;error:b2_lead0_shared/shared",
                                                             "--budget", f"{D}/budget.json", "--deadline_min", "100000"), planes=planes), (4,))
     fj = json.load(open(f"{D}/fault.json")) if os.path.exists(f"{D}/fault.json") else {}
-    steps.append({"name": "recovery record: OOM / error / clean as injected, processors restored after each; ':nb' clean; separate SKIPPED_FOR_TIME",
-                  "ok": fault_ok(fj, f"b2_lead{oom_li}_shared", "b2_lead0_shared", f"b2_lead{clean_li}_shared", "b2_lead0_shared_nb", "b2_lead0_separate")})
+    steps.append({"name": "recovery record: OOM / error / clean as injected, processors restored after each; ':nb' and ':cf0' clean; separate SKIPPED_FOR_TIME",
+                  "ok": fault_ok(fj, f"b2_lead{oom_li}_shared", "b2_lead0_shared", f"b2_lead{clean_li}_shared", "b2_lead0_shared_nb", "b2_lead0_separate",
+                                 cf0="b2_lead0_shared_cf0")})
     step("forecast self-test (synthetic records, matching batch sizes, reading rule) -> 0", [py, "scripts/wan_s2_forecast.py", "--selftest"], (0,))
     # the forecast prices lead-in 0 / 2 only; a shrunk tiny case runs lead-in 1, so the forecast arithmetic is exercised on the first
     # (2-plane, lead-in 2) attempt, which completed before the shrink (rehearsal 3757978: exit 3 on the lead-in-1 record)

@@ -24,12 +24,16 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 # whole allocation to the S1 ledger (kind alloc_resume_control). The verdict (frozen checker on every pair, uncapped summary,
 # the frozen checker appends the plain PASS only when everything passes) runs afterwards on CPU:
 #   M=$(.venv/bin/python -m mrv.wan_stage need --manifest data/wan_manifest_v1.json --no_dev)      # ~170G
-#   sbatch -w saxa --gres=gpu:h200_3g.71gb:1 --cpus-per-task=8 --mem=$M --time=2:00:00 -J wan-resctl -o logs2/%x-%j.out \
+#   sbatch -w saxa --gres=gpu:h200_3g.71gb:1 --cpus-per-task=8 --mem=$M --time=<see below> -J wan-resctl -o logs2/%x-%j.out \
 #          slurm/wan_resume_control.sh
 #   sbatch -d afterany:<that job> --cpus-per-task=4 --mem=32G --time=0:45:00 -J wan-resvd -o logs2/%x-%j.out \
 #          slurm/py.sbatch scripts/wan_resume_control_verdict2.py --job <that job> [--ab_job <REUSE_JOB>]
-# reuse run: sbatch ... --time=1:30:00 --export=ALL,REUSE_JOB=3757463 slurm/wan_resume_control.sh
-# Refuses to start unless the four control files are pinned in council/FREEZE-s1.md (Neon-verified).
+# reuse run: sbatch ... --time=<time_limit printed by scripts/wan_fork_forecast.py --replay_job <det job>> --export=ALL,REUSE_JOB=3757463 \
+#            slurm/wan_resume_control.sh       (no fixed --time here: the forecast tool's time_limit, which must say GO; a fresh A1 / A2
+#            run is not priced by any tool and needs its own council price)
+# Refuses to start unless the four control files are pinned in council/FREEZE-s1.md (Neon-verified); since the guard 23:30 round also
+# this script itself, scripts/wan_tests.py and scripts/wan_s1_guards.py. Guard 23:30 M2 (scripts/wan_s1_guards.py budget): BEFORE the
+# heartbeat this job's own Slurm time limit must be <= 7.5 - the S1 ledger, else it refuses unbilled (exit 2).
 # Fable 18:30 signed dry-run rule (Neon pin-verify 21:38 item 2): the real run also refuses to start (before its heartbeat) unless the
 # OFF-LEDGER dry-run record runs/dryrun/<sha256 of this script>.json exists, passed, was made on rehearsal hardware and pins exactly the
 # current hashes of this script and every helper (scripts/wan_resume_dryrun.py --check). The record is made by the SAME script with
@@ -50,17 +54,22 @@ STAGE=$($PY -m mrv.wan_scratch path $J)   # C1: /disk/scratch/$USER/mrv_stage_<j
 if [ "$REHEARSAL" = 1 ]; then  # off-ledger dry run: no pin check (Neon verifies the record), no heartbeat, no trainer
   nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
   sha256sum slurm/wan_resume_control.sh scripts/wan_restore_check2.py scripts/wan_resume_summary.py scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py \
-            scripts/wan_resume_reuse_check.py scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_resume_dryrun.py mrv/wan_hw.py scripts/wan_tests.py
+            scripts/wan_resume_reuse_check.py scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_resume_dryrun.py mrv/wan_hw.py scripts/wan_tests.py \
+            scripts/wan_s1_guards.py
   echo "REHEARSAL start $(date -u) on $(hostname) job $J (off-ledger) stage=$STAGE"
   $PY scripts/wan_resume_dryrun.py --gpu_check || { echo "REHEARSAL refused: not rehearsal hardware (2080 Ti / A6000 / h200 1g only; Fable 18:30 rule)"; exit 2; }
   $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }
+  # guard 23:30 M2: the stop's refusal paths, then this job's real limit vs the real ledger (reported only: no bill here)
+  $PY scripts/wan_s1_guards.py selftest || { echo "REHEARSAL FAIL: scripts/wan_s1_guards.py selftest"; exit 3; }
+  $PY scripts/wan_s1_guards.py budget --job $J --ledger $LEDGER --report || { echo "REHEARSAL FAIL: the budget stop could not read this job's time limit"; exit 3; }
   trap '$PY -m mrv.wan_scratch rm "$STAGE"' EXIT
   $PY scripts/wan_resume_dryrun.py --make --stage $STAGE --manifest $MANIFEST --reuse_job ${REUSE_JOB:-3757463}; RC=$?
   echo "REHEARSAL done $(date -u) rc=$RC"; exit $RC
 fi
 [ -s "$MANIFEST" ] || { echo "MANIFEST $MANIFEST missing"; exit 2; }
-for f in scripts/wan_restore_check2.py scripts/wan_resume_summary.py scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py scripts/wan_resume_reuse_check.py \
-         scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_resume_dryrun.py mrv/wan_hw.py; do
+for f in slurm/wan_resume_control.sh scripts/wan_restore_check2.py scripts/wan_resume_summary.py scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py \
+         scripts/wan_resume_reuse_check.py scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_resume_dryrun.py mrv/wan_hw.py scripts/wan_tests.py \
+         scripts/wan_s1_guards.py; do
   grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "RESUME_CONTROL refused: $f not pinned in council/FREEZE-s1.md"; exit 2; }
 done
 $PY scripts/wan_resume_dryrun.py --check || { echo "RESUME_CONTROL refused: no matching off-ledger dry-run record (run REHEARSAL=1 first)"; exit 2; }
@@ -76,13 +85,17 @@ else  # reuse: A1 / A2 of job $REUSE_JOB must be exactly what that job wrote (st
 fi
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
 sha256sum scripts/train_wan_teacher.py scripts/wan_resume_check.py scripts/wan_restore_check2.py scripts/wan_resume_summary.py \
-          scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py scripts/wan_fork_copy.py mrv/wan_scratch.py slurm/wan_resume_control.sh $MANIFEST
+          scripts/wan_resume_control_verdict2.py mrv/wan_resume_ctl.py scripts/wan_fork_copy.py mrv/wan_scratch.py slurm/wan_resume_control.sh \
+          scripts/wan_s1_guards.py $MANIFEST
 echo "start $(date -u) on $(hostname) resume control micro=$MICRO grad_ckpt=$GRAD_CKPT manifest=$MANIFEST stage=$STAGE reuse=${REUSE_JOB:-no}"
 $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }   # BEFORE the billed heartbeat (Neon 17:30)
 $PY -m mrv.wan_stage memcheck --manifest $MANIFEST --no_dev || { echo "memory request too small for the stage-in"; exit 9; }   # C4: --mem stays 170G
 $PY -m mrv.wan_scratch sweep                                        # C2: leftovers of jobs no longer in squeue, exact names only
 [ -e "$STAGE" ] && { echo "$STAGE exists before this job staged: refusing"; exit 2; }
 $PY -m mrv.wan_scratch free --min_gb 150 || { echo "RESUME_CONTROL refused (unbilled): < 150 GB free on /disk/scratch"; exit 2; }   # C3
+# guard 23:30 M2: the LAST check before the bill: this job's own time limit must fit in what is left of the S1 cap (7.5 - ledger)
+$PY scripts/wan_s1_guards.py budget --job $J --ledger $LEDGER --out $O/budget.json \
+  || { echo "RESUME_CONTROL refused (unbilled): this job's time limit exceeds the S1 budget left (7.5 - ledger), see above"; exit 2; }
 export WAN_LEDGER_OUTER=1
 $PY -m mrv.wan_plan beat $LEDGER alloc_resume_control & BEAT=$!
 stop_beat() { kill -TERM $BEAT 2>/dev/null; wait $BEAT 2>/dev/null; }

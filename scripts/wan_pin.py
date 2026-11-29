@@ -8,7 +8,11 @@ Named sets (--set): the files the S1 gate's own refusals check (every file whose
   replay   : slurm/wan_det_resume.sh pin loop + scripts/wan_det_dryrun.py HELPERS
   control  : slurm/wan_resume_control.sh pin loop + scripts/wan_resume_dryrun.py HELPERS
   adjudicator: scripts/wan_resume_adjudicate2.py INPUTS (it refuses unless each is pinned)
-  s1gate   : the union of the three
+  s1gate   : the union of the three + the two price tools that set GO and --time for the billed replay / forks (guard 23:30 M4:
+             scripts/wan_replay_forecast.py, scripts/wan_fork_forecast.py) + the production submit (slurm/wan_s1_submit.sh, merged in
+             93238a9: its --jobs 1 / --no-requeue / countersign refusals are the gate's lock on a restart)
+  s2timing : slurm/wan_s2_timing.sh pin loop + scripts/wan_s2_dryrun.py HELPERS (guard 23:30 M3: the S2 job now refuses unless each
+             is pinned)
   python scripts/wan_pin.py --set s1gate            |   python scripts/wan_pin.py scripts/a.py scripts/b.py --block
 """
 import argparse, hashlib, importlib.util, os, re, sys
@@ -56,12 +60,17 @@ def shell_pin_loop(script):
     return files
 
 
+S1GATE_EXTRA = ("scripts/wan_replay_forecast.py", "scripts/wan_fork_forecast.py", "slurm/wan_s1_submit.sh")
+SETS = ("replay", "control", "adjudicator", "s1gate", "s2timing")
+
+
 def named(setname):
     sets = {}
     sets["replay"] = shell_pin_loop("slurm/wan_det_resume.sh") + list(_mod("scripts/wan_det_dryrun.py", "_dd").HELPERS)
     sets["control"] = shell_pin_loop("slurm/wan_resume_control.sh") + list(_mod("scripts/wan_resume_dryrun.py", "_rd").HELPERS)
     sets["adjudicator"] = list(_mod("scripts/wan_resume_adjudicate2.py", "_adj").INPUTS)
-    sets["s1gate"] = sets["replay"] + sets["control"] + sets["adjudicator"]
+    sets["s1gate"] = sets["replay"] + sets["control"] + sets["adjudicator"] + list(S1GATE_EXTRA)
+    sets["s2timing"] = shell_pin_loop("slurm/wan_s2_timing.sh") + list(_mod("scripts/wan_s2_dryrun.py", "_sd").HELPERS)
     out, seen = [], set()
     for f in sets[setname]:
         if f not in seen:
@@ -71,7 +80,7 @@ def named(setname):
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("files", nargs="*"); p.add_argument("--set", choices=("replay", "control", "adjudicator", "s1gate"), default=None)
+    p.add_argument("files", nargs="*"); p.add_argument("--set", choices=SETS, default=None)
     p.add_argument("--freeze", default=FREEZE); p.add_argument("--block", action="store_true", help="print only the ``` block to paste")
     a = p.parse_args(argv)
     os.chdir(ROOT)

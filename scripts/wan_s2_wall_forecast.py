@@ -24,7 +24,8 @@ elapsed + 1.15 x layout_s x measured / priced of the layouts already done <= 54 
                COUNTED work of the exits it actually drew (row counted_rollout_work; Fable 22:30: at 2 substeps the tiny row draws
                only 2 exits per rollout, +-9 %), else the expected work. Separate layout NOT rehearsed -> priced as the shared layout
                (same arithmetic, only memory differs) plus --copy_s for the two deep copies. A ':nb' configuration (batched
-               gradient-free rollouts) is priced as the plain one (an upper bound: batching only removes work).
+               gradient-free rollouts) is priced as the plain one (an upper bound: batching only removes work); so is a ':cf0'
+               configuration (guard 23:30 M5, --critic_fresh 0: re-used critic rollouts only remove work).
 Assumptions are printed and recorded (RHO 0.05 and MARGIN 1.15 both signed by Fable 22:30, E, copy_s, forecast_s, misc_s); any
 missing measurement -> exit 2 with the list of what is missing (no guess). Also printed (information only): the cumulative billed
 minutes of the whole list.
@@ -103,30 +104,32 @@ def layout_rows(t):
         for m, v in (c.get("modes") or {}).items():
             rows = v.get("rows") or []
             if rows and "oom" not in v and "error" not in v:
-                if m.endswith("_nb"):
-                    continue   # a batched-no-grad rehearsal row never prices the plan's method
+                if m.endswith(("_nb", "_cf0")):
+                    continue   # a batched-no-grad / critic_fresh-0 rehearsal row never prices the plan's method
                 out[m] = {"parts_s": rows[-1]["parts_s"], "settings": tiny_settings(t, c), "setup_s": v.get("setup_s"), "rep": rows[-1].get("rep"),
                           "counted": rows[-1].get("counted_rollout_work"), "exits_drawn": rows[-1].get("exits_drawn"),
                           "warmup_s": v.get("warmup_s") or 0.0, "config": c.get("name") or f"b{c.get('global_batch')}_lead{c.get('lead_in')}"}
     return out
 
 
-DEFAULT_CONFIGS = "16:2:shared,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate"
+DEFAULT_CONFIGS = "16:2:shared,16:2:shared:cf0,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate"
 
 
 def parse_configs(s):
-    """'16:2:shared,16:2:shared:nb' -> [(16, 2, 'shared', False), (16, 2, 'shared', True)]"""
+    """'16:2:shared,16:2:shared:nb,16:2:shared:cf0' -> [(16, 2, 'shared', False, False), (16, 2, 'shared', True, False),
+    (16, 2, 'shared', False, True)]"""
     out = []
     for item in [x.strip() for x in s.split(",") if x.strip()]:
         parts = item.split(":")
-        if len(parts) not in (3, 4) or (len(parts) == 4 and parts[3] != "nb"):
-            raise SystemExit(f"--configs item {item!r} is not global_batch:lead_in:roles[:nb]")
-        out.append((int(parts[0]), int(parts[1]), parts[2], len(parts) == 4))
+        if len(parts) not in (3, 4) or (len(parts) == 4 and parts[3] not in ("nb", "cf0")):
+            raise SystemExit(f"--configs item {item!r} is not global_batch:lead_in:roles[:nb|:cf0]")
+        opt = parts[3] if len(parts) == 4 else ""
+        out.append((int(parts[0]), int(parts[1]), parts[2], opt == "nb", opt == "cf0"))
     return out
 
 
-def ckey(gb, li, roles, nb):
-    return f"{gb}:{li}:{roles}" + (":nb" if nb else "")
+def ckey(gb, li, roles, nb, cf0=False):
+    return f"{gb}:{li}:{roles}" + (":nb" if nb else "") + (":cf0" if cf0 else "")
 
 
 def forecast(reh, configs, real, reps, warm, cap_min, rho=RHO, margin=MARGIN, copy_s=60.0, forecast_s=15.0, misc_s=60.0,
@@ -150,7 +153,9 @@ def forecast(reh, configs, real, reps, warm, cap_min, rho=RHO, margin=MARGIN, co
     load_s = ld["import_s"] + ld["build_s"]
     sep_rehearsed = "separate" in rows
     lines, cum, items = [], 0.0, []
-    for gb, li, roles, nb in configs:
+    for cfg in configs:   # 4-tuples (gb, li, roles, nb) or 5-tuples (+ cf0)
+        gb, li, roles, nb = cfg[:4]
+        cf0 = bool(cfg[4]) if len(cfg) > 4 else False
         cfg_s = 0.0
         for m in (["shared", "separate"] if roles == "both" else [roles]):
             src = rows[m] if m in rows else rows["shared"]
@@ -163,13 +168,14 @@ def forecast(reh, configs, real, reps, warm, cap_min, rho=RHO, margin=MARGIN, co
             wup = warm_windows * cyc / max(1, acc) + (src.get("warmup_s") or 0.0)
             lay_s = (warm + reps) * cyc + wup + setup
             cfg_s += lay_s
-            items.append({"config": ckey(gb, li, roles, nb), "layout": m, "cycle_real_s": round(cyc, 1), "cycles": warm + reps, "setup_s": round(setup, 1),
+            items.append({"config": ckey(gb, li, roles, nb, cf0), "layout": m, "cycle_real_s": round(cyc, 1), "cycles": warm + reps, "setup_s": round(setup, 1),
                           "warmup_s": round(wup, 1), "layout_s": round(lay_s, 1), "parts_real_s": br,
-                          "priced_from": (m if m in rows else "shared (separate NOT rehearsed)") + (" (batched no-grad priced as the plain method: upper bound)" if nb else ""),
+                          "priced_from": (m if m in rows else "shared (separate NOT rehearsed)") + (" (batched no-grad priced as the plain method: upper bound)" if nb else "")
+                                         + (" (critic_fresh 0 priced as the plain method: upper bound)" if cf0 else ""),
                           "work_basis": "counted exits" if src.get("counted") else "expected exits",
                           "rehearsal_row": {"config": src["config"], "rep": src["rep"], "exits_drawn": src.get("exits_drawn")}})
         cum += cfg_s
-        lines.append({"config": ckey(gb, li, roles, nb), "config_s": round(cfg_s, 1),
+        lines.append({"config": ckey(gb, li, roles, nb, cf0), "config_s": round(cfg_s, 1),
                       "cum_billed_min": round(margin * (stage_s + load_s + cum + forecast_s + misc_s) / 60, 1)})
     first_s = lines[0]["config_s"] if lines else 0.0
     raw = stage_s + load_s + first_s + forecast_s + misc_s

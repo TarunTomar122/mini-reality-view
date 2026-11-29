@@ -1,16 +1,19 @@
 """CPU test record for slice jobs (Neon 21:30 S1, Fable 21:30 (a)4: the CPU suite runs in its OWN CPU job, never inside a slice
 allocation's --time). NEW file.
-  make  (slurm/wan_cpu_tests.sh, CPU only, CUDA_VISIBLE_DEVICES empty): runs scripts/wan_tests.py and scripts/wan_tests_r2.py and
+  make  (slurm/wan_cpu_tests.sh, CPU only, CUDA_VISIBLE_DEVICES empty): runs scripts/wan_tests.py, scripts/wan_tests_r2.py and (Neon
+        22:30 M3 / guard 23:30: the S2 timing gate trusts this record, and mrv/wan_causal.py's own checks were in no record)
+        scripts/wan_causal_tests.py, and
         writes runs/tests/<key>.json, key = sha256 over the sha256 of every BOUND file (the two suites, this file, the CPU job
         script, the S2 timing job and its helpers, every mrv/*.py). ok only if both suites exit 0 AND torch was importable (so
-        the torch-dependent checks ran instead of skipping: a laptop record never opens the gate).
+        the torch-dependent checks ran instead of skipping: a laptop record never opens the gate). ok needs ALL THREE suites.
   check (the slice job, before its heartbeat): a record for the CURRENT key exists, is ok, ran with torch, and is at most
         --max_age_h old; else exit 2 (refuse unbilled).
   python scripts/wan_test_record.py make      |      python scripts/wan_test_record.py check
 """
 import argparse, glob, hashlib, json, os, socket, subprocess, sys, time
 
-SUITES = ("scripts/wan_tests.py", "scripts/wan_tests_r2.py")
+SUITES = ("scripts/wan_tests.py", "scripts/wan_tests_r2.py", "scripts/wan_causal_tests.py")
+SUMMARY = {"scripts/wan_tests.py": "WAN_TESTS", "scripts/wan_tests_r2.py": "WAN_TESTS", "scripts/wan_causal_tests.py": "WAN_CAUSAL_TESTS"}
 BOUND_FIXED = SUITES + ("scripts/wan_test_record.py", "slurm/wan_cpu_tests.sh", "slurm/wan_s2_timing.sh", "scripts/wan_s2_step_timing.py",
                         "scripts/wan_s2_forecast.py", "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py")
 
@@ -50,7 +53,7 @@ def make(out_dir="runs/tests", py=sys.executable):
         t0 = time.time()
         r = subprocess.run([py, s], capture_output=True, text=True, env=env)
         out = r.stdout + r.stderr
-        suites[s] = {"rc": r.returncode, "fails_line": fails_line(out, "WAN_TESTS"), "skips": sum(1 for l in out.splitlines() if l.startswith("SKIP")),
+        suites[s] = {"rc": r.returncode, "fails_line": fails_line(out, SUMMARY.get(s, "WAN_TESTS")), "skips": sum(1 for l in out.splitlines() if l.startswith("SKIP")),
                      "failed_checks": [l for l in out.splitlines() if l.startswith("FAIL ")][:50], "wall_s": round(time.time() - t0, 1)}
         print(f"WAN_TEST_RECORD {s}: rc {r.returncode} {suites[s]['fails_line']} ({suites[s]['skips']} skipped, {suites[s]['wall_s']} s)", flush=True)
     tv = subprocess.run([py, "-c", "import torch; print(torch.__version__)"], capture_output=True, text=True, env=env)
@@ -73,6 +76,9 @@ def check(out_dir="runs/tests", max_age_h=24.0, root=".", now=None):
     r = json.load(open(p))
     if r.get("files") != file_shas(root):
         return False, f"CPU test record {p} lists other file hashes"
+    missing = [s for s in SUITES if s not in (r.get("suites") or {})]
+    if missing:
+        return False, f"CPU test record {p} did not run {missing}"
     if not r.get("ok"):
         return False, f"CPU test record {p} did not pass: {[(k, v.get('fails_line')) for k, v in (r.get('suites') or {}).items()]}"
     if not r.get("torch"):

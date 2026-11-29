@@ -34,14 +34,22 @@ Billed = everything after the outer heartbeat starts (the CPU test suite runs BE
                   run's restore PASS step wall_s when the same record shows the restore built from the staged folder;
                   --restore_s: min / median / max
 GO only if typical <= 1.0 (Astra's hard cap) AND worst <= 7.5 - ledger (mrv.wan_plan.Ledger over runs/wan_s1_ledger.jsonl, blank lines
-skipped). --time suggestion = 1.15 x worst + the test suite + 10 min, never above 1:40. Any component with no measurement -> NO-GO.
+skipped) AND the printed time limit <= 7.5 - ledger (Fable 23:30 blocker 2 / guard M2: the job itself refuses unbilled when its limit
+exceeds what is left, scripts/wan_s1_guards.py budget, so a GO here is a job that will start). Any component with no measurement -> NO-GO.
+Time limit (Fable 23:30 blocker 2: the old 1:40 cap would kill a worst-case replay, void, ~1.6 slice-h lost) = the WORST billed case
+(already x1.15) + 1.15 x everything the job runs inside its allocation before the heartbeat (the CPU suite --tests_s, default 1,022 s =
+the slowest measured tonight; pin loop / dry-run check / memcheck / sweep / free / budget check --pre_s) + 10 min, rounded up to the
+minute; never capped.
+Traceable (guard 23:30 W1): the record and the printout carry priced_at_utc and priced_from (every file that contributed a number,
+with its mtime and sha256 prefix), so a quoted price names the moment and the records it came from.
 Exit 0 GO, 1 NO-GO, 3 NO-GO (cannot forecast).
   python scripts/wan_replay_forecast.py      (defaults read the cluster paths of 28 Nov; see --help)
 """
-import argparse, glob, json, math, os, re, statistics, sys
+import argparse, glob, hashlib, json, math, os, re, statistics, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MARGIN, HARD_CAP_H, LEDGER_CAP_H, MAX_TIME_MIN = 1.15, 1.0, 7.5, 100
+MARGIN, HARD_CAP_H, LEDGER_CAP_H = 1.15, 1.0, 7.5
+PAD_MIN = 10                                # flat pad on the time limit (minutes), on top of the margins
 UPDATES = 2 + 16 + 8 + 8
 PROCESSES = 4
 FIRSTS = PROCESSES                         # each process's first update is inside its start-up (process_to_first_update_s)
@@ -200,8 +208,23 @@ def ledger_hours(path):
     return sum(WP.Ledger.charge_h(j) for j in WP.Ledger.read(path).values())
 
 
+def file_ref(path):
+    """-> {path, mtime_utc, sha16} of one input file (W1: a price names the exact records it came from)"""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for b in iter(lambda: fh.read(1 << 24), b""):
+                h.update(b)
+        return {"path": path, "mtime_utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(os.path.getmtime(path))), "sha16": h.hexdigest()[:16]}
+    except OSError as e:
+        return {"path": path, "error": type(e).__name__}
+
+
 def gather(a):
-    """-> measured samples + their sources (every number traceable to a file or an explicit flag)"""
+    """-> measured samples + their sources (every number traceable to a file or an explicit flag); src["priced_from"] lists every
+    file that contributed a number"""
+    used = []
+    use = lambda p_: used.append(p_) if p_ not in used else None
     src = {"rates": [], "rates_wan_only_not_used": [], "starts": [], "updates": [], "saves": [], "restores": [], "excluded": [], "saves_searched": []}
     rates, starts, upd, rst, saves, wan_rates = [], [], [], [], [], []
     for f in a.rate_records:
@@ -211,7 +234,7 @@ def gather(a):
                 if j.get("wan_only") is True or (isinstance(j.get("total_bytes"), (int, float)) and j["total_bytes"] < 20e9):
                     wan_rates.append(j["mb_s"]); src["rates_wan_only_not_used"].append(f"{p}: {j['mb_s']} (Wan-only stage, kept apart)")
                 else:
-                    rates.append(j["mb_s"]); src["rates"].append(f"{p}: {j['mb_s']} (full set)")
+                    rates.append(j["mb_s"]); src["rates"].append(f"{p}: {j['mb_s']} (full set)"); use(p)
     for r in a.rate_mb_s:
         if r > 0:
             rates.append(r); src["rates"].append(f"--rate_mb_s {r}")
@@ -221,26 +244,27 @@ def gather(a):
             su = j.get("startup") or {}
             v = start_beyond_stage(su)
             if v is not None:
-                starts.append(v); src["starts"].append(f"{p}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v}")
+                starts.append(v); src["starts"].append(f"{p}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v}"); use(p)
             w = (j.get("production_loop") or {}).get("wall_s")
             if isinstance(w, (int, float)):
-                upd.append(w); src["updates"].append(f"{p}: production_loop.wall_s {w}")
+                upd.append(w); src["updates"].append(f"{p}: production_loop.wall_s {w}"); use(p)
             if isinstance(j.get("save_s"), (int, float)) and j["save_s"] > 0:
-                saves.append(float(j["save_s"])); src["saves"].append(f"{p}: save_s {j['save_s']} (one full checkpoint save, timed directly)")
+                saves.append(float(j["save_s"])); src["saves"].append(f"{p}: save_s {j['save_s']} (one full checkpoint save, timed directly)"); use(p)
     for pat in a.runs:
         for d in sorted(glob.glob(pat)):
+            lj = os.path.join(d, "log.jsonl")
             for su in startups_of_run(d):
                 v = start_beyond_stage(su)
                 if v is not None:
-                    starts.append(v); src["starts"].append(f"{d}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v} (cold {su.get('stage_cold')})")
+                    starts.append(v); src["starts"].append(f"{d}: {su.get('process_to_first_update_s')} - stage {su.get('stage_in_s')} = {v} (cold {su.get('stage_cold')})"); use(lj)
             typ, extra, how = update_stats(d)
             if typ is not None:
-                upd.append(typ); src["updates"].append(f"{d}: typical e2e_s {typ} ({how})")
+                upd.append(typ); src["updates"].append(f"{d}: typical e2e_s {typ} ({how})"); use(lj)
             kx, khow = known_save_stats(d, a.save_every)
             if kx is not None:
-                saves.append(kx); src["saves"].append(f"{d}: save extra {round(kx, 2)} s at the trainer's save points ({khow})")
+                saves.append(kx); src["saves"].append(f"{d}: save extra {round(kx, 2)} s at the trainer's save points ({khow})"); use(lj)
             elif extra is not None:
-                saves.append(extra); src["saves"].append(f"{d}: save spike extra {round(extra, 2)} s")
+                saves.append(extra); src["saves"].append(f"{d}: save spike extra {round(extra, 2)} s"); use(lj)
             else:
                 src["saves_searched"].append(f"{d}: no save measurable ({khow}; {how})")
     for s in a.start_s:
@@ -253,13 +277,16 @@ def gather(a):
         fb, fhow = ckpt_size_fallback(a.runs, wr)
         if fb is not None:
             saves.append(fb); src["saves"].append(fhow); saves_basis = "fallback_ckpt_size"
+            fbm = re.search(r"largest checkpoint (\S+) ", fhow)
+            if fbm:
+                use(fbm.group(1))
         else:
             src["saves_searched"].append(f"fallback: {fhow}")
     for lg in a.job_logs:
         for p in glob.glob(lg):
             v = log_phase_seconds(p, "restore", require_staged=True)
             if v is not None:
-                rst.append(v); src["restores"].append(f"{p}: restore {v} s (staged folder)")
+                rst.append(v); src["restores"].append(f"{p}: restore {v} s (staged folder)"); use(p)
             elif log_phase_seconds(p, "restore") is not None:
                 src["excluded"].append(f"{p}: restore phase without a staged-folder source (not the billed path)")
     for pat in a.dryrun_records:
@@ -272,21 +299,21 @@ def gather(a):
             for s_ in j.get("steps") or []:
                 if str(s_.get("name", "")).startswith("restore PASS") and isinstance(s_.get("wall_s"), (int, float)):
                     if staged:
-                        rst.append(s_["wall_s"]); src["restores"].append(f"{p}: {s_['name'][:40]} {s_['wall_s']} s (staged folder)")
+                        rst.append(s_["wall_s"]); src["restores"].append(f"{p}: {s_['name'][:40]} {s_['wall_s']} s (staged folder)"); use(p)
                     else:
                         src["excluded"].append(f"{p}: restore PASS step without a staged-folder source")
     for pat in a.restore_logs:
         for p in sorted(glob.glob(pat)):
             v = restore_log_seconds(p)
             if v is not None:
-                rst.append(v); src["restores"].append(f"{p}: start -> end around a RESTORE_CHECK that ran from the staged folder = {v} s")
+                rst.append(v); src["restores"].append(f"{p}: start -> end around a RESTORE_CHECK that ran from the staged folder = {v} s"); use(p)
             else:
                 src["excluded"].append(f"{p}: not a staged-folder restore that ran (e.g. a Lustre / HF-cache load)")
     for pat in a.restore_records:
         for p in sorted(glob.glob(pat)):
             v = restore_record_seconds(p)
             if v is not None:
-                rst.append(v); src["restores"].append(f"{p}: {v} s (staged folder)")
+                rst.append(v); src["restores"].append(f"{p}: {v} s (staged folder)"); use(p)
     for s in a.restore_s:
         rst.append(s); src["restores"].append(f"--restore_s {s}")
     stage_bytes = a.stage_gb * 1e9 if a.stage_gb else None
@@ -294,11 +321,12 @@ def gather(a):
         from mrv import wan_stage as WS
         man, _ = WS.load_manifest(a.manifest)
         stage_bytes = WS.staged_bytes(man, sorted((man.get("split") or {}).get("train") or []), man["roots"], bool(man.get("use_tokens", True)), True)
-        src["stage_bytes"] = f"{a.manifest}: 144 train drives + Wan (no dev) = {stage_bytes / 1e9:.2f} GB"
+        src["stage_bytes"] = f"{a.manifest}: 144 train drives + Wan (no dev) = {stage_bytes / 1e9:.2f} GB"; use(a.manifest)
     elif stage_bytes:
         src["stage_bytes"] = f"--stage_gb {a.stage_gb}"
+    src["priced_from"] = [file_ref(p_) for p_ in used]
     return {"rates": rates, "starts": starts, "updates": upd, "saves": saves, "restores": rst, "stage_bytes": stage_bytes, "misc_s": a.misc_s,
-            "tests_s": a.tests_s, "wan_rates": wan_rates, "saves_basis": saves_basis}, src
+            "tests_s": a.tests_s, "pre_s": getattr(a, "pre_s", 0.0), "wan_rates": wan_rates, "saves_basis": saves_basis}, src
 
 
 def forecast(m, ledger_h, margin=MARGIN):
@@ -318,16 +346,27 @@ def forecast(m, ledger_h, margin=MARGIN):
                   "parts_s": {k: round(v, 1) for k, v in parts.items()},
                   "inputs": {"rate_mb_s": rate[c], "start_s": start[c], "update_s": upd[c], "save_s": round(sav[c], 2), "restore_s": rst[c]}}
     left = LEDGER_CAP_H - ledger_h
-    go = out["typical"]["slice_h"] <= HARD_CAP_H and out["worst"]["slice_h"] <= left
-    tmin = min(MAX_TIME_MIN, math.ceil(out["worst"]["slice_h"] * 60 + m["tests_s"] / 60 + 10))
+    tl = time_limit_min(out["worst"]["slice_h"], m.get("tests_s") or 0.0, m.get("pre_s") or 0.0, margin)
+    go = out["typical"]["slice_h"] <= HARD_CAP_H and out["worst"]["slice_h"] <= left and tl["minutes"] / 60 <= left + 1e-9
     why = []
     if out["typical"]["slice_h"] > HARD_CAP_H:
         why.append(f"typical {out['typical']['slice_h']} > Astra's hard cap {HARD_CAP_H}")
     if out["worst"]["slice_h"] > left:
         why.append(f"worst {out['worst']['slice_h']} > {LEDGER_CAP_H} - ledger {ledger_h:.4f} = {left:.4f}")
+    if tl["minutes"] / 60 > left + 1e-9:
+        why.append(f"time limit {tl['text']} ({tl['minutes'] / 60:.3f} h) > {LEDGER_CAP_H} - ledger {ledger_h:.4f} = {left:.4f} h left: the job would refuse "
+                   f"itself unbilled (scripts/wan_s1_guards.py budget)")
     return {"decision": "GO" if go else "NO-GO", "saves_basis": m.get("saves_basis"), **{c: out[c] for c in out}, "ledger_h": round(ledger_h, 4), "left_h": round(left, 4),
-            "time_limit": f"{tmin // 60}:{tmin % 60:02d}:00", "time_limit_capped": tmin == MAX_TIME_MIN, "why": why or ["typical <= 1.0 and worst fits"],
-            "exit": 0 if go else 1}
+            "time_limit": tl["text"], "time_limit_min": tl["minutes"], "time_limit_parts_min": tl["parts_min"], "time_limit_capped": False,
+            "why": why or ["typical <= 1.0, worst fits, time limit fits"], "exit": 0 if go else 1}
+
+
+def time_limit_min(worst_slice_h, tests_s, pre_s, margin=MARGIN, pad_min=PAD_MIN):
+    """Fable 23:30 blocker 2: the worst billed case (already x margin) + margin x the unbilled work inside the allocation (CPU suite +
+    pre-heartbeat checks) + a flat pad, rounded up to the minute, NEVER capped. -> {minutes, text, parts_min}"""
+    parts = {"worst_billed_min": worst_slice_h * 60, "unbilled_in_allocation_min": margin * (tests_s + pre_s) / 60, "pad_min": pad_min}
+    mins = int(math.ceil(sum(parts.values()) - 1e-9))
+    return {"minutes": mins, "text": f"{mins // 60}:{mins % 60:02d}:00", "parts_min": {k: round(v, 1) for k, v in parts.items()}}
 
 
 def main(argv=None):
@@ -349,27 +388,38 @@ def main(argv=None):
     p.add_argument("--restore_s", nargs="*", type=float, default=[])
     p.add_argument("--manifest", default="data/wan_manifest_v1.json"); p.add_argument("--stage_gb", type=float, default=0.0)
     p.add_argument("--misc_s", type=float, default=120.0, help="memcheck, sweep, free check, two copy checks, final hashes (assumed)")
-    p.add_argument("--tests_s", type=float, default=900.0, help="the in-job CPU suite: outside the bill, inside --time")
+    p.add_argument("--tests_s", type=float, default=1022.0, help="the in-job CPU suite: outside the bill, inside --time (default: slowest measured, 3757904)")
+    p.add_argument("--pre_s", type=float, default=180.0, help="pre-heartbeat checks inside --time: pin loop, dry-run check, memcheck, sweep, free, budget (assumed)")
     p.add_argument("--ledger", default="runs/wan_s1_ledger.jsonl"); p.add_argument("--ledger_h", type=float, default=None)
     p.add_argument("--out", default="runs/wan_replay_forecast.json")
     a = p.parse_args(argv)
+    priced_at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
     m, src = gather(a)
     lh = a.ledger_h if a.ledger_h is not None else ledger_hours(a.ledger)
+    if a.ledger_h is None:
+        src["priced_from"].append({**file_ref(a.ledger), "role": f"S1 ledger = {lh:.4f} slice-h"})
     rec = forecast(m, lh)
-    rec.update(sources=src, samples={k: m[k] for k in ("rates", "starts", "updates", "saves", "restores", "wan_rates")}, stage_gb=round((m["stage_bytes"] or 0) / 1e9, 2),
+    rec.update(priced_at_utc=priced_at, priced_from=src["priced_from"], sources=src, samples={k: m[k] for k in ("rates", "starts", "updates", "saves", "restores", "wan_rates")}, stage_gb=round((m["stage_bytes"] or 0) / 1e9, 2),
                ledger_source="--ledger_h" if a.ledger_h is not None else a.ledger)
     if a.out:
         os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
         json.dump(rec, open(a.out, "w"), indent=1, default=str)
+    print(f"REPLAY_FORECAST priced_at {priced_at} UTC from {len(src['priced_from'])} records (guard W1: quote the price with this moment and list)")
+    for r_ in src["priced_from"]:
+        print(f"REPLAY_FORECAST record {r_.get('path')} mtime {r_.get('mtime_utc', '?')} UTC sha256 {r_.get('sha16', r_.get('error'))}"
+              + (f" ({r_['role']})" if r_.get("role") else ""))
     print(f"REPLAY_FORECAST inputs: {UPDATES} updates = {FIRSTS} first (in start-ups) + {REGULAR} regular; {SAVES} saves; margin {MARGIN}")
     for k, v in src.items():
+        if k == "priced_from":
+            continue
         for line in (v if isinstance(v, list) else [v]):
             print(f"REPLAY_FORECAST input [{k}] {line}")
     if "best" in rec:
         print(f"REPLAY_FORECAST raw (no margin) best {rec['best']['raw_h']} / typical {rec['typical']['raw_h']} / worst {rec['worst']['raw_h']} slice-h; "
               f"inputs typical {rec['typical']['inputs']}")
         print(f"REPLAY_FORECAST {rec['decision']} best {rec['best']['slice_h']} / typical {rec['typical']['slice_h']} / worst {rec['worst']['slice_h']} slice-h "
-              f"(ledger {rec['ledger_h']}, left {rec['left_h']}; --time {rec['time_limit']}) {'; '.join(rec['why'])}")
+              f"(ledger {rec['ledger_h']}, left {rec['left_h']}; --time {rec['time_limit']} = {rec['time_limit_parts_min']} min) {'; '.join(rec['why'])} "
+              f"[priced_at {priced_at} UTC]")
     else:
         print("REPLAY_FORECAST", rec["decision"], rec["why"])
     if rec["exit"] == 3:   # never silent: say exactly what is missing and where it was looked for

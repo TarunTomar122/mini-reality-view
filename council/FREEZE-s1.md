@@ -37,3 +37,37 @@ fa6af9ae37619e796916cf641dcc4fda86675729aaed39a410024629cbe07fde  scripts/wan_ga
 8b40a20895c313eea4f5c69d19b4d340d17fdad207f51b96e7ccbcdc32540eca  scripts/wan_resume_summary.py
 926a0672afd2939c6ff6253f49de58110945d8f58a1c0edb59ec11dcdae9746f  scripts/wan_resume_control_verdict.py
 ```
+
+## Pinned 2026-11-29 02:22 UTC: S1 gate set (minus the adjudicator) + S2 timing set
+On the guard stand-in's verdict (claude-opus-5-5: council/review-20261128-2330-guard.md, review-20261129-0030-guard.md, review-20261129-0130-guard.md) and Fable 00:30 / 01:30 (pin c0e16da). Re-present to Neon when its quota returns. Rehearsal records ok on these shas: replay runs/dryrun/185495f0….json (3758128), control runs/dryrun/adcf36f7….json (3758129), S2 runs/dryrun/fc8ede72….json (3758130); CPU test record runs/tests/ce178de8….json (3758127). NOT pinned: scripts/wan_resume_adjudicate2.py (Astra checks it herself, incl. --scope job1). council/S1-caps.md is not created (Astra signs it; its pin line is what gives it authority). Revoking a pin = deleting its line.
+```
+1295d1127976b61884a85847ca004d23dc383683484397056993d6e1df04c4ee  scripts/wan_det_compare.py
+185495f035576301404b0b3612c24e49969baa9ae76af52999c670b25872c847  slurm/wan_det_resume.sh
+2f9c6134bd12c7ce67a3e53d199a87b284d1de6e3476b33a65da9bbe3d3a8a6d  scripts/wan_tests_r2.py
+3e8852902bb1783e1382bfc93b8d7e04f7d42105ae51d8b4781e7aa95dccfa95  mrv/wan_causal.py
+4b5463622bac678da89dca511af2d0b9d5309c883e15c063c8307617fbe3da8f  scripts/wan_resume_reuse_check.py
+4e5f43803b301f91244f3a141019cbe573372ab437968524676120763be40cf6  mrv/wan_s2data.py
+5578a820968dce5ac3e074b4b6fc5ccf51442091ad7789ded50a3687c7a768da  scripts/wan_replay_forecast.py
+5a160b3c77a954e1ed4e7f34f7ebefc28b692fdd22a8ea5660aa05685f5dbc48  scripts/wan_det_smoke_model.py
+5f4ff64e391ec191a15cfb1bb7f5b3fd3df8077be9fe2a627f83fe09d69e472f  scripts/wan_restore_check2.py
+62f017f0465e0f405c91dc24443a92c36f9f83162ea991820bc940225b820f58  scripts/wan_s2_wall_forecast.py
+63f8849a11969ddbfefc26319dc1795cdbea4b6a4a4308a322d7294f3814a0c9  scripts/wan_tests.py
+8536a20f2bcaac83f7ce04b4be66a15b0ebedcb0cbf74fb3149a999ed6cd66a5  scripts/wan_test_record.py
+8872809862bd95b3e86f61f154059918eb60fbb0b66613648f40721149624df5  slurm/wan_cpu_tests.sh
+90fc8ecf477091f67b0074e3192be087d93f86e4b4c3080062ae0c467ce9fd4b  scripts/wan_s2_step_timing.py
+99157c9b8089176153ad44042e01d73b88c261e4824a5fbbb4590ecfae9bda94  scripts/wan_resume_control_verdict2.py
+a0c2a205a20c906ed8cb64a9deca1cf28dc2602510c0ef56c3f815250b7ec5d1  scripts/wan_det_dryrun.py
+a124869c1589dd9465f603c429fef5103fc2b87d3e1db38ecc2adcef3add8ce3  scripts/wan_det_launch.py
+a84e2de81a344d5eabc05c0dead0f1372da366e55ff2f564a540ce688eb35556  slurm/wan_s1_submit.sh
+a9dee87f3b24502fee6207c4b70e686188372ba0f9def8f81fad25c8009f1bad  scripts/wan_s2_forecast.py
+ad5ca4f5bb5b96cb06eee8b1e8bb53629407e43e28721f2f45b5805526e1beaf  scripts/wan_s1_guards.py
+adcf36f748e63469abe562f1fdb7bfc60f5f0c52b2129d974a398d847a61d553  slurm/wan_resume_control.sh
+b217523c5dea3a853725f2cdb52d7012b20c09f68ec8985ca13ff62fa91a9325  scripts/wan_resume_dryrun.py
+b67a58e2f9dc12549e2be47f2763b5f1cdf244282f60ab8bd844c0729c86816d  scripts/wan_fork_copy.py
+b8ea5c48f8191e90a8aca3349b128ea1c22992ebe95acc6775b4ad5b3ef36a02  scripts/wan_fork_forecast.py
+bf4beb3307447adab32298fc997f327e79c13108bf7912687d3323462c2138ba  scripts/wan_s2_dryrun.py
+dddea126b07a6f2e19fd48299c9c87a9b1ea341c64a82cdd1fb0a034862cb6a3  mrv/wan_scratch.py
+e162ec880ef26b7d63fe6ddd364b67557e1c3ed94370ea475b40ece689330dfd  mrv/wan_hw.py
+eb7fa2388f21367b2d5ee2776f81c8c1d4f8c7d82550de4ffcfb9ddcec8892d4  mrv/wan_dmd.py
+fc8ede72b62113f0003c756dbd9ae4a5e27a6b41d834ecbe851dcbef839ef47e  slurm/wan_s2_timing.sh
+```

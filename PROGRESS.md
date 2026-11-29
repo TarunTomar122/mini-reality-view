@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 16:30 UTC — hourly review started; matched cold CPU preflight
+- S1 reached 13,100 and S2 completed 61 distillation updates. In 3758913 the teacher and warm renders finished for both seeds of 0468; the 50-update EMA renders and scores were pending at the check.
+- Existing window-0 attention on a tiny CPU Wan model preserves the absolute plane index and commit count. First-plane velocities were identical to window 4. Changing only past latents left all four denoiser velocities unchanged at plane 5 with window 0 and changed them with window 4 (maximum absolute difference 0.296).
+- Astra is reviewing the matched-cold diagnostic and the RGB reference reader. The complete render/codec/scorer path still needs validation. Fable paused and Neon quota-limited. Keep the agreed pass bars.
+
 ## 2026-11-29 16:20 UTC — both native teacher checkpoints scored; early student evaluation started
 - Job 3758859 completed the native 4k control on scene-0468. Same 30-step solver, same windows and two seeds, 184 accepted and 40 placement frames per seed. Car F1 4k→10k: 0.043→0.187 and 0.073→0.194. Ghosts/accepted frame 5.37→2.91 and 5.68→2.73. Signed A F1 0.822/0.810. The 10k teacher puts the close left car nearer its reference position at frame 50. Seed 1 still generates a pile of cars at frame 100. Verified input digests and matched windows and flags.
 - S1 preview 3758855 finished from checkpoint 12,000. At matched tick 124 on 0285 the right barrier row is gone and only a faint left row survives. At tick 103 on 0396 the centreline is clearer and the two right-side reference cars are still missing. At tick 66 on 0234 the near-left car is still missing. Three inspected frames, no panel verdict. S1 reached 12,800.

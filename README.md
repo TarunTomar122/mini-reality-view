@@ -21,7 +21,7 @@ every frame on its own, with no memory, so cars can shift a little between frame
 | 4 | Real photos in, clean game-style chase view out (single-frame model "A") | **done: our best model** |
 | 5 | Smooth video with a one-frame memory on top of A | closed: smoother, but drift and car mistakes grew |
 | 6 | Live video by bolting small time layers onto the frozen image model | closed: see below |
-| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **training paused after whole-drive replays showed missing cars and unstable motion** |
+| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **video training paused while we test a camera adapter on still frames** |
 
 **Now (29 Nov):** we stopped trying to turn an image model into a video model and switched to **Wan 2.1 (1.3B)**, an
 open video model (Apache-2.0) that has already learned motion from millions of videos ([PLAN-video](council/PLAN-video.md)).
@@ -42,6 +42,8 @@ On a second unseen drive, the warm-up student scored **0.086 and 0.000 car F1** 
 With the same 30-step sampler on the first drive, the 10,000-update teacher improved car F1 to **0.059 and 0.234**. Model A scored **0.271 and 0.281**. On the second drive, the newer teacher draws the close left car in the sampled frames and scores **0.187 and 0.194** across the drive, below Model A’s **0.822 and 0.810**. [Same frames at 10,000 updates](docs/figs/wan_teacher10k_placement.jpg) We ran the 4,000-update teacher with the same solver on the second drive and scored **0.043 and 0.073**. Both seeds improve by 10,000, with many traffic errors still visible. [Matched checkpoints on the second drive](docs/figs/wan_teacher_4k_10k_scene0468.jpg)
 
 The **12,000-update preview** is mixed. The centreline looks clearer in one scene. The right construction barriers disappear in another, and the close left car at the junction is still missing. [Matched preview frames](docs/figs/wan_s1_10k_12k.jpg) · [Watch the 12k preview](docs/videos/wan_s1_preview_u12000.mp4)
+
+At **14,086 updates**, the teacher scored **0.144 / 0.224** on scene 0043 and **0.317 / 0.212** on scene 0468, using the same frames and seeds as the 10k check. It still trails Model A on both drives. On 0468 seed 0, unmatched car detections fell from **2.91 to 2.09 per accepted frame**. They rose on the other three replays. The still-frame test starts from this checkpoint and uses A’s camera features and viewing rays. [Game reference beside both teacher checkpoints](docs/figs/wan_teacher_10k_14086.jpg)
 
 After **50 distillation updates**, the four-step student still misses the close left car at frame 50 on both seeds. At frame 155 both runs show heavy image corruption. On that drive, car F1 went from **0.086 to 0.050** on the first seed and stayed at **0.000** on the second. Road overlap fell on both seeds. This is an early check on one drive. [Warm-up and 50-update student side by side](docs/figs/wan_s2_ema50_scene0468.jpg)
 

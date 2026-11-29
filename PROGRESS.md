@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 18:23 UTC — pinned teacher scored and the still run saved 500
+- Baseline job 3759236 completed. Against the 10k teacher with the same 30-step sampler, windows, and accepted placement ticks, car F1 went from 0.059 / 0.234 to 0.144 / 0.224 on dev scene 0043, and from 0.187 / 0.194 to 0.317 / 0.212 on 0468. A@20k scored 0.271 / 0.281 and 0.822 / 0.810 respectively. Unmatched detections per accepted frame changed from 1.56 / 1.68 to 1.89 / 2.17 on 0043, and from 2.91 / 2.73 to 2.09 / 3.03 on 0468.
+- Verified scorer identity and the 0468 seed-0 RGB hash against the metrics. Inspected matched ticks 50, 100 and 155. The 14,086 model still adds a white car at 50 and 155. The 20-second comparison uses fixed cameras and noise. Local files are in `pulled/wan_still_nov29/baseline`. This is a two-drive diagnostic.
+- H200 job 3759258 saved its 500 checkpoint and reached 540 at 1.33 s per update, with 8.88 GB peak allocated. Evaluation 3759263 is queued for 1,000 on identical accepted placement frames for the still fork, the teacher, and A@20k. The training cache warm-up step timed out and the trainer continued normally.
+
 ## 2026-11-29 17:57 UTC — camera accuracy run started
 - Overnight work is approved through 08:00 London time on 30 Nov. The 30-minute check starts at 18:21. The previous teacher and student runs and hourly review remain paused.
 - The pinned teacher is the 14,086-update checkpoint, SHA-256 `68ce25c46de0f4a8078a6ab3c2778d54be685d7ca5b20d3e3f784e3fabc60bb0`. Native 30-step baseline job 3759236 is running on a 2080 Ti on dev scenes 0043 and 0468, seeds 0 and 1.

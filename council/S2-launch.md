@@ -55,10 +55,12 @@ sbatch -J s2prev-u1250 slurm/wan_s2_preview.sh runs/previews/wan_s2/ckpt_1250.pt
 Each dev drive (unseen) is one continuous causal rollout: 8 s = 20 planes, which is 4× a training window. It runs with the
 4-plane cache and 4 steps per plane and never restarts, so a seam or drift between blocks is visible. Frames show real
 cameras | answer key | model. The same script also takes an S1 checkpoint and runs the teacher causally, as a baseline.
+It primes the decoder with preceding answer-key latents for the mid-stream clip.
 CPU self-test: `python scripts/wan_s2_preview.py --selftest`.
+
+For whole-drive own-history RGB and the signed scorer, see [S2-rollout.md](S2-rollout.md).
 
 ## Not built here
 - The 4-vs-30-step decider measurement itself (teacher 4-step vs 30-step car F1 on the six dev drives, signed scorer).
   The trainer only reads its record (`--decider`).
 - Warm start A (ODE endpoints). If the decider says A, the trainer refuses to run B and says so.
-- Whole-drive own-history panels with the signed metrics. Previews are not verdicts.

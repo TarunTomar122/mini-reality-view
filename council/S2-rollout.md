@@ -1,0 +1,50 @@
+# S2 whole-drive dev rehearsal
+
+The renderer compares the S2 run's pinned S1 teacher, the raw warm-end student, and the DMD EMA with identical cameras, seed and tick coverage. All three use S2's four-step Euler sampler and four-plane attention cache. The teacher arm uses the S1 weights under that same causal sampler. This is the paired causal control. The separate S1 four-vs-30-step decider measurement is still outstanding.
+
+The input is the verified training manifest's dev guides, source masks, camera tokens and rays, plus S1's tick and eligibility metadata. At the start of each segment, the guide codec encodes one camera tick in its first plane. Subsequent planes cover four ticks, with the last camera tick repeated to fill a partial tail. Each plane samples from the current camera group and the generated attention history. The decoder consumes only the generated latents and starts cold at the same boundaries. Hard ticks stay black and marked as restarts, tick gaps start a new segment, and soft rejects retain history. The offline renderer prepares the guide latents and decodes the generated latents a segment at a time with Wan's causal codec. The attention cache stays at four finished planes. Segment tensors and RGB buffers scale with segment length.
+
+## One-drive rehearsal
+
+Run from the S2 checkout root in a GPU allocation with the verified inputs and local Wan snapshot already available. Use the numbered S2 files and the trainer's pinned teacher. For an earlier warm-end rehearsal, omit the `--ema` line and score only `teacher warm`. The output directory must be fresh. The example uses the first sorted dev drive and both panel seeds.
+
+```bash
+export PYTHONPATH="$PWD" HF_HOME="$PWD/hf" HF_HUB_OFFLINE=1
+OUT=runs/wroll/s2_u1250_rehearsal
+RUN=runs/wan_s2
+MAN=data/wan_manifest_v1.json
+mkdir -p runs/wroll
+.venv/bin/python -c 'import json; print(sorted(json.load(open("data/temporal_lists.json"))["dev"])[0])' \
+  > "${OUT}_drive.txt"
+time .venv/bin/python scripts/wan_s2_rollout.py \
+  --teacher "$RUN/s1_teacher.pt" --warm "$RUN/ckpt_1000.pt" \
+  --ema "$RUN/ckpt_1250.pt" \
+  --manifest "$MAN" --manifest_sha "$(awk 'NR==1 {print $1}' "$MAN.sha256")" \
+  --drive_list "${OUT}_drive.txt" --seeds 0,1 --out "$OUT"
+```
+
+Each arm emits `<scene>_s<seed>.pt` with full RGB and per-tick flags, the exact tick IDs and noise seed for each segment, the appends per attention layer and the maximum cache occupancy. Check that all arms have identical segments, flags and noise seeds on each paired run. Expect one append per plane per layer and eviction after the fourth committed plane in a long segment. `rgb_manifest.json` binds the input manifest, checkpoint digests, selected weight digests and each RGB artifact's file digest.
+
+Run the unchanged signed RGB scoring route with the existing scorer parity evidence on the scoring device. This rehearsal passes the paired signed A@20k cold rolls to exercise the drift reader on eligible runs.
+
+```bash
+DRIVE=$(cat "${OUT}_drive.txt")
+COLD="$OUT/cold_ref"
+mkdir "$COLD"
+for seed in 0 1; do
+  ln -s "$PWD/runs/troll/A20k_indep_dev/${DRIVE}_s${seed}.pt" "$COLD/"
+done
+for arm in teacher warm ema; do
+  .venv/bin/python scripts/score_rgb.py \
+    --rgb "$OUT/$arm" --rgb_manifest "$OUT/rgb_manifest.json" \
+    --cold "$COLD" --out "$OUT/${arm}_metrics.json"
+done
+```
+
+For the existing six-dev-drive by two-seed read at the agreed exposure point, omit `--drive_list` and select the designated EMA milestone. Use the signed A@20k comparison and the existing A4 bars. Confirm the matched-cold input for the Wan A4 read before reporting a late-gap result. Decision and final drives are closed.
+
+## Local verification and outstanding checks
+
+`python scripts/wan_s2_rollout_test.py` uses tiny random-weight Wan transformer and VAE classes and synthetic camera records through the renderer CLI entry point. It checks first-plane alignment, tail padding, both seeds, hard and gap resets, soft rejects, cache eviction, answer-key independence and future-camera perturbation after eviction. It also runs the actual `score_rgb.py` and signed `temporal_metrics.py` reader on CPU with synthetic metric backends to check file binding, tick placement and byte-exact RGB handoff.
+
+The real dev-drive rehearsal, production checkpoint and cache compatibility, GPU runtime and peak memory, real scorer metrics including matched cold drift, and the six-drive read remain open. The CPU run supplies wiring evidence only.

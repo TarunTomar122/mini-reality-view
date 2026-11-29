@@ -92,6 +92,8 @@ def parse(argv=None):
     p.add_argument("--betas", default="0.0,0.999"); p.add_argument("--clip", type=float, default=1.0)
     p.add_argument("--warmup", type=int, default=50, help="linear lr warm-up at the start of each phase (updates)")
     p.add_argument("--critic_steps", type=int, default=5)
+    p.add_argument("--critic_rollout_chunk", type=int, default=4,
+                   help="windows per no-grad critic rollout, in whole microbatches (1 = serial)")
     p.add_argument("--guidance", type=float, default=1.0); p.add_argument("--real_passes", type=int, default=1, choices=[1, 2])
     p.add_argument("--substeps", default="1000,857,667,400"); p.add_argument("--t_commit", type=float, default=0.0)
     p.add_argument("--stop_at_exit", type=int, default=1); p.add_argument("--shared_exit", type=int, default=1)
@@ -123,6 +125,8 @@ def parse(argv=None):
     p.add_argument("--inject_nan", type=int, default=-1, help="TESTS (--tiny 1): NaN loss in the update with this 0-based global index")
     p.add_argument("--signal_at", type=int, default=-1, help="TESTS (--tiny 1): SIGUSR1 to itself once this many updates are done")
     a = p.parse_args(argv)
+    if a.critic_rollout_chunk < 1:
+        p.error("--critic_rollout_chunk must be positive")
     a.warm_batch = a.warm_batch or a.batch
     for b in (a.batch, a.warm_batch):
         if b < 1 or b % a.micro:
@@ -157,6 +161,44 @@ def save_points(spec, W, steps):
     else:
         pts = {int(x) for x in spec.split(",") if x.strip()}
     return sorted(k for k in pts if 0 < k <= total)
+
+
+def critic_rollouts(cw, draw_input, spec, g, rng, dev, micro, acc, chunk, exits):
+    """Yield the fresh rollouts and optional pre-drawn critic noise, in loss microbatch order."""
+    from mrv import wan_dmd as DMD
+
+    groups = max(1, chunk // micro)
+    for start in range(0, acc, groups):
+        count = min(groups, acc - start)
+        if count == 1:
+            inp = draw_input()
+            with torch.no_grad():
+                x = DMD.rollout(cw, inp, spec, g, rng, False, dev, exits)
+            yield inp, x, None
+            continue
+
+        inputs, plane_noise, window_exits, critic_noise = [], [], [], []
+        for _ in range(count):
+            inp = draw_input()
+            inputs.append(inp)
+            B, _, n, h, w = inp[0].shape
+            e_win = rng.randrange(len(spec.substeps))
+            # Keep each CPU draw at its original shape and ahead of the next window selection.
+            noises, drawn = [], []
+            for pl in range(n):
+                noises.append(torch.randn(B, 16, 1, h, w, generator=g))
+                if pl >= spec.lead_in:
+                    drawn.append(e_win if spec.shared_exit else rng.randrange(len(spec.substeps)))
+            plane_noise.append(noises)
+            window_exits.append(drawn)
+            critic_noise.append((DMD.sample_sigma(g, B, spec), torch.randn(B, 16, spec.planes, h, w, generator=g)))
+
+        merged = tuple(None if cols[0] is None else torch.cat(cols) for cols in zip(*inputs))
+        draws = [torch.cat(planes) for planes in zip(*plane_noise)], list(zip(*window_exits))
+        x = DMD.rollout_nograd_rows(cw, merged, spec, g, rng, dev, group=micro, exits_log=exits, draws=draws)
+        cw.reset()  # Release the batched cache before critic backward.
+        del merged, draws, plane_noise
+        yield from zip(inputs, x.split(micro), critic_noise)
 
 
 def lead_for(d, a, step_seed):
@@ -525,14 +567,19 @@ def main(argv=None):
                 check_finite(f"student gradient norm (DMD, update {k})", gn)
                 s_opt.step(); s_opt.zero_grad(set_to_none=True)
                 ema_update(d)
+                def draw_critic_input():
+                    nonlocal data_s
+                    td = time.time()
+                    inp, _key, _desc = data.batch(a.micro, g, dev, n)
+                    data_s += time.time() - td
+                    return inp
+
                 cl, cgn = [], []
                 for _c in range(a.critic_steps):
                     f_opt.zero_grad(set_to_none=True)
-                    for _ in range(acc):
-                        td = time.time(); inp, _k, _d = data.batch(a.micro, g, dev, n); data_s += time.time() - td
-                        with torch.no_grad():
-                            xg = DMD.rollout(cw, inp, spec, g, rng, False, dev, exits["critic"])
-                        lc, _stc = DMD.critic_loss(xg, DMD.scored(inp, lead), R["fake_fwd"], spec, g)
+                    for inp, xg, noise in critic_rollouts(cw, draw_critic_input, spec, g, rng, dev, a.micro, acc,
+                                                          a.critic_rollout_chunk, exits["critic"]):
+                        lc, _stc = DMD.critic_loss(xg, DMD.scored(inp, lead), R["fake_fwd"], spec, g, noise=noise)
                         check_finite(f"critic loss (update {k}, critic step {_c})", float(lc.detach()))
                         (lc / acc).backward(); cl.append(float(lc.detach()))
                         xg = lc = None

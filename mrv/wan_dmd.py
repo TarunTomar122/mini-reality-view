@@ -196,13 +196,14 @@ def rollout(cw, inp, spec, g, rng, grad, dev, exits_log=None):
     return torch.cat(outs, 2)
 
 
-def rollout_nograd_rows(cw, inp, spec, g, rng, dev, group=1, exits_log=None):
+def rollout_nograd_rows(cw, inp, spec, g, rng, dev, group=1, exits_log=None, *, draws=None):
     """Fable 22:30 (c)1 (--batch_nograd_rollouts): SEVERAL gradient-free rollouts in ONE batched pass, same samples and same loss as
     calling rollout(..., grad=False) once per group of `group` rows (one micro-batch = one window group): each group draws its OWN
     exit(s) exactly as rollout() does (shared by the group's planes if spec.shared_exit), so exits are never shared across windows
     that would have been separate calls. With stop_at_exit the batched pass runs the substeps up to the LARGEST exit in the batch
     and every row keeps the x0 prediction of its OWN exit (rows past their exit compute and discard: the outputs are those of the
-    per-group calls; only the cost differs). History K/V detached by the cache. Returns [rows, 16, planes, H, W] (no graph)."""
+    per-group calls; only the cost differs). History K/V detached by the cache. Returns [rows, 16, planes, H, W] (no graph).
+    draws can supply (noise by plane, exits by scored plane and group) in place of drawing here."""
     extra, tok, ray, keep = inp
     B, _, NP, HH, WW = extra.shape
     SUB = spec.substeps
@@ -211,17 +212,21 @@ def rollout_nograd_rows(cw, inp, spec, g, rng, dev, group=1, exits_log=None):
     if B % group:
         raise ValueError(f"{B} rows are not whole groups of {group}")
     G = B // group
-    win = [rng.randrange(len(SUB)) for _ in range(G)]          # one window exit per group (as rollout's e_win)
-    per_plane = [[win[q] if spec.shared_exit else rng.randrange(len(SUB)) for q in range(G)] for _ in range(spec.planes)]
+    if draws is None:
+        win = [rng.randrange(len(SUB)) for _ in range(G)]      # one window exit per group (as rollout's e_win)
+        per_plane = [[win[q] if spec.shared_exit else rng.randrange(len(SUB)) for q in range(G)] for _ in range(spec.planes)]
+    else:
+        plane_noise, per_plane = draws
     cw.reset(); outs = []
     with torch.no_grad():
         for pl in range(NP):
             lead = pl < spec.lead_in
-            z = torch.randn(B, 16, 1, HH, WW, generator=g).to(dev)
+            z = (torch.randn(B, 16, 1, HH, WW, generator=g) if draws is None else plane_noise[pl]).to(dev)
             sl = slice(pl, pl + 1)
             a_ = (extra[:, :, sl], tok[:, sl] if tok is not None else None, ray[:, sl] if ray is not None else None, keep)
-            ex = None if lead else torch.tensor(per_plane[pl - spec.lead_in], device=dev).repeat_interleave(group)   # [B] exit per row
-            last_k = (len(SUB) - 1) if (lead or not spec.stop_at_exit) else int(ex.max())
+            plane_exits = None if lead else per_plane[pl - spec.lead_in]
+            ex = None if lead else torch.tensor(plane_exits, device=dev).repeat_interleave(group)   # [B] exit per row
+            last_k = (len(SUB) - 1) if (lead or not spec.stop_at_exit) else max(plane_exits)
             xe = torch.zeros(B, 16, 1, HH, WW, device=dev)
             for k, tk in enumerate(SUB):
                 if k > last_k:
@@ -260,12 +265,15 @@ def generator_loss(x, inp_s, real_fwd, fake_fwd, spec, g, T=_plain):
     return loss, st
 
 
-def critic_loss(x_gen, inp_s, fake_fwd, spec, g):
+def critic_loss(x_gen, inp_s, fake_fwd, spec, g, *, noise=None):
     """flow-matching loss of the fake score on a detached rollout -> (loss with the critic's graph, stats)"""
     B = x_gen.shape[0]
     xg = x_gen.detach().float()
-    sigma = sample_sigma(g, B, spec).to(xg.device)
-    eps = torch.randn(xg.shape, generator=g).to(xg.device)
+    if noise is None:
+        sigma = sample_sigma(g, B, spec).to(xg.device)
+        eps = torch.randn(xg.shape, generator=g).to(xg.device)
+    else:
+        sigma, eps = (q.to(xg.device) for q in noise)
     v = score_v(fake_fwd, add_noise(xg, sigma, eps), sigma, inp_s, spec)
     loss = critic_flow_loss(v, xg, eps)
     return loss, {"sigma": [round(float(q), 4) for q in sigma.cpu()]}

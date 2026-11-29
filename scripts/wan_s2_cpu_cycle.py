@@ -184,6 +184,56 @@ def _same(x, y):
 SMOKE_PARTS = ("student", "ema", "critic", "opt_warm", "opt_student", "opt_critic", "step", "ema_updates")
 
 
+def compare_critic_chunks(model, data):
+    """Compare one 16-window critic update on the tiny model at fixed draws."""
+    from scripts.train_wan_s2 import critic_rollouts
+    from mrv import wan_causal as WK, wan_dmd as DMD
+
+    spec = DMD.Spec(lead_in=1, planes=5)
+    model.train()
+    holder = {"cw": WK.CausalWan(model)}
+    roles = DMD.build_roles(model, holder, "shared", WK)
+    cw, params = holder["cw"], roles["critic_params"]
+    acc = 16
+
+    def run(chunk):
+        g, rng = torch.Generator().manual_seed(42), random.Random(42)
+        windows, exits, latents = [], [], []
+
+        def draw():
+            inp, _key, desc = data.batch(1, g, "cpu", spec.lead_in + spec.planes)
+            windows.extend(desc)
+            return inp
+
+        for q in params:
+            q.grad = None
+        t0 = time.perf_counter()
+        for inp, x, noise in critic_rollouts(cw, draw, spec, g, rng, "cpu", 1, acc, chunk, exits):
+            loss, _ = DMD.critic_loss(x, DMD.scored(inp, spec.lead_in), roles["fake_fwd"], spec, g, noise=noise)
+            (loss / acc).backward()
+            latents.append(x)
+        elapsed = time.perf_counter() - t0
+        return windows, exits, torch.cat(latents), [q.grad for q in params], g.get_state(), rng.getstate(), elapsed
+
+    # Warm the model first so neither timing includes its first pass.
+    run(1)
+    serial, batched = run(1), run(4)
+    cw.uninstall()
+    atol, rtol = 2e-6, 1e-5
+    grad_pairs = [(x, y) for x, y in zip(serial[3], batched[3]) if x is not None and y is not None]
+    checks = {
+        "critic_chunk_windows_and_rng_match": serial[0] == batched[0] and torch.equal(serial[4], batched[4]) and serial[5] == batched[5],
+        "critic_chunk_exits_match": serial[1] == batched[1] and len({tuple(e) for e in serial[1][:4]}) > 1,
+        "critic_chunk_latents_match": torch.allclose(serial[2], batched[2], atol=atol, rtol=rtol),
+        "critic_chunk_gradients_match": len(grad_pairs) == len(params) and any(x.count_nonzero().item() for x, _ in grad_pairs)
+        and all(torch.allclose(x, y, atol=atol, rtol=rtol) for x, y in grad_pairs),
+    }
+    return {"atol": atol, "rtol": rtol, "batch": acc, "micro": 1, "exits": [e[0] for e in serial[1]],
+            "max_latent_abs_diff": (serial[2] - batched[2]).abs().max().item(),
+            "max_grad_abs_diff": max((x - y).abs().max().item() for x, y in grad_pairs) if grad_pairs else None,
+            "serial_s": serial[-1], "chunk4_s": batched[-1], "checks": checks}
+
+
 def smoke(a):
     """scripts/train_wan_s2.py end to end on CPU (tiny same-class Wan, stand-in data in the real file format, read through the
     trainer's own hashed loader): 3 warm-start updates + 3 DMD updates (lead-in from DMD update 1, critic 5:1, EMA), then
@@ -200,7 +250,9 @@ def smoke(a):
           the per-update log carries the loss terms, gradient norms, step time and memory fields.
     Prints SMOKE PASS / SMOKE FAIL <checks>; exit 0 / 1."""
     import shutil, subprocess
+    from scripts.train_wan_s2 import load_data, parse
     from mrv import wan_s2data as SD
+    torch.set_num_threads(1)
     t0 = time.time()
     td = tempfile.mkdtemp(prefix="s2smoke_")
     roots, lists, man = SD.make_standin(f"{td}/data", n_ticks=64, seed=a.seed)
@@ -236,6 +288,12 @@ def smoke(a):
         return {k: _same(x.get(k), y.get(k)) for k in SMOKE_PARTS}
 
     try:
+        args = parse(base[2:] + ["--out", td])
+        data, _, _ = load_data(args, True, "last", lambda _: None)
+        out["critic_rollout_chunks"] = compare_critic_chunks(m, data)
+        for name, ok in out["critic_rollout_chunks"]["checks"].items():
+            put(name, ok)
+
         A = f"{td}/A"
         r = run("A_straight", A)
         put("A_runs_to_the_end", r.returncode == 0 and "WAN_S2_DONE update 6" in r.stdout)

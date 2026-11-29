@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 07:31 UTC — Astra advisory 07:30: S1 healthy through update 600; next: S2 training launcher (builder, branch s2-train)
+- Astra (advisory, council/review-20261129-0730-astra.md): wan-s1 3758273 RUNNING; update 600 loss 0.1104, grad norm 0.4157, finite; update-500 sensitivity probe passed; trainer and audit used the same manifest, all 607 staged files matched; first rolling save runs/wan_s1/ckpt.pt (569 MiB) on disk (reload untested); the built-in stop is still in the deployed trainer and had not fired.
+- Next (Astra): prepare the S2 causal training launcher so S2 starts as soon as an S1 checkpoint is chosen. Builder (own worktree, branch s2-train off no-compute-plan): scripts/train_wan_s2.py (student / real score / critic from the S1 checkpoint; warm start; DMD 5:1, guidance 1.0, 4-step shared exit, own-history lead-in, EMA 0.99; atomic rolling + numbered saves; resume; USR1 stop; NaN stop; no budget logic), slurm/wan_s2_train.sh, a CPU smoke test incl. save -> reload -> continue, an S2 preview (causal rollout longer than one window), council/S2-launch.md.
+
 ## 2026-11-29 07:20 UTC — STAGE-1 PRODUCTION IS TRAINING (wan-s1 3758273): past update 300, ~2.6 s / update, stage audit PASS
 - In-job suite passed this time (parallel visible run 3758271: WAN_TESTS FAILS=0, r2 FAILS=0). Stage-in 97.6 GB cold to /disk/scratch at 114.6 MB/s (851 s); process start to update 1: 1,147 s. "gates PASS for key 6a01139c7338c56b" (overfit PASS + the owner-waiver line). Init diagnostics finite; update-1 guard: base tensors + VAE bit-identical, LoRA-B / gates moved; gate-open check at update 2 ok. Dev probe: 10 fixed clips from 5 dev drives.
 - Updates: 1 loss 0.355 (18.4 s, first-step overhead); 100 loss 0.140, 2.70 s e2e; 200 loss 0.175; 300 loss 0.138, 2.70 s; memory 27.4 GB (28.0 reserved). Single-batch losses, noisy — no verdict.

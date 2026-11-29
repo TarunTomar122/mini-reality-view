@@ -36,7 +36,7 @@ Any edit to a bound file after step 2 voids that rehearsal record and its pins: 
 - Expect `REPLAY_FORECAST GO|NO-GO best/typical/worst ...` with `saves` measured (overfit 3757187 save points or `save_s`); a line `NOTE: ... FALLBACK` means saves came from checkpoint size (say so on the page). Exit 3 now prints `MISSING <part>: searched ...`.
 - Pass rule: GO (typical <= REPLAY_CAP_H, worst <= S1_TOTAL_CAP_H - ledger, AND its --time - 904 s <= S1_TOTAL_CAP_H - ledger: the time-left rule). The
   printout's first line `REPLAY_FORECAST caps ...` names the caps in force (default or the signed file). NO-GO -> billed steps 4-6 wait for Astra's caps
-  file (option B needs a total of at least 7.92 = 5.8195 + 2.0989 under the time-left rule: use 8.0 / 1.9, drilled 03:33; 7.8 refuses);
+  file (option B needs a total of at least 7.92 = 5.8195 + 2.0989 under the time-left rule: use 8.2 / 1.9 (Fable 04:30: cannot refuse itself; drilled 01:38) or 8.0 / 1.9 (drilled 03:33); 7.8 refuses);
   steps 1-3 still run.
 - Guard 23:30 W1 / Fable 23:30 blocker 2 (builder round 23:4x): the output starts `REPLAY_FORECAST priced_at <UTC> from N records` + one `record <path> mtime sha256` line each (quote the price with that moment); `--time` = worst billed + 1.15 x (CPU suite 1,022 s + pre-heartbeat checks 180 s) + 10 min, never capped (was 1:40). Archive the printout with the price.
 

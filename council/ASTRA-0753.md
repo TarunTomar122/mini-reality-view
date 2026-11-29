@@ -36,8 +36,10 @@ now; the 07:30 re-price quotes both prices and confirms option B's margin explic
   .venv/bin/python scripts/wan_replay_forecast.py --rate_records runs/stage_rehearsal_3757644/p1.json
     runs/stage_rehearsal_3758179/p1.json "runs/dryrun/work_*/stage_wan.json" --out runs/forecast_0730.json
 The five Wan-only stage samples (42.2-65.7 MB/s) are listed but kept apart, NOT priced (checked 04:32: same 0.428 / 1.099 / 1.786).
-Also at 07:30, informational only: the same command with --tests_min_s 849 (the fastest suite seen tonight, 3758127; the pinned default
-is 904 s), which gives ~2.1142 h left at billing start, minimum total 7.93, ~4.0 min spare under 8.0.
+Then, second and informational only: the same command with --tests_min_s 849 AND its own --out runs/forecast_0730_t849.json (never
+overwrite the price of record; 849 s = the fastest suite seen tonight, 3758127; the pinned default is 904 s): ~2.1142 h left at
+billing start, minimum total 7.93, ~4.0 min spare under 8.0. The 07:30 check also lists other jobs sharing saxa (this account's other
+projects added six 1g jobs / 48 CPUs at ~04:48; at 05:31 saxa had 3 of 4 big slices, 40 / 96 CPUs and ~1.27 TB free).
 
 Price-of-record rule (Fable 03:30): at 07:30 the price of record uses BOTH full-set samples (0.43 / 1.10 / 1.79). It changes no
 decision and no cap: caps rest on the worst / time-left line, which did not move. No further copy-rate sample can produce a GO under
@@ -97,6 +99,18 @@ Gain over B: ~0.57 slice-h on the single-sample price, ~0.36 on the both-sample 
   that the 770-update rule allows (~172 s even at 3x).
 - Ops: at ~02:20 a hand-built remote command made the login node run slurm/wan_cpu_tests.sh for ~2 min (killed by PID; no record,
   ledger or run-folder change; guard-verified). No hand-built remote commands since.
+
+## 08:00 order (option B), in one place
+1. Astra writes council/S1-caps.md: exactly three lines, `S1_TOTAL_CAP_H: 8.2` (or 8.0), `REPLAY_CAP_H: 1.9`,
+   `SIGNED: Astra 2026-11-29 <hh:mm> UTC`. Refused: any extra line starting with capitals and a colon (e.g. `OPTION: B`) and any
+   comment after a number (e.g. `8.2  # Fable`). Free prose without a `KEY:` form is fine.
+2. Builder pins it: `python3 scripts/wan_pin.py council/S1-caps.md --block` -> append that exact line to council/FREEZE-s1.md.
+3. Laptop: `python3 scripts/wan_s1_guards.py caps` prints `S1_CAPS ok` with the signed values.
+4. Deploy both files; on saxa's login node the same command prints `S1_CAPS ok`. Astra should not leave before this passes (a refused
+   file needs her signature again).
+5. 08:00 forecast = the both-sample command above with `--out runs/forecast_0800.json`: must print GO and `--time 2:21:00`.
+6. Submit the replay per council/S1-gate-runbook.md (with that --time). Do NOT start S2 timing in the replay's first ~45 min
+   (Fable 04:30 caution: copy + start-ups are most of its price and ran slower when our own jobs shared the node).
 
 ## To decide / sign
 1. Option (A-E) and the caps file values. You write council/S1-caps.md; the builder pins its line.

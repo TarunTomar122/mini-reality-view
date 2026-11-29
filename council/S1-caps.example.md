@@ -27,9 +27,10 @@ fork forecasts, and `slurm/wan_s1_submit.sh --time` use.
 - `S1_TRAIN_BUDGET_H`: the production train job's `--time` must be <= `S1_TRAIN_BUDGET_H - ledger` (`slurm/wan_s1_submit.sh`).
 
 ## Example (option B as drilled 29 Nov 03:33: exact minimum total 7.92 = ledger 5.8195 + 2.0989 h left at billing start; 7.8 would
-## make the replay refuse itself. Astra sets the real values)
+## make the replay refuse itself. Fable 04:30 advises 8.2 (the replay can then never refuse itself); 8.0 / 1.9 was also drilled.
+## Refused: any other `KEY:` line in capitals (e.g. `OPTION: B`) and a comment after a number. Astra sets the real values)
 ```
-S1_TOTAL_CAP_H: 8.0
+S1_TOTAL_CAP_H: 8.2
 REPLAY_CAP_H: 1.9
 SIGNED: Astra 2026-11-29 07:55 UTC
 ```

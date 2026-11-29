@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 11:31 UTC — owner: Fable paused (Claude usage), coding -> Codex gpt-6.2-sol high; Astra 11:30: batch S2's critic rollouts
+- Owner: no Fable (and no Claude substitutes) in any role until re-enabled; builder / coding delegates go to Codex gpt-6.2-sol (high). Claude usage per `claude -p "/usage"`: personal 100 % of the week, third 85 %.
+- Astra (council/review-20261129-1130-astra.md): speed up S2's DMD phase (~168 s / generator update) by batching the fresh no-grad critic rollouts in chunks of 4 (80 serial calls -> 20), drawing every window / noise / sigma in the same serial order first so samples are unchanged; keep batch 16, 5 critic updates, rollout length; end-to-end gain unmeasured. Codex builder (worktree, branch s2-batched off s2-train): --critic_rollout_chunk 4, resume-compatible with the running job (not a recipe key), chunk 1 vs 4 equivalence test. To be applied at a resume of wan-s2 3758407 before its warm start ends.
+- wan-s1 3758273 ~update 5,900; wan-s2 3758407 warm update ~230 / 1,000; both healthy.
+
 ## 2026-11-29 10:31 UTC — Stage-1 preview at update 4,000 (watcher, 2x2 grid) published; S2 staging; hourly council skipped (nothing to decide)
 - s1prev-u4000 3758412 (2080 Ti, 17 min; 1024x578). Looked at the frames: cars sharper than at 2,000; scene-0396 now has cars on both sides like the key; scene-0234 still an invented row of cars on the right (the near-left car missing); scene-0285 barriers not drawn. Previews only — no verdict. Published (single grid frames, normal aspect: docs/figs/wan_s1_preview_u4000.jpg / _b.jpg; video + gif) and sent to the owner thread.
 - wan-s2 3758407: started 10:18 on saxa, staging 93.5 GB to /disk/scratch (815.8 GB free). wan-s1 3758273 ~update 4,700, healthy.

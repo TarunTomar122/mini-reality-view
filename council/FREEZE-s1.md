@@ -43,7 +43,6 @@ On the guard stand-in's verdict (claude-opus-5-5: council/review-20261128-2330-g
 ```
 1295d1127976b61884a85847ca004d23dc383683484397056993d6e1df04c4ee  scripts/wan_det_compare.py
 185495f035576301404b0b3612c24e49969baa9ae76af52999c670b25872c847  slurm/wan_det_resume.sh
-2f9c6134bd12c7ce67a3e53d199a87b284d1de6e3476b33a65da9bbe3d3a8a6d  scripts/wan_tests_r2.py
 3e8852902bb1783e1382bfc93b8d7e04f7d42105ae51d8b4781e7aa95dccfa95  mrv/wan_causal.py
 4b5463622bac678da89dca511af2d0b9d5309c883e15c063c8307617fbe3da8f  scripts/wan_resume_reuse_check.py
 4e5f43803b301f91244f3a141019cbe573372ab437968524676120763be40cf6  mrv/wan_s2data.py
@@ -75,5 +74,6 @@ fc8ede72b62113f0003c756dbd9ae4a5e27a6b41d834ecbe851dcbef839ef47e  slurm/wan_s2_t
 ## Owner sign-off 2026-11-29 05:46 UTC (relayed from the owner, overriding the council process): caps 8.2 / 1.9, option B
 scripts/wan_s1_guards.py re-pinned above (now also accepts 'SIGNED: owner <date>'; the old ad5ca4f5 line deleted = revoked).
 ```
+ab4d02811af250a959cde5b90552d3dad714960fa2b9ec0dcfedaa9292adf96e  scripts/wan_tests_r2.py
 630393bd26266d69cd97458d6117d0ccbeb090a4054750b991bbbef9c9a92594  council/S1-caps.md
 ```

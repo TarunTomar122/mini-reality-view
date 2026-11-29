@@ -1224,9 +1224,10 @@ with _tf.TemporaryDirectory() as td:
           "the budget record carries the caps source / sha and the replay cap", rc_ok == 0 and rc_fit == 0 and rc_76 == 2 and '"cap_h": 7.8' in o_fit
           and '"replay_cap_h": 1.9' in o_fit and '"source": "council/S1-caps.md"' in o_fit, (rc_ok, rc_fit, rc_76))
     check("PLAN(2) 1 caps CLI: pinned but unsigned -> refused (exit 2)", rc_us == 2 and "SIGNED: Astra" in o_us, o_us[:300])
-check("PLAN(2) 1 caps: council/S1-caps.example.md documents the keys, SIGNED: Astra, the pin line and the refusals; the real council/S1-caps.md is NOT created by the builder",
+check("PLAN(2) 1 caps: council/S1-caps.example.md documents the keys, SIGNED: Astra, the pin line and the refusals; the real council/S1-caps.md is "
+      "absent, or (owner sign-off 29 Nov) signed and pinned so that it loads",
       all(k_ in open("council/S1-caps.example.md").read() for k_ in ("S1_TOTAL_CAP_H:", "REPLAY_CAP_H:", "SIGNED: Astra", "<sha256>  council/S1-caps.md", "REFUSES"))
-      and not os.path.exists("council/S1-caps.md"))
+      and (not os.path.exists("council/S1-caps.md") or S1G.load_caps("council/S1-caps.md", "council/FREEZE-s1.md")[0]))
 _ex_caps, _ex_sig, _ex_bad = S1G.parse_caps_text(open("council/S1-caps.example.md").read())
 check("PLAN(2) 1 caps: the example's own code block parses (7.8 / 1.9, signed by Astra) except that its prose names no extra machine keys",
       _ex_caps.get("S1_TOTAL_CAP_H") == 7.8 and _ex_caps.get("REPLAY_CAP_H") == 1.9 and _ex_sig and not _ex_bad, (_ex_caps, _ex_bad))

@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 02:42 UTC — PREDICTIONS (Fable 02:30, written before the run): stage rehearsal re-run as-is
+- slurm/stage_rehearsal.sh, unchanged (CPU, saxa, 170G, 1 h, off-ledger, outside every pin set). Fable's predictions (low confidence): cold copy to /disk/scratch 45-80 MB/s; warm re-hash <= 60 s; verdict pass under the amended C7 rule. Purpose: ~44 % of every option's price rests on ONE copy-rate sample (52.4 MB/s, 3757644); C7's only record says pass: False with the amendment written after its log. Cancel if not started by 06:30. The new rate enters the 07:30 price via --rate_records; both prices quoted.
+
 ## 2026-11-29 02:38 UTC — guard stand-in 02:30: pins confirmed, slip harmless; two of my 02:2x claims were too strong; Astra's page fixed
 - Confirmed: all 29 pin lines match the cluster files; FREEZE identical both sides; records bound to the pinned shas; floor-probe numbers exact; the login-node slip left no record / ledger / run-folder change (tmp/ touched at 02:20, nothing left).
 - CORRECTIONS to 02:2x: (1) "a venv copy on /disk/scratch imports in 4.4 s" — the probe log shows the standard library still loaded from the shared disk (base Python copied but not switched over): a partial copy, not the full one. (2) "the ~100 s import floor is gone (5.4 s)" — that import ran the same second the CPU tests finished importing the same libraries (cached), and the node was busier than at 01:22, so the guard also withdraws its own "the floor was load"; cause unknown; the 676 s cold start was not re-measured; the price of record stays 0.73 / 1.30 / 1.79.

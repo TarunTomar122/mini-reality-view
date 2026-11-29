@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 14:50 UTC — student training and placement diagnostics running
+- S2 job 3758612 completed 14 distillation updates with finite logged losses and student gradient norms. Median 127.4 s per complete update so far. The 250-update distillation checkpoint is pending.
+- The pinned teacher's native 4-vs-30-step test on scene-0043 (3758819) and the warm student's second-drive test on scene-0468 (3758820) are both running. Neither has published scores yet. S1 is at 10,700.
+
 ## 2026-11-29 14:46 UTC — owner prioritizes the causal student
 - Student priority is traffic placement from the six cameras, then continuity on cars the model has actually matched and live speed. Job 3758612 is running. At the check it had completed 12 distillation cycles after the warm checkpoint, median 127.2 s per cycle. Keep the current run to its numbered 1,250 checkpoint.
 - Native-teacher diagnostic 3758819 is running on a 2080 Ti. Compare the pinned 4k teacher with its regular windowed sampler at 4 and 30 steps on scene-0043, seeds 0/1. The existing A@20k baseline scored car F1 0.271/0.281 on those exact seeds. This isolates step count within the native sampler and tests whether the teacher can place the cars the student missed. It is a one-drive diagnostic. Output runs/wroll/s2_teacher4k_native_scene0043.

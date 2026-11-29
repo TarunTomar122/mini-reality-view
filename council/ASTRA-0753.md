@@ -1,4 +1,4 @@
-# For Astra at ~07:53, 29 Nov: S1 resume gate — what is ready and what you decide (revised 2026-11-29 02:43 UTC; re-priced again at ~07:30)
+# For Astra at ~07:53, 29 Nov: S1 resume gate — what is ready and what you decide (revised 2026-11-29 03:33 UTC after the guard's 03:30 read; re-priced again at ~07:30)
 S1 (Wan2.1-T2V-1.3B teacher) last trained 28 Nov 15:45 and has been blocked since then on the resume gate: the frozen trainer refuses
 production without a resume PASS line. S1 ledger 5.8195 of 7.5 slice-h; S2 ledger 0.3494 (the 3g rehearsal, charged).
 Nothing has been billed since 18:13. Neon is out of quota (~5.8 days); a guard stand-in (claude-opus-5-5) verified tonight.
@@ -16,18 +16,22 @@ Nothing has been billed since 18:13. Neon is out of quota (~5.8 days); a guard s
 - Caps come from ONE file, council/S1-caps.md. It is honoured only if its sha is pinned on an exact line in council/FREEZE-s1.md: the
   "SIGNED: Astra" line is plain text, and the pin line is what gives it authority. Absent = 7.5 total / 1.0 replay / 24 train budget.
   A bad file is refused, never defaulted.
-  Drill at exactly 8.0 / 1.9 (02:4x, temp files incl. a temp --out): caps ok; replay forecast GO; budget stop ok with the forecast's
-  own 2.0989 h left at billing start; submit --time 12:00:00 ok. An earlier drill at 8.2 also passed; edited after the pin -> refused.
+  Drill at exactly 8.0 / 1.9 (re-run 03:33 with its output kept: runs/caps_drill/drill80_20261129T033305.txt; temp files incl. a
+  temp --out): caps ok; replay forecast GO; budget stop ok with the forecast's own 2.0989 h left at billing start; submit --time
+  12:00:00 ok; every guard rc 0. An earlier drill at 8.2 also passed; edited after the pin -> refused. The drill pinned a temp path:
+  the real pin line must name council/S1-caps.md exactly.
 - Budget stops are mechanical: each billed S1 job refuses unbilled if its time LEFT at billing start exceeds cap - ledger.
   Not done: the replay cap is a forecast rule; the hard stop inside the job is its --time. The replay forecast still times start-ups
   by the trainer's clock (the fork forecast uses the leg marker).
 
 ## Price of record (scripts/wan_replay_forecast.py, records on disk, x1.15; plain re-run 02:42, archived runs/forecast_archive_0245.txt)
 Replay: best 0.73 / typical 1.305 / worst 1.786 slice-h, --time 2:21:00, up to 2.0989 h left at billing start. NO-GO under today's
-caps (typical > 1.0; worst > 1.68 left). Soft: ~44 % rests on ONE copy-rate sample to /disk/scratch (52.4 MB/s; a stage-rehearsal
-re-run is measuring a second, 3758179); ~50 % on process start-ups (64-878 s). Second sample (stage rehearsal 3758179, 02:42-02:57): 111.5 MB/s. Price with BOTH samples (02:5x, informational, temp --out):
-best 0.43 / typical 1.10 / worst 1.79 slice-h (the worst still uses the slower 52.4 MB/s sample) -> still NO-GO (typical 1.10 > 1.0).
-Re-priced at ~07:30; both prices quoted.
+caps (typical > 1.0; worst > 1.68 left). Soft: ~44 % of it rests on the copy rate to /disk/scratch and ~50 % on process start-ups
+(64-878 s). Copy-rate samples: 52.4 MB/s (3757644, 28 Nov) and 111.5 MB/s (re-run 3758179, 02:42-02:57; 97.6 GB copied, the
+price assumes 93.5 GB). Price with BOTH samples (priced 03:19:43, informational; archived runs/forecast_bothrates_20261129T0319.json):
+best 0.43 / typical 1.10 / worst 1.79 slice-h -> still NO-GO (typical 1.10 > 1.0). Its "typical" is just the average of two rates a
+factor of two apart; nothing says which one 08:00 will look like, and the worst still uses 52.4 MB/s. The record set is frozen from
+now; the 07:30 re-price quotes both prices and confirms option B's margin.
 
 ## Menu (A and C: Fable 23:30 prices; B: the tool's price above; E: Fable 02:30)
 | Option | Gate cost (best / typ / worst slice-h) | Ledger after (typ / worst) | Train updates left (typ / worst) |
@@ -47,7 +51,8 @@ Re-priced at ~07:30; both prices quoted.
   release. That steps around your "same allocation" rule, so it needs your written amendment, edits to ~3 pinned files, a new
   staging script, a re-rehearsal and a re-pin: ~2-3 h after a yes.
   Price: 0.74 typical / 1.22 worst PLUS one cold re-hash of 93.5 GB from /disk/scratch, never measured. GO under 7.5 / 1.0 only if
-  that re-hash is <= ~470 s. Gain over B: 0.57 slice-h (~6 % of updates). Fable: B if you will raise the cap; E only if you refuse
+  that re-hash is <= ~470 s (the 16.0 s re-hash in 3758179 read from memory inside the same job, so it is NOT that cold figure).
+Gain over B: ~0.57 slice-h on the single-sample price, ~0.36 on the both-sample price (~4-6 % of updates). Fable: B if you will raise the cap; E only if you refuse
   any raise.
 - Every option except D clears the 13,200-update floor even at worst; the binding limits are the caps and the clock.
 

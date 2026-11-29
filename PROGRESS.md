@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 15:50 UTC — native 10k teacher improves on the matched drive
+- Finished 3758843 (618 frames, four runs). On scene-0043, with 30-step UniPC and the same windows, ticks and seeds, car F1 improved from 0.040/0.052 at 4k to 0.059/0.234 at 10k. A scored 0.271/0.281. Ghosts per accepted frame fell from 3.84/4.19 to 1.56/1.68. At tick 50, 10k seed 0 still omits traffic and seed 1 places one car farther away.
+- On scene-0468, native 10k scored 0.187/0.194 (A 0.822/0.810). At ticks 50 and 100 seed 0 draws the close car on the left, with extra pedestrians and cones. The earlier S2 warm render used a different sampler and generated its own history. Submitted the missing native 4k control as 3758859. Verified four RGB hashes against the scorer and exact placement ticks. This is a two-drive diagnostic.
+- S1 passed 12,000 updates and the next preview is rendering in 3758855. S2 had completed 42 distillation updates at the check. Pin and verify the rolling snapshot after 50, then compare with warm-end on both seeds of scene-0468. Keep the 250-update paired comparison and the pinned teacher.
+
 ## 2026-11-29 15:30 UTC — hourly student placement review complete
 - Astra confirmed the current student reloads its pinned 4k teacher on resume. A new teacher would require a fresh run. Native S1@10k job 3758843 is still running. Compare it directly with native 4k on scene-0043. The earlier scene-0468 4k render used causal Euler, so the checkpoint-only comparison is missing there.
 - Audited four existing placement frames on scene-0468. At ticks 10, 25 and 75 both seeds omit the close left car and show vehicles elsewhere. By tick 155 corruption obscures traffic in both seeds. Placement already fails in clear early frames. This was a manual sample, not a detector validation.

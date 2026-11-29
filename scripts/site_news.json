@@ -1,5 +1,10 @@
 [
  {
+  "when": "29 Nov, 15:50",
+  "text": "The 10,000-update teacher improves placement on the same first drive using 30 rendering steps. Across two seeds, car F1 goes from 0.040 and 0.052 to 0.059 and 0.234. Model A scored 0.271 and 0.281. On the second drive, the 10k teacher draws the close left car in the sampled frames, but whole-drive car F1 stays below 0.20.",
+  "img": "figs/wan_teacher10k_placement.jpg"
+ },
+ {
   "when": "29 Nov, 15:20",
   "text": "On a second unseen drive, the warm-up student scored 0.086 and 0.000 for car placement over two seeds. Model A scored 0.822 and 0.810 on the same drive. The 4,000-update teacher at its usual 30 rendering steps also placed few cars on the first drive. We’re checking the newer teacher with the same inputs.",
   "img": "figs/wan_s2_traffic_diagnostics.jpg"

@@ -39,6 +39,9 @@ Where the new **Wan 2.1 (1.3B)** pipeline stands right now:
 
 On a second unseen drive, the warm-up student scored **0.086 and 0.000 car F1** across two seeds. Model A scored **0.822 and 0.810** on those same seeds. The student missed the close car on the left and drew increasingly corrupted frames in the middle of this drive. On the first drive, the 4,000-update teacher’s native 30-step sampler drew cars but scored **0.040 and 0.052**. The check tests the teacher’s ability to place cars before distillation. [Matched frames from both drives](docs/figs/wan_s2_traffic_diagnostics.jpg)
 
+With the same 30-step sampler on the first drive, the 10,000-update teacher improved car F1 to **0.059 and 0.234**. Model A scored **0.271 and 0.281**. On the second drive, the newer teacher draws the close left car in the sampled frames and scores **0.187 and 0.194** across the drive, below Model A’s **0.822 and 0.810**. [Same frames at 10,000 updates](docs/figs/wan_teacher10k_placement.jpg)
+
+
 
 ![First motion from Wan 2.1 1.3B on four memorised training clips after 2,000 updates: model render from the six cameras (left) vs game answer key (right), 10 fps](docs/figs/wan_s1_overfit_clips.gif)
 

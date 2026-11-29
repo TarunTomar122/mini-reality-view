@@ -133,15 +133,22 @@ def montage(views, fnt):
     return m
 
 
-def compose(cams, key, model, stamp, fnt, fnt_s):
-    """one strip: header (stamp + column labels) over [cameras | answer key | model]"""
-    W = 3 * VW + 2 * KW
+def compose(cams, key, model, stamp, fnt, fnt_s, guide=None):
+    """one strip: header (stamp + column labels) over [cameras | guide (the model's input, decoded) | answer key | model]
+    (Fable 29 Nov 08:30: the guide column shows whether misplaced cars come from the input or from early training)"""
+    G = KW if guide is not None else 0
+    W = 3 * VW + 2 * KW + G
     fr = Image.new("RGB", (W, HDR + KH), (0, 0, 0))
-    fr.paste(cams, (0, HDR)); fr.paste(key if key is not None else grey(KW, KH, "answer key missing", fnt), (3 * VW, HDR))
-    fr.paste(model, (3 * VW + KW, HDR))
+    fr.paste(cams, (0, HDR))
+    if guide is not None:
+        fr.paste(guide, (3 * VW, HDR))
+    fr.paste(key if key is not None else grey(KW, KH, "answer key missing", fnt), (3 * VW + G, HDR))
+    fr.paste(model, (3 * VW + G + KW, HDR))
     d = ImageDraw.Draw(fr)
     d.text((8, 3), stamp, fill=(255, 255, 255), font=fnt)
-    for x, lab in ((8, "real cameras (6 views)"), (3 * VW + 8, "answer key"), (3 * VW + KW + 8, "model (Wan S1 preview)")):
+    labs = [(8, "real cameras (6 views)")] + ([(3 * VW + 8, "guide (model input)")] if guide is not None else []) + \
+           [(3 * VW + G + 8, "answer key"), (3 * VW + G + KW + 8, "model (Wan S1 preview)")]
+    for x, lab in labs:
         d.text((x, 24), lab, fill=(255, 220, 120), font=fnt_s)
     return fr
 
@@ -269,13 +276,21 @@ def render(a):
             xs = WC.wan_decode(vae, torch.cat([ctx] + zs, 2))[0][:, 4 * j0 - 3:4 * (j0 + n * NL) - 3]
         del zs, ctx
         torch.cuda.empty_cache()
+        gxs = None
+        try:  # the guide planes the model saw, decoded the same way as the key (same frame slice)
+            with torch.no_grad():
+                gxs = WC.wan_decode(vae, st["guide"][:, :j0 + n * NL].float().to(dev)[None])[0][:, 4 * j0 - 3:4 * (j0 + n * NL) - 3].cpu()
+            torch.cuda.empty_cache()
+        except Exception as e:  # noqa: BLE001 — a preview never fails on its extra column
+            print(f"NOTE guide column skipped ({type(e).__name__}: {e})", flush=True); gxs = None; torch.cuda.empty_cache()
         ticks = C["ticks"]
         for q, fi in enumerate(frame_idxs):
             t = int(ticks[fi])
             im = Image.fromarray(((xs[:, q] + 1) * 127.5).round().clamp(0, 255).byte().permute(1, 2, 0).cpu().numpy())
             stamp = (f"update {step}   ·   {sc}  (dev, unseen)   ·   tick {t}   ·   window {q // (4 * NL) + 1}/{n}   ·   "
                      f"drive {di + 1}/{len(drives)}   ·   preview only")
-            frames.append(compose(cams_at(sc, t), GD.key_image(a.keys, sc, t), im, stamp, fnt, fnt_s))
+            gim = None if gxs is None else Image.fromarray(((gxs[:, q] + 1) * 127.5).round().clamp(0, 255).byte().permute(1, 2, 0).numpy())
+            frames.append(compose(cams_at(sc, t), GD.key_image(a.keys, sc, t), im, stamp, fnt, fnt_s, guide=gim))
         used.append({"drive": sc, "stream": si, "j0": j0, "windows": n, "ticks": [int(ticks[frame_idxs[0]]), int(ticks[frame_idxs[-1]])]})
         print(f"rendered {sc} ({n} window(s), {len(frame_idxs)} frames)", flush=True)
 

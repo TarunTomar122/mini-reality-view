@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 12:49 UTC — training check
+- S1 3758273 reached update 7,900 (loss 0.08489). Its preview watcher is running; the latest render is still 6k and the next is 10k.
+- S2 3758612 reached warm step 560/1,000 (12.19 s per update). The account has 13 queued or running jobs. The numbered warm-end checkpoint is still pending, so the scene-0043 rehearsal has not started.
+
 ## 2026-11-29 12:43 UTC — S2 whole-drive evaluation code deployed, first real paired run pending
 - Integrated renderer 48f9030 into s2-batched (3aa3498 includes the separate-checkout cold-reference path). Cluster renderer SHA-256 matches the local commit. It starts the model and decoder cold and uses generated history across the drive. It pairs the teacher with the raw warm-end student and optionally the DMD EMA at identical ticks and seeds.
 - Builder CPU test: six synthetic arm/seed renders, 32 ticks each; first plane, tail, reset, eviction, key independence and future-input perturbation checked. Signed scorer 764dd3ec95db consumed byte-identical RGB with synthetic metric backends. Real GPU compatibility, memory, throughput and quality remain open.

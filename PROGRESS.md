@@ -1,5 +1,11 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 22:25 UTC — 2,000 guided updates help one drive and hurt the other
+- Training 3759700 and evaluation 3759701 both completed with exit status 0. Compared 22 placement frames per seed on 0043 and 40 on 0468. The scorer (`764dd3ec95db`), frame lists and paired teacher and A results match the 1,000-update evaluation. The three pulled 2,000-update RGB files matched the scorer bindings and the 1,000-update records' camera ticks, guide hashes and teacher pin.
+- Car F1 at 1,000 → 2,000 was 0.080 → 0.068 and 0.084 → 0.063 on 0043, and 0.284 → 0.337 and 0.286 → 0.314 on 0468. Mean F1 across the four pairs was 0.196 at 2,000, 0.183 at 1,000, 0.224 for the video teacher and 0.546 for A. Recall rose on both 0468 seeds and fell on both 0043 seeds. Road IoU improved in all four replays and unmatched detections fell in three of four.
+- In direct game-key comparisons, 0468 frame 50 still loses the close sedan and adds trucks at 2,000. At frame 100 the sedan's outline is still distorted. On 0043 frame 75, the 2,000-update model draws trucks where the key shows cars near the crossing. See the 16:9 sheets in `pulled/wan_still_nov29_guided/eval_2000`.
+- Paused further still training at 2,000. Submitted diagnostic 3759785 on one Teaching 2080 Ti. It renders the pinned 14,086 teacher with its original camera tokens, per-tick rays and camera guide on each of the same 124 scored frames independently, using the still fork's 30-step sampler and per-frame noise. The existing video teacher uses its own window noise. The new comparison with the guided still fork matches the sampler context and noise. Signed placement scores are pending. Decision and final drives stay sealed, and video qualification remains pending.
+
 ## 2026-11-29 21:52 UTC — guided run resumed from 1,000 and saved 2,000
 - H200 job 3759700 resumed the guided recipe from update 1,000, saved updates 1,500 and 2,000, and exited with status 0. Verified the numbered 2,000 checkpoint (594,136,975 bytes). The continuation averaged 1.49 s/update and peaked at 8.89 GB allocated. Matched evaluation 3759701 cleared its training dependency and is waiting for a 2080 Ti. No 2,000-update accuracy scores are available yet.
 

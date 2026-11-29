@@ -26,18 +26,23 @@ Nothing has been billed since 18:13. Neon is out of quota (~5.8 days); a guard s
 
 ## Price of record (scripts/wan_replay_forecast.py, records on disk, x1.15; plain re-run 02:42, archived runs/forecast_archive_0245.txt)
 Replay: best 0.73 / typical 1.305 / worst 1.786 slice-h, --time 2:21:00, up to 2.0989 h left at billing start. NO-GO under today's
-caps (typical > 1.0; worst > 1.68 left). Soft: ~44 % of it rests on the copy rate to /disk/scratch and ~50 % on process start-ups
+caps (typical > 1.0; worst > 1.68 left). Soft (shares on the single-sample price): ~44 % rests on the copy rate and ~50 % on process start-ups
 (64-878 s). Copy-rate samples: 52.4 MB/s (3757644, 28 Nov) and 111.5 MB/s (re-run 3758179, 02:42-02:57; 97.6 GB copied, the
 price assumes 93.5 GB). Price with BOTH samples (priced 03:19:43, informational; archived runs/forecast_bothrates_20261129T0319.json):
 best 0.43 / typical 1.10 / worst 1.79 slice-h -> still NO-GO (typical 1.10 > 1.0). Its "typical" is just the average of two rates a
 factor of two apart; nothing says which one 08:00 will look like, and the worst still uses 52.4 MB/s. The record set is frozen from
 now; the 07:30 re-price quotes both prices and confirms option B's margin.
 
-## Menu (A and C: Fable 23:30 prices; B: the tool's price above; E: Fable 02:30)
+Price-of-record rule (Fable 03:30): at 07:30 the price of record uses BOTH full-set samples (0.43 / 1.10 / 1.79). It changes no
+decision and no cap: caps rest on the worst / time-left line, which did not move. No further copy-rate sample can produce a GO under
+7.5 / 1.0 (the worst line can only rise; a typical GO needs a median rate >= 112.6 MB/s vs the fastest sample 111.5). For the replay
+cap, any value >= 1.31 passes on both prices; 1.10-1.30 would pass only on the favourable one.
+
+## Menu (A and C: Fable 23:30 prices; B: the tool's prices above; E: Fable 02:30)
 | Option | Gate cost (best / typ / worst slice-h) | Ledger after (typ / worst) | Train updates left (typ / worst) |
 |---|---|---|---|
 | A replay, then forks in a 2nd allocation (as signed) | 1.66 / 2.80 / 3.76 (23:30) | 8.62 / 9.58 | 16,700 / 15,500 |
-| B replay now; ONE long production job; forks only if a restart is ever needed (Fable recommends) | 0.73 / 1.305 / 1.786 | 7.12 / 7.61 | ~19,400 / 18,750 |
+| B replay now; ONE long production job; forks only if a restart is ever needed (Fable recommends) | 0.43 / 1.10 / 1.79 (both samples; single-sample 0.73 / 1.305 / 1.786) | 6.92 / 7.61 | ~19,400 / 18,750 (23:30 figures at 1.41 / 1.89; a little more at the lower price) |
 | C replay + forks in one allocation (needs a new script) | 1.05 / 2.19 / 3.15 (23:30) | 8.01 / 8.97 | 17,500 / 16,250 |
 | D no raise | 0 | 5.82 | S1 stays stopped |
 | E stage the data before the bill | not buildable as drafted (below) | — | — |
@@ -52,7 +57,8 @@ now; the 07:30 re-price quotes both prices and confirms option B's margin.
   staging script, a re-rehearsal and a re-pin: ~2-3 h after a yes.
   Price: 0.74 typical / 1.22 worst PLUS one cold re-hash of 93.5 GB from /disk/scratch, never measured. GO under 7.5 / 1.0 only if
   that re-hash is <= ~470 s (the 16.0 s re-hash in 3758179 read from memory inside the same job, so it is NOT that cold figure).
-Gain over B: ~0.57 slice-h on the single-sample price, ~0.36 on the both-sample price (~4-6 % of updates). Fable: B if you will raise the cap; E only if you refuse
+Gain over B: ~0.57 slice-h on the single-sample price, ~0.36 on the both-sample price; Fable corrected her 02:30 "~1,100 updates (6 %)"
+  to ~770 (4 %) at worst and ~490 (2.5 %) typical, so E is weaker than first stated. Fable: B if you will raise the cap; E only if you refuse
   any raise.
 - Every option except D clears the 13,200-update floor even at worst; the binding limits are the caps and the clock.
 

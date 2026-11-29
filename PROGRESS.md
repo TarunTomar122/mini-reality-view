@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 19:55 UTC — guided training inputs loaded
+- H200 job 3759543 verified the pinned teacher and read all 144 train drives. It found 2,277 accepted frames across 130 drives. The model was still starting at the check, so no optimizer update or new checkpoint was verified. A CPU step in the same allocation warmed the model files on saxa and completed. Evaluation 3759544 is still queued behind training.
+
 ## 2026-11-29 19:26 UTC — camera guide improves the still replay on both seeds
 - Guide diagnostic 3759472 completed on scene 0468. The guide-off renders exactly reproduce the original 1,000-update still RGB on both seeds. Verified identical camera and scorer ticks, checkpoint identity and all four signed RGB file hashes. Forty placement ticks per seed. Guide-on increased F1 from 0.101 / 0.177 to 0.229 / 0.209, recall from 0.141 / 0.203 to 0.312 / 0.266, and road IoU from 0.583 / 0.579 to 0.598 / 0.596. Unmatched cars per placement frame changed from 2.625 / 1.750 to 2.275 / 2.050, so only one seed improved on ghosts. Unchanged teacher F1 remains 0.317 / 0.212 and A scores 0.822 / 0.810 on these ticks.
 - At tick 50 seed 0, the guide brings in a silver car at the left edge and still puts extra cars in the road. At tick 100 both versions add traffic beyond the close car. At tick 155 seed 1 the guide adds a second car beside the sedan. The local 16:9 replay under `pulled/wan_still_nov29/probe_guide_1000` contains 40 placement frames at 2 fps.

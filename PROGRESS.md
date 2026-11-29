@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 13:19 UTC — S1 saved 8k; S2 warm-up at 700
+- S1 job 3758273 saved ckpt_8000.pt and reached update 8,600. The preview watcher is running; the next scheduled render is at 10,000.
+- S2 job 3758612 reached 700/1,000 warm updates at 12.14 s per update. Its numbered warm-end checkpoint is pending. The first paired real-drive rehearsal will use that checkpoint and the pinned teacher on scene-0043.
+
 ## 2026-11-29 12:49 UTC — training check
 - S1 3758273 reached update 7,900 (loss 0.08489). Its preview watcher is running; the latest render is still 6k and the next is 10k.
 - S2 3758612 reached warm step 560/1,000 (12.19 s per update). The account has 13 queued or running jobs. The numbered warm-end checkpoint is still pending, so the scene-0043 rehearsal has not started.

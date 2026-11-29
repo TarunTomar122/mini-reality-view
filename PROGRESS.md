@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 09:21 UTC — Stage-1 preview at update 2,000 (with the guide column): no wiring flip; roads cleaner, cars not yet placed
+- s1prev-u2000 3758322 (2080 Ti) + the update-1,000 re-render with the guide column (3758319). Looked at the frames: the guide (camera pixels projected into the chase view; black = unseen) puts the near cars on the CORRECT side (scene-0234: grey car close on the left in guide and key). The model sometimes follows it (scene-0396: parked cars on the left, as in the guide) and sometimes invents (scene-0234: a stacked row of cars on the right, the left car missing). So Fable's "opposite side" pattern is the model still learning, not a left-right flip in the input. Roads / markings cleaner than at 1,000; scene-0285's barriers (visible as walls in the guide) not drawn yet. Previews only — no verdict.
+- Published: docs/videos/wan_s1_preview_u2000.mp4, docs/figs/wan_s1_preview_u2000.{gif,jpg}, live-page news with the picture; sent to the owner thread. wan-s1 3758273 at update 3,100, healthy.
+
 ## 2026-11-29 08:50 UTC — S2 launcher PASSES its real-GPU smoke (3758305, all 8 updates incl. DMD); S1 at update 2,400; update-2,000 preview rendering
 - wan-s2gputest 3758305 (h200_3g, separate folder ~/mini-reality-view-s2, from S1 ckpt_1000): 5 warm-start updates (batch 16, 12.3 s each after the first, no OOM) + 3 DMD updates (~168 s each at batch 16 incl. 5 critic updates; dmd_loss ~2.6e-4, critic loss 0.18-0.45, finite) -> WAN_S2_DONE update 8, runs/s2_gputest/ckpt.pt (EMA = scored weights); real score unchanged. S2 is ready to start from a chosen S1 checkpoint.
 - wan-s1 3758273: update 2,400, loss 0.067 (noisy), healthy; ckpt_2000.pt saved -> preview s1prev-u2000 3758322 (with the new guide column). The update-1,000 re-render with the guide column (3758319) is finishing.

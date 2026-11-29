@@ -1,9 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
-## 2026-11-29 15:30 UTC — hourly student placement review in progress
-- S1 reached 11,700; S2 completed 33 distillation updates. The last 20 complete distillation updates took a median 128.47 s. Native S1@10k comparison 3758843 is running.
-- Checked signed transition eligibility for the two-drive comparison and recorded exact pairing checks for the first numbered EMA. A matched cold render remains necessary for the late LPIPS gap.
-- Astra reviewing teacher choice and early checkpoint diagnostics. Neon remains quota-limited and Fable paused. Decisions requiring their independent review stay open.
+## 2026-11-29 15:30 UTC — hourly student placement review complete
+- Astra confirmed the current student reloads its pinned 4k teacher on resume. A new teacher would require a fresh run. Native S1@10k job 3758843 is still running. Compare it directly with native 4k on scene-0043. The earlier scene-0468 4k render used causal Euler, so the checkpoint-only comparison is missing there.
+- Audited four existing placement frames on scene-0468. At ticks 10, 25 and 75 both seeds omit the close left car and show vehicles elsewhere. By tick 155 corruption obscures traffic in both seeds. Placement already fails in clear early frames. This was a manual sample, not a detector validation.
+- Next checkpoint diagnostic: when the rolling file reaches global step 1,050, pin its atomically published bytes outside shared memory. Verify step 1,050, DMD step 50, positive EMA count and teacher hash. Compare its 0468 rollout against warm-end on both seeds and identical ticks and noise. Preserve the two-drive 1,250 comparison and signed gates.
+- Astra proposed replaying a late region with a matched recent reset to test the role of history. The experimental reset is separate from the required matched cold reference. Decisions requiring a second review remain open. Neon quota-limited and Fable paused.
 
 ## 2026-11-29 15:20 UTC — warm student finds some cars on one seed; native 4k teacher is weak
 - Both diagnostics completed. On scene-0468 (200 frames, 184 accepted, 40 placement ticks per seed), warm S2 car F1 was 0.086 / 0.000 vs signed A@20k 0.822 / 0.810. Road IoU was 0.378 / 0.337. Seed 0 had 16/243 matched ID transitions and 4/243 eligible W transitions. Seed 1 had none for either. At tick 50 both seeds miss the close left car. At tick 100 both frames show heavy corruption. The matched-cold drift comparison remains pending.

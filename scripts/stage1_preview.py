@@ -134,22 +134,22 @@ def montage(views, fnt):
 
 
 def compose(cams, key, model, stamp, fnt, fnt_s, guide=None):
-    """one strip: header (stamp + column labels) over [cameras | guide (the model's input, decoded) | answer key | model]
-    (Fable 29 Nov 08:30: the guide column shows whether misplaced cars come from the input or from early training)"""
-    G = KW if guide is not None else 0
-    W = 3 * VW + 2 * KW + G
-    fr = Image.new("RGB", (W, HDR + KH), (0, 0, 0))
-    fr.paste(cams, (0, HDR))
-    if guide is not None:
-        fr.paste(guide, (3 * VW, HDR))
-    fr.paste(key if key is not None else grey(KW, KH, "answer key missing", fnt), (3 * VW + G, HDR))
-    fr.paste(model, (3 * VW + G + KW, HDR))
+    """one frame, a 2 x 2 grid (owner 29 Nov: the 1-row strip was far too wide to watch):
+       stamp row, then [real cameras | guide (model input, decoded)] over [answer key | model]"""
+    ST, LB = 22, 22
+    W, H = 2 * KW, ST + 2 * (LB + KH)
+    fr = Image.new("RGB", (W, H), (0, 0, 0))
+    cw = KW; ch = int(round(cams.height * KW / cams.width))
+    cells = [(cams.resize((cw, ch), Image.BILINEAR), "real cameras (6 views)", (KH - ch) // 2),
+             (guide if guide is not None else grey(KW, KH, "guide n/a", fnt), "guide (model input)", 0),
+             (key if key is not None else grey(KW, KH, "answer key missing", fnt), "answer key", 0),
+             (model, "model (Wan S1 preview)", 0)]
     d = ImageDraw.Draw(fr)
     d.text((8, 3), stamp, fill=(255, 255, 255), font=fnt)
-    labs = [(8, "real cameras (6 views)")] + ([(3 * VW + 8, "guide (model input)")] if guide is not None else []) + \
-           [(3 * VW + G + 8, "answer key"), (3 * VW + G + KW + 8, "model (Wan S1 preview)")]
-    for x, lab in labs:
-        d.text((x, 24), lab, fill=(255, 220, 120), font=fnt_s)
+    for i, (im, lab, dy) in enumerate(cells):
+        x, y = (i % 2) * KW, ST + (i // 2) * (LB + KH)
+        fr.paste(im, (x, y + LB + dy))
+        d.text((x + 8, y + 4), lab, fill=(255, 220, 120), font=fnt_s)
     return fr
 
 
@@ -348,8 +348,8 @@ def selftest(a):
             mod = Image.fromarray(rng.integers(0, 255, (KH, KW, 3), dtype=np.uint8))
             frames.append(compose(montage(views, fnt), key if q % 7 else None, mod,
                                   f"update 3000   ·   scene-01{di}0  (dev, unseen)   ·   tick {q}   ·   window {q // 20 + 1}/2", fnt, fnt_s))
-    check(frames[0].size == (3 * VW + 2 * KW, HDR + KH) and frames[0].size[0] % 2 == 0 and frames[0].size[1] % 2 == 0,
-          f"strip size {frames[0].size} (even for yuv420p)")
+    check(frames[0].size == (2 * KW, 22 + 2 * (22 + KH)) and frames[0].size[0] % 2 == 0 and frames[0].size[1] % 2 == 0,
+          f"grid size {frames[0].size} (even for yuv420p)")
     out = a.out_dir or tempfile.mkdtemp(prefix="s1prev_selftest_", dir=os.environ.get("TMPDIR"))
     a.out_dir = out
     finish(a, 3000, frames, {"_t0": time.time(), "step": 3000, "ckpt": "FAKE", "ckpt_sha16": "0" * 16,

@@ -1,5 +1,11 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 18:56 UTC — the 1,000-update still fork loses car placement
+- Training 3759258 finished and saved 1,000 updates at 1.31 s/update, with 8.88 GB peak allocated. Eval 3759263 completed. All three arms used the same signed scorer and the same accepted placement ticks (22 per seed on 0043, 40 on 0468).
+- Car F1 still / unchanged teacher / A@20k was 0.035 / 0.144 / 0.271 and 0.046 / 0.224 / 0.281 on 0043. On 0468 it was 0.101 / 0.317 / 0.822 and 0.177 / 0.212 / 0.810. On 0468 still recall was 0.141 / 0.203 versus teacher 0.453 / 0.328. The still fork drew more unmatched cars on three of four replays. Old teacher and stills use different conditioning and temporal windows.
+- Inspected 0468 seed 0 at ticks 50, 100 and 155. At 50 the still fork drops the nearby sedan and adds trucks. At 155 it adds a row of cars on the left. The local 16:9 comparison plays 40 placement frames at 2 fps from `pulled/wan_still_nov29/eval_1000`.
+- Queued inference diagnostic 3759472 on a 2080 Ti. It restores the teacher's camera-only depth guide to the same still checkpoint on 0468 while keeping the DINOv2 features, rays, ticks, noise, and one-frame sampler identical. Verify the guide-off replay and score bindings on both seeds before interpreting guide-on. This checkpoint trained with a zero guide, so the probe tests an inference-time change. A negative result cannot rule out training with the guide. No longer training or short-video adaptation is underway.
+
 ## 2026-11-29 18:23 UTC — pinned teacher scored and the still run saved 500
 - Baseline job 3759236 completed. Against the 10k teacher with the same 30-step sampler, windows, and accepted placement ticks, car F1 went from 0.059 / 0.234 to 0.144 / 0.224 on dev scene 0043, and from 0.187 / 0.194 to 0.317 / 0.212 on 0468. A@20k scored 0.271 / 0.281 and 0.822 / 0.810 respectively. Unmatched detections per accepted frame changed from 1.56 / 1.68 to 1.89 / 2.17 on 0043, and from 2.91 / 2.73 to 2.09 / 3.03 on 0468.
 - Verified scorer identity and the 0468 seed-0 RGB hash against the metrics. Inspected matched ticks 50, 100 and 155. The 14,086 model still adds a white car at 50 and 155. The 20-second comparison uses fixed cameras and noise. Local files are in `pulled/wan_still_nov29/baseline`. This is a two-drive diagnostic.

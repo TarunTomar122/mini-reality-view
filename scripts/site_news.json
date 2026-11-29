@@ -1,5 +1,16 @@
 [
  {
+  "when": "29 Nov, 16:20",
+  "text": "In the 12,000-update preview, the lane centreline looks clearer on one drive. On the construction drive, the right barrier row visible at 10,000 disappears. The nearby left car at the junction is still missing.",
+  "img": "figs/wan_s1_10k_12k.jpg",
+  "video": "videos/wan_s1_preview_u12000.mp4"
+ },
+ {
+  "when": "29 Nov, 16:20",
+  "text": "Matched teacher checkpoints on the second drive. At 30 steps, car F1 improves from 0.043 and 0.073 at 4,000 to 0.187 and 0.194 at 10,000 across the same seeds. Some extra cars remain.",
+  "img": "figs/wan_teacher_4k_10k_scene0468.jpg"
+ },
+ {
   "when": "29 Nov, 15:50",
   "text": "The 10,000-update teacher improves placement on the same first drive using 30 rendering steps. Across two seeds, car F1 goes from 0.040 and 0.052 to 0.059 and 0.234. Model A scored 0.271 and 0.281. On the second drive, the 10k teacher draws the close left car in the sampled frames, but whole-drive car F1 stays below 0.20.",
   "img": "figs/wan_teacher10k_placement.jpg"

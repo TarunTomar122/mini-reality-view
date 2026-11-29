@@ -1,5 +1,11 @@
 [
  {
+  "when": "29 Nov, 14:42",
+  "text": "At 10,000 updates the teacher draws construction barriers on both sides at the matched frame. At the junction the invented near-right row of parked cars is gone, but the real near-left car is still missing. These are fixed preview clips.",
+  "img": "figs/wan_s1_6k_10k.png",
+  "video": "videos/wan_s1_preview_u10000.mp4"
+ },
+ {
   "when": "29 Nov, 14:30",
   "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher’s usual preview uses 30 steps.",
   "img": "figs/wan_s2_warm1000_tick50.png",

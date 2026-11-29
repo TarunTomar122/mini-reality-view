@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 13:49 UTC — training check
+- S1 job 3758273 reached 9,300 (2.49 s/update). The preview watcher is running; the latest rendered preview is 6k and the next is scheduled at 10k.
+- S2 job 3758612 reached 850/1,000 warm updates (12.17 s/update). Only its rolling checkpoint exists so far. The one-drive comparison will use the numbered 1,000 checkpoint once saved.
+
 ## 2026-11-29 13:30 UTC — hourly council review (checked through 13:41)
 - Astra verified the production trainer and renderer checkpoint fields. The first rehearsal drive, scene-0043, has 109 ticks; the signed late-drift and ghost-growth checks require 170 uninterrupted ticks. Both signed reference seeds have 96 accepted ticks and 22 placement ticks (0 through 105 by 5).
 - Real input check 3758699 completed on CPU. It loaded the pinned S1@4k checkpoint and the production renderer verified the manifest-bound guides, source maps, and camera tokens for all 109 ticks (6 views × 777 patches). GPU rendering and real output scores are pending.

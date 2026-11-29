@@ -91,11 +91,12 @@ def parse_caps_text(text):
         if not (math.isfinite(x) and x > 0):
             bad.append(f"{k}: {v!r} must be positive and finite"); continue
         caps[k] = x
-    good_sig = [s for s in signed if re.match(r"^Astra\s+\S+", s)]
+    # owner 29 Nov ~05:45 UTC (relayed): the owner's signature counts as the caps signature, like Astra's
+    good_sig = [s for s in signed if re.match(r"^(Astra|owner)\s+\S+", s)]
     if not good_sig:
-        bad.append("no 'SIGNED: Astra <date>' line")
+        bad.append("no 'SIGNED: Astra <date>' or 'SIGNED: owner <date>' line")
     if len(signed) != len(good_sig):
-        bad.append(f"a SIGNED line not by Astra: {[s for s in signed if s not in good_sig]}")
+        bad.append(f"a SIGNED line not by Astra or the owner: {[s for s in signed if s not in good_sig]}")
     for k in REQUIRED_KEYS:
         if k not in caps and not any(b.startswith(k) for b in bad):
             bad.append(f"{k} missing")

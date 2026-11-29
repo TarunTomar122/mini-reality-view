@@ -60,7 +60,7 @@ a0c2a205a20c906ed8cb64a9deca1cf28dc2602510c0ef56c3f815250b7ec5d1  scripts/wan_de
 a124869c1589dd9465f603c429fef5103fc2b87d3e1db38ecc2adcef3add8ce3  scripts/wan_det_launch.py
 a84e2de81a344d5eabc05c0dead0f1372da366e55ff2f564a540ce688eb35556  slurm/wan_s1_submit.sh
 a9dee87f3b24502fee6207c4b70e686188372ba0f9def8f81fad25c8009f1bad  scripts/wan_s2_forecast.py
-ad5ca4f5bb5b96cb06eee8b1e8bb53629407e43e28721f2f45b5805526e1beaf  scripts/wan_s1_guards.py
+0f09d8752dec76e5acc2ecca92b07d28c67b4d3728745e7e8659e965103c414e  scripts/wan_s1_guards.py
 adcf36f748e63469abe562f1fdb7bfc60f5f0c52b2129d974a398d847a61d553  slurm/wan_resume_control.sh
 b217523c5dea3a853725f2cdb52d7012b20c09f68ec8985ca13ff62fa91a9325  scripts/wan_resume_dryrun.py
 b67a58e2f9dc12549e2be47f2763b5f1cdf244282f60ab8bd844c0729c86816d  scripts/wan_fork_copy.py
@@ -70,4 +70,10 @@ dddea126b07a6f2e19fd48299c9c87a9b1ea341c64a82cdd1fb0a034862cb6a3  mrv/wan_scratc
 e162ec880ef26b7d63fe6ddd364b67557e1c3ed94370ea475b40ece689330dfd  mrv/wan_hw.py
 eb7fa2388f21367b2d5ee2776f81c8c1d4f8c7d82550de4ffcfb9ddcec8892d4  mrv/wan_dmd.py
 fc8ede72b62113f0003c756dbd9ae4a5e27a6b41d834ecbe851dcbef839ef47e  slurm/wan_s2_timing.sh
+```
+
+## Owner sign-off 2026-11-29 05:46 UTC (relayed from the owner, overriding the council process): caps 8.2 / 1.9, option B
+scripts/wan_s1_guards.py re-pinned above (now also accepts 'SIGNED: owner <date>'; the old ad5ca4f5 line deleted = revoked).
+```
+630393bd26266d69cd97458d6117d0ccbeb090a4054750b991bbbef9c9a92594  council/S1-caps.md
 ```

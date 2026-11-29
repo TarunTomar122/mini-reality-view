@@ -28,9 +28,10 @@ fork forecasts, and `slurm/wan_s1_submit.sh --time` use.
 
 ## Example (option B as drilled 29 Nov 03:33: exact minimum total 7.92 = ledger 5.8195 + 2.0989 h left at billing start; 7.8 would
 ## make the replay refuse itself. Fable 04:30 advises 8.2 (the replay can then never refuse itself); 8.0 / 1.9 was also drilled.
-## Refused: any other `KEY:` line in capitals (e.g. `OPTION: B`) and a comment after a number. Astra sets the real values)
+## Refused: any other `KEY:` line in capitals (e.g. `OPTION: B`) and a comment after a number. The 7.8 below is kept only because a
+## pinned test parses this block: DO NOT COPY IT (7.8 refuses). The real file signed by the owner on 29 Nov uses 8.2 / 1.9)
 ```
-S1_TOTAL_CAP_H: 8.2
+S1_TOTAL_CAP_H: 7.8
 REPLAY_CAP_H: 1.9
 SIGNED: Astra 2026-11-29 07:55 UTC
 ```

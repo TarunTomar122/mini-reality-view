@@ -28,21 +28,28 @@ Soft: ~41 % rests on one measured copy rate, ~46 % on process start-ups (64-878 
 | C replay + forks in one allocation (needs a new script) | 1.05 / 2.19 / 3.15 | 8.01 / 8.97 | 17,500 / 16,250 |
 | D no raise | 0 | 5.82 | S1 stays stopped |
 | E stage the 93.5 GB BEFORE the bill (Fable 01:30, untested arithmetic) | ~0.74 typ / 1.22 worst | ~6.6 / 7.0 | GO under today's caps |
-- B needs your signature that an exact replay unlocks production job 1 only (scoped line, --scope job1), and caps of about
-  S1_TOTAL_CAP_H 7.8 with REPLAY_CAP_H >= 1.9 (7.8 total = Fable's corrected figure for the time-left check).
-- E needs one more rehearse-and-pin round after a yes, and /disk/scratch keeping files after the job that wrote them ends
-  (persist check running tonight).
+- B needs your signature that an exact replay unlocks production job 1 only (scoped line, --scope job1), and caps of at least
+  S1_TOTAL_CAP_H 7.95 with REPLAY_CAP_H >= 1.9 (guard 02:30: the replay job can leave up to 2.10 h at billing start, and 7.8 - 5.82
+  = 1.98 h would refuse it; the 01:38 drill passed with 8.2).
+- E needs edits to PINNED files, not only a new rehearsal: the S1 submit chain's prep step sweeps scratch folders without a
+  receipt, so data staged before the bill would be deleted unless that code changes; then re-rehearse and re-pin. It also needs
+  /disk/scratch to keep files after the writing job ends (tonight's check covers ~38 min only).
 - Every option except D clears the 13,200-update floor even at worst; the binding limits are the caps and the clock.
 
 ## Findings tonight you may want
-- The process start-up (64-878 s) is mostly importing the Python environment from the shared disk. An idle venv took 676 s for
-  `import torch, diffusers, peft`; a warm one took ~95-115 s (a floor of unknown cause tonight). The warmer job is offered as free
-  insurance, priced at zero.
+- The process start-up (64-878 s) is mostly importing the Python environment from the shared disk: an idle venv took 676 s for
+  `import torch, diffusers, peft`. Later readings varied from ~95-115 s (01:30) to 5.4 s (02:00, right after another job imported the
+  same libraries, so cached); the cause of the variation is unknown and the 676 s cold case was not re-measured. A venv copy on
+  /disk/scratch imported in 4.4 s, but only partly switched over (the standard library still came from the shared disk). The warmer
+  job is offered as free insurance, priced at zero.
 - /disk/scratch kept its files for 6 h while /dev/shm was wiped ~14 times. The likeliest cause is the system clearing a user's
   shared memory when their last session on the node ends (unproven). S1 stages on /disk/scratch.
 - S2: Astra 17:30's precondition (CPU cycle with real data, real losses, role isolation) is met: 3757923 / 3757975 PASS, both
   layouts, 18 checks. Rehearsed on 1g. Billed S2 timing waits for your ruling. Fable predicts the S2 cycle will miss the 133 s that
   the 770-update rule allows (~172 s even at 3x).
+
+- Pins: 21 / 22 S1-gate files + 14 / 14 S2-timing files pinned ~02:22 on the guard stand-in's verdict (council/FREEZE-s1.md, last
+  block), read-only on both sides.
 
 ## To decide / sign
 1. Option (A-E) and the caps file values (write council/S1-caps.md; the builder pins its line).

@@ -22,15 +22,13 @@ export MRV_ALLOC_T0=$(date +%s.%N)
 # then charges everything else. Nothing is written to the gate registry; the CPU comparison (bitwise at 9 and 16, the two
 # frozen-checker reports archived as "deterministic replay", uncapped counts, per-update cost) records evidence only:
 #   M=$(.venv/bin/python -m mrv.wan_stage need --manifest data/wan_manifest_v1.json --no_dev)      # ~170G
-#   sbatch -w saxa --gres=gpu:h200_3g.71gb:1 --cpus-per-task=8 --mem=$M --time=<time_limit printed by scripts/wan_replay_forecast.py> \
+#   sbatch -w saxa --gres=gpu:h200_3g.71gb:1 --cpus-per-task=8 --mem=$M --time=<any limit within the partition> \
 #          -J wan-det -o logs2/%x-%j.out slurm/wan_det_resume.sh
 #   sbatch -d afterany:<that job> --cpus-per-task=4 --mem=32G --time=0:30:00 -J wan-detcmp -o logs2/%x-%j.out \
 #          slurm/py.sbatch scripts/wan_det_compare.py --job <that job>
 # Refuses to start unless the launcher and the comparison are pinned in council/FREEZE-s1.md (Neon-verified); since the guard 23:30
-# round also this script itself, scripts/wan_tests.py and scripts/wan_s1_guards.py. Guard 23:30 mechanical stops
-# (scripts/wan_s1_guards.py): M2 BEFORE the heartbeat, this job's time LEFT at that moment (squeue %L; Fable 00:30 (a)5) must be
-# <= S1_TOTAL_CAP_H - the S1 ledger, the cap read from the signed, pinned council/S1-caps.md (absent: 7.5; present but unsigned /
-# unpinned: refused, exit 2, checked again right after the pin loop), else it refuses unbilled (exit 2); M1 after R, the restore record must say it built Wan from the staged scratch folder, else the replay
+# round also this script itself, scripts/wan_tests.py and scripts/wan_s1_guards.py. No compute plan (owner, 29 Nov): no caps file,
+# budget or ledger stop. Guard M1 (scripts/wan_s1_guards.py staged) after R: the restore record must say it built Wan from the staged scratch folder, else the replay
 # is INVALID (exit 3: never a silent Lustre / HF-cache load inside the bill).
 # Fable 18:30 signed dry-run rule: the real run also refuses to start (before its heartbeat) unless the OFF-LEDGER dry-run record
 # runs/dryrun/<sha256 of this script>.json exists, passed, and pins exactly the current hashes of this script and every helper
@@ -58,9 +56,8 @@ if [ "$REHEARSAL" = 1 ]; then  # off-ledger dry run: no pin check (Neon verifies
             scripts/wan_det_smoke_model.py scripts/wan_det_dryrun.py scripts/wan_fork_copy.py mrv/wan_scratch.py scripts/wan_tests.py scripts/wan_s1_guards.py
   echo "REHEARSAL start $(date -u) on $(hostname) job $J (off-ledger) stage=$STAGE"
   $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }
-  # guard 23:30 M1 / M2: the stops' refusal paths, then this job's real limit vs the real ledger (reported only: no bill here)
+  # guard 23:30 M1: the checks' refusal paths
   $PY scripts/wan_s1_guards.py selftest || { echo "REHEARSAL FAIL: scripts/wan_s1_guards.py selftest"; exit 3; }
-  $PY scripts/wan_s1_guards.py budget --job $J --ledger $LEDGER --report || { echo "REHEARSAL FAIL: the budget stop could not read this job's time limit"; exit 3; }
   trap '$PY -m mrv.wan_scratch rm "$STAGE"' EXIT
   $PY scripts/wan_det_dryrun.py --make --stage $STAGE --manifest $MANIFEST; RC=$?
   echo "REHEARSAL done $(date -u) rc=$RC"; exit $RC
@@ -72,7 +69,6 @@ for f in slurm/wan_det_resume.sh scripts/wan_det_launch.py scripts/wan_det_compa
   grep -q "$(sha256sum $f | cut -d' ' -f1)  $f" council/FREEZE-s1.md || { echo "DET_RESUME refused: $f not pinned in council/FREEZE-s1.md"; exit 2; }
 done
 $PY scripts/wan_det_dryrun.py --check || { echo "DET_RESUME refused: no matching off-ledger dry-run record (run REHEARSAL=1 first)"; exit 2; }
-$PY scripts/wan_s1_guards.py caps || { echo "DET_RESUME refused (unbilled): council/S1-caps.md is present but not signed by Astra / not pinned, see above"; exit 2; }
 O=runs/wan_det_resume_$J; mkdir -p $O
 SM=runs/wan_ctest_detsmoke_$J; S=runs/wan_ctest_detS_$J; D1=runs/wan_ctest_detD1_$J; D2=runs/wan_ctest_detD2_$J
 for d in $SM $S $D1 $D2; do [ -e $d ] && { echo "$d exists: refusing to reuse"; exit 2; }; done
@@ -80,15 +76,12 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null
 sha256sum scripts/train_wan_teacher.py scripts/wan_det_launch.py scripts/wan_det_compare.py scripts/wan_restore_check2.py scripts/wan_fork_copy.py \
           mrv/wan_scratch.py slurm/wan_det_resume.sh scripts/wan_s1_guards.py $MANIFEST
 echo "start $(date -u) on $(hostname) deterministic replay micro=$MICRO grad_ckpt=$GRAD_CKPT sdpa=$SDPA manifest=$MANIFEST stage=$STAGE"
-echo "MRV_ALLOC_T0 $MRV_ALLOC_T0"   # Fable 00:30 (a)6: scripts/wan_fork_forecast.py prices each launcher start from its "== HH:MM:SS" line with this
+echo "MRV_ALLOC_T0 $MRV_ALLOC_T0"
 $PY scripts/wan_tests.py > /dev/null || { echo "WAN_TESTS failed"; exit 3; }   # BEFORE the billed heartbeat (Neon 17:30)
 $PY -m mrv.wan_stage memcheck --manifest $MANIFEST --no_dev || { echo "memory request too small for the stage-in"; exit 9; }   # C4: --mem stays 170G
 $PY -m mrv.wan_scratch sweep                                        # C2: leftovers of jobs no longer in squeue, exact names only
 [ -e "$STAGE" ] && { echo "$STAGE exists before this job staged: refusing"; exit 2; }
 $PY -m mrv.wan_scratch free --min_gb 150 || { echo "DET_RESUME refused (unbilled): < 150 GB free on /disk/scratch"; exit 2; }   # C3
-# guard 23:30 M2 / Fable 00:30 (a)5: the LAST check before the bill: this job's time LEFT now must fit in the S1 cap (council/S1-caps.md or 7.5) - ledger
-$PY scripts/wan_s1_guards.py budget --job $J --ledger $LEDGER --out $O/budget.json \
-  || { echo "DET_RESUME refused (unbilled): this job's time left at billing start exceeds the S1 budget left (cap - ledger), or the caps file is refused, see above"; exit 2; }
 export WAN_LEDGER_OUTER=1
 $PY -m mrv.wan_plan beat $LEDGER alloc_det_resume & BEAT=$!
 stop_beat() { kill -TERM $BEAT 2>/dev/null; wait $BEAT 2>/dev/null; }

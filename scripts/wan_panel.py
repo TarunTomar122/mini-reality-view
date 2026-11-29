@@ -3,17 +3,16 @@
 panel itself is unchanged (6 drives x 2 seeds, every eligible tick, four modes, swap, shared-mode references, six valid donors;
 every signed bar unchanged):
 
---phase render (H200 slice, charged to the S1 ledger; slurm/wan_panel.sh <ckpt> <name> <stage>):
+No compute plan (owner, 29 Nov): no budget, cap or ledger refusal anywhere; the ledgers are elapsed-time logs only.
+--phase render (H200 slice; slurm/wan_panel.sh <ckpt> <name> <stage>):
    0. swap preflight (CPU, scripts/wan_swap_preflight.py): six valid assignments at the rollout's window size, else no GPU work;
-   1. budget: refuses if ledger + the MEASURED render-only panel cost (timing.json forecast_final: panel_h_total priced at the
-      load-once rollout rate, panel_cost_basis "render_only_load_once") > --budget_hours; the deadline is enforced while it runs;
    2. production check (S1b 11) and the 24 h / final marker rules;
    3. ONE scripts/wan_rollout.py --plan process renders hybrid / guide / tokens / none at fixed noise, the swap run and every
       shared-mode reference with Wan loaded ONCE (per-run state / RNG reset); each mode run must be full length;
    4. writes <wroot>/<name>_rgb_manifest.json (sha256 + RGB sha + ticks of every rendered file) + .sha256 and <name>_render.json;
       the slice is released. Scoring is NOT done on the slice.
-scoring (2080 Ti jobs, slurm/wan_score.sh panel <name> <what> <i/n>; own ledger runs/wan_score_ledger.jsonl with cap 1.25 x the
-   measured scoring GPU-h of one panel, reported separately): scripts/wan_score.py -> m_<name>_<what>_dev.shard<i>of<n>.json.
+scoring (2080 Ti jobs, slurm/wan_score.sh panel <name> <what> <i/n>; elapsed-time log runs/wan_score_ledger.jsonl):
+   scripts/wan_score.py -> m_<name>_<what>_dev.shard<i>of<n>.json.
 --phase decide (CPU, no slice time): requires the bound 2080 Ti scorer-parity PASS (A@20k replay + sharded == unsharded;
    mrv.wan_plan.score_parity_ok); reads ONLY score shards whose binding names the RGB manifest this panel rendered (sha) and the
    parity record's device / scorer / adapter / SD VAE; every run present; merges the shards per scoring, then: signed
@@ -44,10 +43,6 @@ p.add_argument("--count_list", default="runs/count/count_A20k_dev_k3.json")
 p.add_argument("--lists", default="data/temporal_lists.json"); p.add_argument("--enc", default="data/enc_tpv10")
 p.add_argument("--ledger", default="runs/wan_s1_ledger.jsonl")
 p.add_argument("--score_ledger", default="runs/wan_score_ledger.jsonl")
-p.add_argument("--budget_hours", type=float, default=24.0, help="36 after the one signed extension")
-p.add_argument("--panel_estimate_h", type=float, default=None, help="override of the measured render-only panel cost (hours)")
-p.add_argument("--timing_json", default="", help="timing.json with forecast_final (default: newest runs/wan_timing_*/timing.json)")
-p.add_argument("--poll_s", type=float, default=30.0, help="ledger deadline check interval while a step runs")
 p.add_argument("--swap_at", type=int, default=50)
 p.add_argument("--rollout_args", default="", help="extra flags for wan_rollout.py, e.g. '--steps 30 --cfg 1.0' (no --max_ticks)")
 a = p.parse_args()
@@ -72,33 +67,13 @@ def fail(msg, note="failed"):
     LEDGER.stop(note); raise SystemExit(f"PANEL_FAIL {msg}")
 
 
-def cap():
-    if a.phase == "decide":
-        return
-    h = LEDGER.hours()
-    if h >= a.budget_hours:
-        fail(f"budget: S1 ledger {h:.2f} h >= {a.budget_hours} h", "budget")
-
-
 def run(cmd, what):
-    """one step; on the slice the S1 deadline is enforced WHILE it runs (Astra 08:30): the ledger is polled every --poll_s seconds
-    and the step is terminated (TERM, then KILL) when the cap is reached"""
-    cap()
+    """one step (no compute plan: no ledger deadline; only the Slurm --time stops a job)"""
     t = time.time(); print("RUN", " ".join(cmd), flush=True)
     import tempfile
     with tempfile.TemporaryFile("w+") as fo, tempfile.TemporaryFile("w+") as fe:
         pr = subprocess.Popen(cmd, stdout=fo, stderr=fe, text=True)
-        while pr.poll() is None:
-            try:
-                pr.wait(timeout=a.poll_s)
-            except subprocess.TimeoutExpired:
-                if a.phase != "decide" and LEDGER.hours() >= a.budget_hours:
-                    pr.terminate()
-                    try:
-                        pr.wait(timeout=60)
-                    except subprocess.TimeoutExpired:
-                        pr.kill()
-                    fail(f"budget reached during {what}: S1 ledger {LEDGER.hours():.2f} h >= {a.budget_hours} h", "budget")
+        pr.wait()
         fo.seek(0); fe.seek(0); out, err = fo.read(), fe.read()
     timing[what] = round(time.time() - t, 1)
     if pr.returncode:
@@ -224,7 +199,7 @@ def pin(raw, dst):
 
 # ================================================================================================ render (slice)
 if a.phase == "render":
-    # 0. swap preflight FIRST (Astra S1c item 3), before any GPU work or budget is spent
+    # 0. swap preflight FIRST (Astra S1c item 3), before any GPU work
     run([PY, "scripts/wan_swap_preflight.py", "--lists", a.lists, "--enc", a.enc, "--swap_at", str(a.swap_at), "--window_latents", str(WIN), "--out", DJ],
         "swap preflight")
     # Astra t2 item 15: ONE snapshot per input: the donor plan and the checkpoint are read once, hashed, parsed from those bytes and
@@ -234,26 +209,6 @@ if a.phase == "render":
     DJP = pin(_draw, f"{a.wroot}/{a.name}_donors_pinned.json")
     if len(DON) != 6 or not PLAN.get("ok") or any(v is None for v in DON.values()):
         fail(f"swap preflight: need six qualifying assignments, got {DON}")
-    # 1. budget: the measured RENDER-ONLY panel cost (load-once rate) + shared references of this run's actual donor plan
-    used = LEDGER.hours()
-    if a.panel_estimate_h is None:
-        tj = a.timing_json or (sorted(glob.glob("runs/wan_timing_*/timing.json"), key=os.path.getmtime) or [""])[-1]
-        try:
-            FC = json.load(open(tj))["forecast_final"]
-            if FC.get("panel_cost_basis") != "render_only_load_once":
-                raise ValueError("legacy forecast (scoring priced on the slice): re-run MODE=timing")
-            if (FC.get("panel_settings") or {}) != {"window_latents": WIN, "swap_at": a.swap_at}:
-                raise ValueError(f"forecast priced {FC.get('panel_settings')}, panel uses window {WIN} / swap {a.swap_at}")
-            if FC.get("rollout_window_latents") != WIN:  # Astra S1g 4b
-                raise ValueError(f"forecast rates measured at rollout window {FC.get('rollout_window_latents')}, panel uses window {WIN}")
-            EST = WP.panel_with_shared_h(float(FC["panel_base_h"]), DON, float(FC["roll_tick_s"]), float(FC.get("shared_ref_start_s", 0.0)))
-        except Exception as e:  # noqa: BLE001
-            fail(f"no measured panel cost for these settings ({tj!r}: {type(e).__name__}: {e}); rerun scripts/wan_forecast.py with "
-                 f"--window_latents {WIN} --swap_at {a.swap_at}, or pass --panel_estimate_h")
-    else:
-        EST = a.panel_estimate_h
-    if used + EST > a.budget_hours:
-        fail(f"budget: ledger {used:.2f} h + measured render-only panel cost {EST:.2f} h > {a.budget_hours} h", "budget")
     _craw = open(a.ckpt, "rb").read(); CK_SHA256 = hashlib.sha256(_craw).hexdigest()  # the rolling ckpt.pt may change later
     CKP = pin(_craw, f"{a.wroot}/{a.name}_ckpt_pinned.pt")
     CK = torch.load(io.BytesIO(_craw), map_location="cpu", weights_only=False); del _craw
@@ -303,13 +258,12 @@ if a.phase == "render":
     json.dump(MAN, open(MANP, "w"), indent=1, sort_keys=True)
     msha = WP._sha_file(MANP)
     open(MANP + ".sha256", "w").write(f"{msha}  {os.path.basename(MANP)}\n")
-    over = LEDGER.hours() > a.budget_hours  # the last step may have finished between deadline polls
-    rec = {"ckpt": a.ckpt, "name": a.name, "stage": a.stage, "step": step, "production": PROD, "mode_why": mode_why, "panel_estimate_h": EST,
+    rec = {"ckpt": a.ckpt, "name": a.name, "stage": a.stage, "step": step, "production": PROD, "mode_why": mode_why,
            "rgb_manifest": MANP, "rgb_manifest_sha": msha, "window_latents": WIN, "swap_preflight": DJ, "timing_s": timing,
-           "render_slice_h": round((time.time() - T0) / 3600, 3), "ledger_hours": round(LEDGER.hours(), 3), "budget_exceeded": over,
+           "render_slice_h": round((time.time() - T0) / 3600, 3), "ledger_hours": round(LEDGER.hours(), 3),
            "plan_load_s": PT["load_s"]}
     json.dump(rec, open(RENDER, "w"), indent=1, default=str)
-    print("WAN_PANEL_RENDERED", json.dumps({k: rec[k] for k in ("name", "step", "rgb_manifest_sha", "render_slice_h", "budget_exceeded")}), flush=True)
+    print("WAN_PANEL_RENDERED", json.dumps({k: rec[k] for k in ("name", "step", "rgb_manifest_sha", "render_slice_h")}), flush=True)
     print(f"next: score on 2080 Ti jobs (slurm/wan_score.sh panel {a.name} <what> <i/n> for {SCORINGS}), then "
           f"scripts/wan_panel.py --phase decide --ckpt {a.ckpt} --name {a.name} --stage {a.stage}", flush=True)
     LEDGER.stop(); raise SystemExit(0)
@@ -321,8 +275,6 @@ RD = json.load(open(RENDER))
 MSHA = WP._sha_file(MANP)
 if RD["rgb_manifest_sha"] != MSHA or open(MANP + ".sha256").read().split()[0] != MSHA:
     fail(f"{MANP} changed after rendering")
-if RD.get("budget_exceeded"):
-    fail("the render finished over the S1 budget: no verdict")
 M = json.load(open(MANP))
 if os.path.abspath(M["ckpt"]) != os.path.abspath(a.ckpt) or RD["stage"] != a.stage:
     fail(f"render record is for {M['ckpt']} / {RD['stage']}, decide asked for {a.ckpt} / {a.stage}")
@@ -342,7 +294,7 @@ DON = M["donor_plan"]["donors"]  # the copy stored at render (never the mutable 
 import glob as _g
 LAG_IN = {os.path.basename(f): WP._sha_file(f) for f in sorted(_g.glob(f"{a.a_roll.rstrip('/')}/*_s[0-9]*.pt"))}
 RECEIPTS = {}
-USED = []  # receipts of every shard the decision accepted (reconciled with the score ledger before publication)
+USED = []  # receipts of every shard the decision accepted (count recorded)
 _rp = f"{a.wroot}/{a.name}_score_runs.jsonl"
 if os.path.exists(_rp):
     for _line in open(_rp):
@@ -446,26 +398,15 @@ res["swap"] = {**SWAP, "runs": runs, "donor_plan": DON, "train_dropout_marginals
 # decision
 res["decision"] = WP.decide_s1(CMP, step, a.stage, SWAP, PROD, MODES_OK, prior)
 SL = WP.Ledger(a.score_ledger, f"score_{a.name}", write=False)
-DTX = int(M["dev_ticks_x_seeds"])
-_cap = WP.score_cap_h(DTX, float(PR["score_tick_s"]))
-if not os.path.exists(a.score_ledger):
-    fail(f"scoring ledger {a.score_ledger} missing: no publication", "budget")
-# Astra t1 / t2 item 14: every accepted shard's worker charged and finished, no live worker, total within the cap
-_ok_s, _why_s, _spent = WP.reconcile_scoring(USED, WP.Ledger.read(a.score_ledger), f"score_{a.name}", _cap)
-if not _ok_s:
-    fail(f"scoring ledger {a.score_ledger}: {_why_s}", "budget")
-res["scoring"] = {"ledger": a.score_ledger, "gpu_h": round(SL.by_kind().get(f"score_{a.name}", 0.0), 3),
-                  "cap_h": round(WP.score_cap_h(DTX, float(PR["score_tick_s"])), 3), "device": PR["device"],
-                  "note": "2080 Ti scoring hours: own ledger and cap, reported separately from the S1 slice budget"}
+res["scoring"] = {"ledger": a.score_ledger, "gpu_h": round(SL.by_kind().get(f"score_{a.name}", 0.0), 3), "device": PR["device"],
+                  "accepted_receipts": len(USED), "note": "2080 Ti scoring hours: elapsed-time log, information only"}
 res["timing_s"] = timing; res["render_slice_h"] = RD["render_slice_h"]
 res["ledger_hours"] = round(LEDGER.hours(), 3); res["ledger_by_kind"] = LEDGER.by_kind()
-if LEDGER.hours() > a.budget_hours:  # Astra S1c item 4
-    res["decision"]["verdict"] = f"INVALID (S1 budget exceeded at publication: {LEDGER.hours():.2f} h > {a.budget_hours} h; no marker)"
 json.dump(res, open(f"{a.wroot}/{a.name}_panel.json", "w"), indent=1, default=str)
 if a.stage == "24h" and step >= WP.FLOOR_UPDATES and not res["decision"]["verdict"].startswith(("INVALID", "unresolved")):
     json.dump({"verdict": res["decision"]["verdict"], "panel": f"{a.wroot}/{a.name}_panel.json", "step": step, "ckpt": a.ckpt},
               open(MARK, "w"), indent=1)
 print("WAN_PANEL", json.dumps({"step": step, "stage": a.stage, "verdict": res["decision"]["verdict"], "gates": res["decision"]["gates"],
                                "swap_blocked": SWAP["blocked"], "modes": {k: v["car_f1"].get("A") for k, v in res["modes"].items()},
-                               "scoring_gpu_h": res["scoring"]["gpu_h"], "scoring_cap_h": res["scoring"]["cap_h"]}, default=str), flush=True)
+                               "scoring_gpu_h": res["scoring"]["gpu_h"]}, default=str), flush=True)
 LEDGER.stop()

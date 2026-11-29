@@ -11,8 +11,8 @@
 # back: at least --rest_s (120 s) after the previous pass ended; start-to-start gaps over --max_gap_s (480 s) are recorded. It is
 # insurance, not a proven cache: the mechanism of the 676 -> 105 s gain is unknown (guard 01:30 W2). --until_job is REQUIRED (the
 # default stop; --no_until to run on --max_h alone); it also stops after --max_h (default 3 h) or at its Slurm limit (3:15:00; for a
-# longer run raise both: sbatch --time=H:MM:00 slurm/venv_warm.sh --until_job J --max_h H). Writes ONLY runs/venv_warm/<this job>.json (scripts/venv_warm.py). The job name venv-warm is
-# what the billed jobs' budget stop lists into their budget.json (venv_warm_jobs), the record the forecasts' warmed-start rule needs.
+# longer run raise both: sbatch --time=H:MM:00 slurm/venv_warm.sh --until_job J --max_h H). Writes ONLY runs/venv_warm/<this job>.json (scripts/venv_warm.py). The job name is venv-warm
+# (no compute plan, owner 29 Nov: no budget stop or forecast reads it any more).
 # Start it AFTER the billed job is queued (its id is --until_job) and before that job's first trainer process:
 #   sbatch slurm/venv_warm.sh --until_job <billed job> [--max_h 3] [--every_s 240] [--rest_s 120] [--reread none|so|all]
 cd $HOME/mini-reality-view

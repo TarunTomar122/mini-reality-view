@@ -194,65 +194,6 @@ check("resume-r2 (iii) control: the Wan folder is staged to this job's scratch f
       and "s=='staged folder'" in _rcs and "did not build from the staged scratch folder" in _rcs)
 check("resume-r2 (iii) replay: the restore follows smoke + S, which staged the scratch folder, and reads --wan $STAGE/wan",
       _dsh.index("leg smoke 1 $SM") < _dsh.index("leg S 0 $S") < _dsh.index("wan_restore_check2.py restore --ckpt $S/ckpt_8.pt --wan $STAGE/wan"))
-# ---- Fable 19:30 (a3): reuse-control GO / NO-GO from the replay's own measured times
-_spf = _ilu.spec_from_file_location("wan_fork_forecast", "scripts/wan_fork_forecast.py"); FF = _ilu.module_from_spec(_spf); _spf.loader.exec_module(FF)
-_m = {"rate_mb_s": 51.4, "wan_bytes": 6.18e9, "restore_s": 300.0, "warm_s": 878.0, "per_update_s": 3.3}
-r_ = FF.forecast(_m, 5.8195)
-check("fork forecast: Fable's formula 1.15 x [Wan stage + restore + 93.5 GB + 4 x (warm start + 8 updates)] at the measured rate; an 878 s warm start "
-      "does not fit 7.5 - 5.8195 -> NO-GO (exit 1)", r_["decision"] == "NO-GO" and r_["exit"] == 1 and abs(r_["forecast_h"] - 1.15 * (6.18e9 / 51.4e6 + 300 + 93.5e9 / 51.4e6
-      + 4 * (878 + 8 * 3.3)) / 3600) < 1e-3, r_)
-r_ = FF.forecast({**_m, "warm_s": 120.0}, 5.8195)
-_tl_want = __import__("math").ceil(r_["forecast_h"] * 60 + 1.15 * (1022 + 180) / 60 + 10 - 1e-9)
-check("fork forecast (guard 23:30 / Fable blocker 2 applied to the forks): a 2-min warm start fits -> GO (exit 0); the time limit = billed forecast "
-      "+ 1.15 x (CPU suite 1,022 s + pre-heartbeat checks 180 s) + 10 min, no longer the billed figure alone (was 0:55:00)", r_["decision"] == "GO" and r_["exit"] == 0
-      and r_["forecast_h"] <= r_["left_h"] and r_["time_limit_min"] == _tl_want and r_["time_limit"] == f"{_tl_want // 60}:{_tl_want % 60:02d}:00"
-      and r_["time_limit"] != "0:55:00", r_)
-_tl0 = FF.forecast({**_m, "warm_s": 120.0}, 0.0, cap=100.0)["time_limit_min"] / 60 - 904.0 / 3600   # Fable 00:30 (a)5: most time left at billing start
-check("fork forecast boundary (Fable 00:30 (a)5: the job refuses when its time LEFT at billing start exceeds what is left): hours left == the time limit - the "
-      "fastest suite (904 s) -> GO, 0.0001 h less -> NO-GO",
-      FF.forecast({**_m, "warm_s": 120.0}, 7.5 - _tl0)["decision"] == "GO" and FF.forecast({**_m, "warm_s": 120.0}, 7.5 - _tl0 + 1e-4)["decision"] == "NO-GO")
-_r2b = FF.forecast({**_m, "warm_s": 120.0}, 7.5 - _tl0 + 0.1)
-check("fork forecast repro (guard M2): the billed forecast fits but the time limit does not -> NO-GO, said so",
-      _r2b["decision"] == "NO-GO" and _r2b["forecast_h"] <= _r2b["left_h"] and "time limit" in _r2b["why"], _r2b.get("why"))
-for k_ in ("rate_mb_s", "wan_bytes", "restore_s", "warm_s", "per_update_s"):
-    r_ = FF.forecast({**_m, k_: None}, 5.0)
-    check(f"fork forecast repro: {k_} not measured -> NO-GO, exit 3 (never a guess)", r_["decision"] == "NO-GO" and r_["exit"] == 3, r_)
-check("fork forecast repro: a zero stage-in rate -> NO-GO exit 3", FF.forecast({**_m, "rate_mb_s": 0.0}, 5.0)["exit"] == 3)
-with _tf.TemporaryDirectory() as td:
-    lg = f"{td}/ledger.jsonl"
-    open(lg, "w").write("\n" + json.dumps({"job": "alloc-1", "kind": "alloc_x", "t0": 0.0, "t": 0.0, "beat_s": 60.0}) + "\n\n"
-                        + json.dumps({"job": "alloc-1", "kind": "alloc_x", "t0": 0.0, "t": 3600.0, "beat_s": 60.0, "note": "end"}) + "\n\n   \n"
-                        + json.dumps({"job": "alloc-2", "kind": "alloc_y", "t0": 100.0, "t": 1900.0, "beat_s": 60.0, "note": "end"}) + "\n" + '{"job": "torn')
-    check("fork forecast: the ledger is read with blank / whitespace / torn lines skipped (1 h + 0.5 h = 1.5 h)", abs(FF.ledger_hours(lg) - 1.5) < 1e-9, FF.ledger_hours(lg))
-    open(f"{td}/job.out", "w").write("start\n== 23:58:10 S\n== 23:59:30 restore\nRESTORE_CHECK PASS\n== 00:04:30 D1\n== 00:20:00 D2\n")
-    check("fork forecast: restore seconds from the job log ('restore' -> 'D1'), across midnight", FF.restore_seconds(f"{td}/job.out") == 300)
-    open(f"{td}/job2.out", "w").write("== 10:00:00 restore\nDET_RESUME INVALID\n")
-    check("fork forecast repro: no D1 line (the job stopped) -> restore not measured", FF.restore_seconds(f"{td}/job2.out") is None)
-    J_ = "777"
-    for k_, su, ups in (("smoke", {"stage_cold": True, "stage_mb_s": 51.4, "stage_total_bytes": 93.5e9, "process_to_first_update_s": 2000.0}, [3.1]),
-                        ("S", {"stage_cold": False, "process_to_first_update_s": 150.0}, [3.0, 3.2]),
-                        ("D1", {"stage_cold": False, "process_to_first_update_s": 110.0, "alloc_to_first_update_s": 3900.0 + 140.0}, [3.25]),
-                        ("D2", {"stage_cold": False, "process_to_first_update_s": 130.0, "alloc_to_first_update_s": 4800.0 + 160.0}, [3.3])):
-        d = f"{td}/wan_ctest_det{k_}_{J_}"; os.makedirs(d)
-        open(f"{d}/log.jsonl", "w").write("\n" + json.dumps({"startup": su}) + "\n" + "".join("\n" + json.dumps({"update": i + 1, "e2e_s": v}) + "\n" for i, v in enumerate(ups)))
-    json.dump({"wan": {"files": {"a": {"size": 4e9}, "b": {"size": 2.18e9}}}}, open(f"{td}/man.json", "w"))
-    _T0 = float(__import__("calendar").timegm((2026, 11, 29, 9, 0, 0))) + 0.5   # allocation start 09:00:00.5 UTC
-    open(f"{td}/wan-det-{J_}.out", "w").write(f"start\nMRV_ALLOC_T0 {_T0}\n== 10:00:00 restore\n== 10:05:00 D1\n== 10:20:00 D2\n")
-    _NW = f"{td}/nowarm/*.json"
-    mm = FF.measure(td, J_, f"{td}/wan-det-{J_}.out", f"{td}/man.json", _NW)
-    check("fork forecast (Fable 00:30 (a)6): warm start = the slower LAUNCHER start of D1 / D2, from the leg's '== HH:MM:SS' line to MRV_ALLOC_T0 + "
-          "alloc_to_first_update_s (140 / 160 s; the trainer clock's 110 / 130 s is recorded, never used); smoke cold rate, slowest e2e, restore, Wan bytes as before",
-          mm["rate_mb_s"] == 51.4 and mm["warm_s"] == 160.5 and mm["warm_starts_s"] == [140.5, 160.5] and mm["trainer_clock_s_not_used"] == [110.0, 130.0]
-          and mm["per_update_s"] == 3.3 and mm["restore_s"] == 300 and mm["wan_bytes"] == int(4e9) + int(2.18e9), mm)
-    open(f"{td}/ledger.jsonl", "w").write(json.dumps({"job": "alloc-1", "kind": "alloc_x", "t0": 0.0, "t": 5.8195 * 3600, "beat_s": 60.0, "note": "end"}) + "\n")
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = FF.main(["--replay_job", J_, "--root", td, "--job_log", f"{td}/wan-det-{J_}.out", "--ledger", f"{td}/ledger.jsonl", "--manifest", f"{td}/man.json",
-                       "--warm_records", _NW, "--caps", "/nonexistent/S1-caps.md"])
-    rj = json.load(open(f"{td}/wan_fork_forecast_{J_}.json"))
-    check("fork forecast CLI: prints GO / NO-GO with the numbers and writes the record", rc_ == rj["exit"] and rj["decision"] in ("GO", "NO-GO")
-          and "FORK_FORECAST " + rj["decision"] in _o.getvalue() and abs(rj["ledger_h"] - 5.8195) < 1e-6, (rc_, rj.get("decision"), rj.get("forecast_h")))
-    shutil_ = __import__("shutil"); shutil_.rmtree(f"{td}/wan_ctest_detD2_{J_}")
-    check("fork forecast repro: D2 never ran (no warm start) -> NO-GO exit 3", FF.forecast(FF.measure(td, J_, f"{td}/wan-det-{J_}.out", f"{td}/man.json", _NW), 5.0)["exit"] == 3)
 # ---- Fable 19:30 (a4) / main thread: a slow stage-in is a COST, not a stop
 _spv = _ilu.spec_from_file_location("wan_stage_verdict", "scripts/wan_stage_verdict.py"); SV = _ilu.module_from_spec(_spv); _spv.loader.exec_module(SV)
 _p1 = {"cold": True, "hash_equals_manifest": True, "files": 900, "total_files": 900, "mb_s": 51.4, "mem": {"peak": 120e9, "oom_kill": 0}, "mem_request": 170 * (1 << 30)}
@@ -270,167 +211,6 @@ _sr = open("slurm/stage_rehearsal.sh").read()
 check("C7 amended: the stage rehearsal job uses scripts/wan_stage_verdict.py (mrv/wan_scratch.py, bound by the replay record, unchanged)",
       "$PY scripts/wan_stage_verdict.py --p1 $O/p1.json --p2 $O/p2.json --sample $O/mem_sample.json --out $O/verdict.json; RC=$?" in _sr
       and "-m mrv.wan_scratch rehearsal_verdict" not in _sr)
-# ---- Fable 20:30 (a''): billed replay forecast from records on disk; council 21:30 fixes (Neon W3 / pin-verify 4, Fable (a)6)
-_spr = _ilu.spec_from_file_location("wan_replay_forecast", "scripts/wan_replay_forecast.py"); RF = _ilu.module_from_spec(_spr); _spr.loader.exec_module(RF)
-_RFX = ["--warm_records", "/nonexistent/venv_warm/*.json", "--caps", "/nonexistent/S1-caps.md"]   # deterministic: no warmer records, no caps file
-def _log_run(d, procs):
-    """procs: [(startup dict, [(update, e2e), ...]), ...] -> d/log.jsonl"""
-    os.makedirs(d, exist_ok=True)
-    with open(f"{d}/log.jsonl", "w") as f:
-        for su, ups in procs:
-            f.write("\n" + json.dumps({"startup": su}) + "\n")
-            for u, e in ups:
-                f.write("\n" + json.dumps({"update": u, "e2e_s": e}) + "\n")
-with _tf.TemporaryDirectory() as td:
-    os.makedirs(f"{td}/reh")
-    json.dump({"mb_s": 50.0, "files": 600, "total_bytes": 97.6e9}, open(f"{td}/reh/p1.json", "w"))
-    json.dump({"mb_s": 40.0, "files": 600, "total_bytes": 97.6e9}, open(f"{td}/reh/p1b.json", "w"))
-    json.dump({"mb_s": 62.0, "files": 5, "wan_only": True, "total_bytes": 6.2e9}, open(f"{td}/reh/wan.json", "w"))
-    json.dump({"files": 0, "mb_s": None}, open(f"{td}/reh/p2.json", "w")); json.dump({"files": 3, "mb_s": 0.0}, open(f"{td}/reh/zero.json", "w"))
-    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.7}}, open(f"{td}/timing.json", "w"))
-    _log_run(f"{td}/ctlA1", [({"process_to_first_update_s": 2400.0, "stage_in_s": 1900.0, "stage_cold": True},
-                              [(1, 45.0)] + [(u, 2.8) for u in range(2, 9)] + [(9, 12.8)] + [(u, 2.8) for u in range(10, 17)])])
-    _log_run(f"{td}/ctlA2", [({"process_to_first_update_s": 900.0, "stage_in_s": 0.0, "stage_cold": False},
-                              [(1, 30.0)] + [(u, 2.9) for u in range(2, 9)] + [(9, 9.9)] + [(u, 2.9) for u in range(10, 17)])])
-    _log_run(f"{td}/resB", [({"process_to_first_update_s": 600.0, "stage_in_s": 0.0}, [(1, 40.0)]),
-                            ({"process_to_first_update_s": 100.0, "stage_in_s": 0.0}, [(9, 41.0)] + [(u, 3.0) for u in range(10, 17)])])
-    open(f"{td}/ctl.out", "w").write("== 10:00:00 A2\n== 10:20:00 restore\nRESTORE_CHECK PASS {}\nrestore wan source: staged folder\n== 10:26:40 F1\n")
-    open(f"{td}/det_lustre.out", "w").write("== 11:00:00 restore\nRESTORE_CHECK PASS {\"wan_source\": \"recipe repo id (offline HF cache)\"}\n== 11:23:00 D1\n")
-    open(f"{td}/ledger.jsonl", "w").write("\n\n" + json.dumps({"job": "a", "kind": "alloc", "t0": 0.0, "t": 5.8195 * 3600, "beat_s": 60.0, "note": "end"}) + "\n\n")
-    base = ["--rate_records", f"{td}/reh/*.json", "--timing", f"{td}/timing.json", "--runs", f"{td}/ctlA1", f"{td}/ctlA2", f"{td}/resB",
-            "--job_logs", f"{td}/ctl.out", f"{td}/det_lustre.out", "--dryrun_records", f"{td}/none*.json", "--restore_logs", f"{td}/none*.out",
-            "--restore_records", f"{td}/none*.json", "--stage_gb", "93.5", "--ledger", f"{td}/ledger.jsonl", "--out", f"{td}/rf.json"]
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = RF.main(_RFX + base)
-    rj = json.load(open(f"{td}/rf.json"))
-    check("replay forecast (Neon W3 c): full-set stage rates (50 / 40) used; the Wan-only 62 MB/s kept apart; a reuse record and a 0 MB/s record skipped",
-          sorted(rj["samples"]["rates"]) == [40.0, 50.0] and rj["samples"]["wan_rates"] == [62.0], rj.get("samples"))
-    check("replay forecast: start-ups = process start - copy (500, 500, 900, 600, 100); ledger 5.8195 with blank lines skipped",
-          sorted(rj["samples"]["starts"]) == [100.0, 500.0, 500.0, 600.0, 900.0] and abs(rj["ledger_h"] - 5.8195) < 1e-6, rj.get("samples"))
-    check("replay forecast (Neon 4.1): per run the typical e2e after dropping each process's first update and the post-save spikes (2.8 / 2.9 / 3.0, never "
-          "the 45 s first update), save extras priced apart (10.0 / 7.0)", sorted(rj["samples"]["updates"]) == [2.7, 2.8, 2.9, 3.0]
-          and sorted(round(x, 6) for x in rj["samples"]["saves"]) == [7.0, 10.0], rj.get("samples"))
-    check("replay forecast (Neon W3 a): restores only from the staged folder (400 s); the Lustre-built restore phase is excluded and listed",
-          rj["samples"]["restores"] == [400] and any("det_lustre.out" in x for x in rj["sources"]["excluded"]), (rj["samples"]["restores"], rj["sources"].get("excluded")))
-    _h = lambda rate, sta, rs, up, sv, m=1.15: round(m * (93.5e9 / (rate * 1e6) + 4 * sta + rs + 30 * up + 8 * sv + 120.0) / 3600, 3)
-    check("replay forecast (Neon 4.1): best / typical / worst = 1.15 x [stage + 4 starts + restore + 30 regular updates (min / median / max(max, 3.05)) "
-          "+ 8 saves (min / median / max) + 120 s]; raw shown apart",
-          rj["best"]["slice_h"] == _h(50.0, 100.0, 400, 2.7, 7.0) and rj["typical"]["slice_h"] == _h(45.0, 500.0, 400, 2.85, 8.5)
-          and rj["worst"]["slice_h"] == _h(40.0, 900.0, 400, 3.05, 10.0) and rj["typical"]["raw_h"] == _h(45.0, 500.0, 400, 2.85, 8.5, 1.0),
-          (rj["best"], rj["typical"]["slice_h"], rj["worst"]["slice_h"]))
-    check("replay forecast: typical above 1.0 -> NO-GO, exit 1, the inputs and raw / margin numbers printed", rc_ == 1 and rj["decision"] == "NO-GO"
-          and "REPLAY_FORECAST NO-GO best" in _o.getvalue() and "REPLAY_FORECAST input [restores]" in _o.getvalue() and "raw (no margin)" in _o.getvalue(), rc_)
-    check("replay forecast repro (Neon failing input): update 1 e2e 45, update 16 e2e 3.0 -> the 45 s spike is never multiplied by 34",
-          RF.update_stats(f"{td}/resB")[0] == 3.0 and rj["typical"]["parts_s"]["updates_s"] < 34 * 10)
-    f_ = RF.forecast({"rates": [50.0], "starts": [100.0], "updates": [2.7], "saves": [5.0], "restores": [300.0], "stage_bytes": 10e9, "misc_s": 0.0, "tests_s": 0.0}, 7.4)
-    check("replay forecast repro: typical fits 1.0 but the worst does not fit under 7.5 - ledger (7.4) -> NO-GO", f_["decision"] == "NO-GO" and f_["typical"]["slice_h"] <= 1.0, f_)
-    f_ = RF.forecast({"rates": [50.0], "starts": [100.0], "updates": [2.7], "saves": [5.0], "restores": [300.0], "stage_bytes": 10e9, "misc_s": 0.0, "tests_s": 0.0}, 5.0)
-    check("replay forecast: small stage + short starts -> GO (exit 0)", f_["decision"] == "GO" and f_["exit"] == 0, f_)
-    f_ = RF.forecast({"rates": [5.0], "starts": [3000.0], "updates": [3.0], "saves": [5.0], "restores": [600.0], "stage_bytes": 93.5e9, "misc_s": 0.0, "tests_s": 900.0,
-                      "pre_s": 180.0}, 0.0)
-    _tlw = __import__("math").ceil(f_["worst"]["slice_h"] * 60 + 1.15 * (900 + 180) / 60 + 10 - 1e-9)
-    check("replay forecast (Fable 23:30 blocker 2): the --time is NEVER capped at 1:40: worst billed + 1.15 x (suite + pre-heartbeat checks) + 10 min",
-          f_["time_limit_min"] == _tlw and f_["time_limit"] == f"{_tlw // 60}:{_tlw % 60:02d}:00" and _tlw > 100 and not f_["time_limit_capped"], f_.get("time_limit"))
-    _mtl = {"rates": [50.0], "starts": [100.0], "updates": [2.7], "saves": [5.0], "restores": [300.0], "stage_bytes": 10e9, "misc_s": 0.0, "tests_s": 1022.0, "pre_s": 180.0}
-    _ftl = RF.forecast(_mtl, 0.0)
-    _led = 7.5 - (_ftl["worst"]["slice_h"] + 0.05)   # the worst fits by 0.05 h, the time limit (worst + ~33 min) does not
-    f_ = RF.forecast(_mtl, _led)
-    check("replay forecast repro (Fable blocker 2 + guard M2): typical <= 1.0 and the worst fits, but the time limit exceeds 7.5 - ledger -> NO-GO, why says so",
-          f_["decision"] == "NO-GO" and f_["typical"]["slice_h"] <= 1.0 and f_["worst"]["slice_h"] <= f_["left_h"] and any("time limit" in w_ for w_ in f_["why"]), f_.get("why"))
-    f_ = RF.forecast(_mtl, 7.5 - _ftl["time_limit_min"] / 60)
-    check("replay forecast boundary: hours left == the time limit -> GO", f_["decision"] == "GO", f_.get("why"))
-    for k_ in ("rates", "starts", "updates", "saves", "restores", "stage_bytes"):
-        mm_ = {"rates": [50.0], "starts": [100.0], "updates": [2.7], "saves": [5.0], "restores": [300.0], "stage_bytes": 10e9, "misc_s": 0.0, "tests_s": 0.0}
-        mm_[k_] = [] if k_ != "stage_bytes" else None
-        check(f"replay forecast repro: no measurement of {k_} -> NO-GO exit 3 (never a guess)", RF.forecast(mm_, 5.0)["exit"] == 3)
-with _tf.TemporaryDirectory() as td:  # stand-alone restore dry runs (logs2/restore-dry-*.out form): only staged-folder restores count
-    open(f"{td}/restore-dry-1.out", "w").write("start Fri Nov 28 18:35:09 UTC 2026 on saxa\nRESTORE_CHECK PASS {\"wan_source\": \"recipe repo id (offline HF cache)\"}\n"
-                                               "end Fri Nov 28 18:58:41 UTC 2026 rc=0\n")
-    open(f"{td}/restore-dry-2.out", "w").write("start Fri Nov 28 19:00:00 UTC 2026 on saxa\nRESTORE_CHECK COULD_NOT_RUN {}\nend Fri Nov 28 19:01:00 UTC 2026 rc=3\n")
-    open(f"{td}/restore-dry-3.out", "w").write("start Fri Nov 28 23:59:00 UTC 2026 on saxa\nRESTORE_CHECK MISMATCH {\"wan_source\": \"staged folder\"}\n"
-                                               "end Sat Nov 29 00:04:00 UTC 2026 rc=5\n")
-    open(f"{td}/restore-dry-4.out", "w").write("start Fri Nov 28 20:00:00 UTC 2026 on saxa\nRESTORE_CHECK PASS {\"ok\": true, \"wan_source\": \"staged folder\"}\n"
-                                               "end Fri Nov 28 20:03:49 UTC 2026 rc=0\n")
-    check("replay forecast (Neon W3 a): the Lustre-loaded restore (3757580 form, 1,412 s) is EXCLUDED; COULD_NOT_RUN gives nothing; staged restores count "
-          "(229 s; a staged MISMATCH across midnight 300 s)", RF.restore_log_seconds(f"{td}/restore-dry-1.out") is None
-          and RF.restore_log_seconds(f"{td}/restore-dry-2.out") is None and RF.restore_log_seconds(f"{td}/restore-dry-3.out") == 300
-          and RF.restore_log_seconds(f"{td}/restore-dry-4.out") == 229)
-    json.dump({"ok": True, "ran": True, "status": "PASS", "wan_source": "staged folder"}, open(f"{td}/r_none.json", "w"))
-    json.dump({"ok": True, "ran": True, "wall_s": 412.0, "wan_source": "staged folder"}, open(f"{td}/r_t.json", "w"))
-    json.dump({"ok": True, "ran": True, "wall_s": 999.0, "wan_source": "recipe repo id (offline HF cache)"}, open(f"{td}/r_lustre.json", "w"))
-    json.dump({"ok": False, "ran": False, "wall_s": 5.0, "wan_source": "staged folder"}, open(f"{td}/r_cnr.json", "w"))
-    check("replay forecast (restore records): only a record that ran, carries its own timing and built from the staged folder counts",
-          RF.restore_record_seconds(f"{td}/r_none.json") is None and RF.restore_record_seconds(f"{td}/r_t.json") == 412.0
-          and RF.restore_record_seconds(f"{td}/r_lustre.json") is None and RF.restore_record_seconds(f"{td}/r_cnr.json") is None)
-    json.dump({"steps": [{"name": "restore PASS on the reference step-8 file", "wall_s": 250.0}, {"name": "restore built from the staged scratch folder", "ok": True,
-                                                                                              "wan_source": "staged folder"}]}, open(f"{td}/dry_ok.json", "w"))
-    json.dump({"steps": [{"name": "restore PASS on the reference step-8 file", "wall_s": 700.0}]}, open(f"{td}/dry_old.json", "w"))
-    json.dump({"mb_s": 52.4, "files": 600, "total_bytes": 97.6e9}, open(f"{td}/p1.json", "w"))
-    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.74}}, open(f"{td}/timing.json", "w"))
-    with _cl.redirect_stdout(_io.StringIO()):
-        rc_ = RF.main(_RFX + ["--rate_records", f"{td}/p1.json", "--timing", f"{td}/timing.json", "--runs", "--job_logs", "--dryrun_records", f"{td}/dry_*.json",
-                       "--restore_logs", f"{td}/restore-dry-*.out", "--restore_records", f"{td}/r_*.json", "--save_s", "6.0", "--stage_gb", "93.5",
-                       "--ledger_h", "5.8195", "--out", f"{td}/rf.json"])
-    rj = json.load(open(f"{td}/rf.json"))
-    check("replay forecast (restore): sources = staged restore logs (300, 229), the staged record (412), the dry run whose record shows the staged folder (250); "
-          "the old dry run without a staged source and the Lustre log are excluded", "best" in rj and sorted(rj["samples"]["restores"]) == [229, 250.0, 300, 412.0],
-          (rj.get("why"), rj.get("samples")))
-# ---- S2 forecast: reading rule fixed before any number (Fable 21:30 (a)5), multi-configuration records, exit codes
-_sps = _ilu.spec_from_file_location("wan_s2_forecast", "scripts/wan_s2_forecast.py"); S2F = _ilu.module_from_spec(_sps); _sps.loader.exec_module(S2F)
-check("S2 forecast: required updates = max(floor, ceil(240,000 / (batch x 19.55))): batch 8 -> 1,535, batch 16 -> 770",
-      S2F.required(8) == 1535 and S2F.required(16) == 770 and S2F.required(16, 17.0) == 883)
-check("S2 forecast: updates in a budget with the lead-in schedule (first 250 at the lead-in-0 cycle, the rest at the lead-in-2 cycle)",
-      S2F.max_updates(1000.0, 10.0) == 100 and S2F.max_updates(250 * 10.0 + 300.0, 10.0, 15.0) == 270 and S2F.max_updates(0, 10.0) == 0)
-_mk2 = lambda b, cs, cp=None, li=0: {"global_batch": b, "lead_in": li, "modes": {"shared": {"per_generator_update": {"cycle_s": cs}},
-                                                                               **({"separate": {"per_generator_update": {"cycle_s": cp}}} if cp is not None else {"separate": {"oom": "CUDA out of memory"}})}}
-check("S2 forecast rule (ii): the default overhead is 1.5 h (never 0)", S2F.DEFAULT_OVERHEAD_H == 1.5 and S2F.forecast({})["overhead_h"] == 1.5
-      and "--overhead_h 1.5" in open("slurm/wan_s2_timing.sh").read())
-r_ = S2F.forecast({8: {"lead0": _mk2(8, 60.0, 70.0), "lead2": None}, 16: {"lead0": _mk2(16, 120.0), "lead2": _mk2(16, 150.0, li=2)}}, overhead_h=0.0)
-b8, b16 = r_["batches"][8], r_["batches"][16]
-check("S2 forecast rule (iii): batch 8 with no lead-in-2 record -> NOT_PRICED (1,800 / 1,542 updates), never PASS (Neon M2)",
-      b8["layouts"]["shared"]["updates"] == 1800 and b8["layouts"]["separate"]["updates"] == 1542 and b8["layouts"]["shared"]["status"] == "NOT_PRICED"
-      and b8["layouts"]["separate"]["status"] == "NOT_PRICED" and not b8["pass_any_layout"] and b8["status"] == "NOT_PRICED", b8)
-check("S2 forecast rule (i): batch 16 exactly at its floor (770) -> UNRESOLVED, not PASS; the OOM layout is left out",
-      b16["layouts"]["shared"]["updates"] == 770 and b16["layouts"]["shared"]["status"] == "UNRESOLVED" and "separate" not in b16["layouts"], b16)
-check("S2 forecast rule (i) boundaries (need 770): 848 PASS, 847 / 693 UNRESOLVED, 692 MISS",
-      [S2F.band_status(n, 770) for n in (848, 847, 693, 692)] == ["PASS", "UNRESOLVED", "UNRESOLVED", "MISS"])
-r_ = S2F.forecast({8: {"lead0": _mk2(8, 200.0), "lead2": None}}, overhead_h=1.5)
-check("S2 forecast rule (iii): unpriced and even the upper bound < 0.9 x floor -> MISS", r_["batches"][8]["layouts"]["shared"]["status"] == "MISS")
-r_ = S2F.forecast({16: {"lead0": None, "lead2": _mk2(16, 100.0, li=2)}}, overhead_h=1.5)
-check("S2 forecast: only a lead-in-2 record -> priced from it for every update (a lower bound): 1,026 updates > 847 -> PASS",
-      r_["batches"][16]["layouts"]["shared"]["updates"] == 1026 and r_["batches"][16]["layouts"]["shared"]["status"] == "PASS", r_["batches"][16])
-check("S2 forecast repro: a lead-0 record for the wrong batch / a lead-2 record with lead-in 0 -> error, not a forecast",
-      "error" in S2F.forecast({8: {"lead0": _mk2(16, 60.0), "lead2": None}})["batches"][8]
-      and "error" in S2F.forecast({16: {"lead0": _mk2(16, 60.0), "lead2": _mk2(16, 70.0, li=0)}})["batches"][16])
-check("S2 forecast rule (i): layouts within 10 % count as EQUAL", S2F.forecast({16: {"lead0": _mk2(16, 100.0, 109.0), "lead2": None}})["batches"][16]["layouts_equal_within_10pct"] is True
-      and S2F.forecast({16: {"lead0": _mk2(16, 100.0, 111.0), "lead2": None}})["batches"][16]["layouts_equal_within_10pct"] is False)
-check("S2 forecast: a layout whose record says gradients not isolated, or that errored, is not priced",
-      S2F.cycles({"modes": {"shared": {"per_generator_update": {"cycle_s": 5.0}, "gradient_isolation_ok": False}, "separate": {"error": "x"}}}) == {})
-_multi = {"configs": [{"name": "b16_lead2_shared", **_mk2(16, 150.0, li=2)}, {"name": "b8_lead2_shared", **_mk2(8, 60.0, li=2)},
-                      {"name": "b16_lead0_both", **_mk2(16, 100.0, 110.0)}, {"name": "b8_lead0_both", **_mk2(8, 50.0, 55.0)}, {"global_batch": 8, "lead_in": 1, "modes": {}}]}
-_rr = S2F.recs_from_timing(_multi)
-check("S2 forecast: a one-process multi-configuration record is split by batch and lead-in (lead-in 1 ignored)",
-      set(_rr) == {8, 16} and _rr[16]["lead2"]["name"] == "b16_lead2_shared" and _rr[8]["lead0"]["name"] == "b8_lead0_both")
-check("S2 forecast: --selftest (the arithmetic + reading rule on synthetic records) passes", S2F.selftest()[0], [x for x in S2F.selftest()[1] if not x[1]])
-with _tf.TemporaryDirectory() as td:
-    json.dump(_multi, open(f"{td}/timing.json", "w"))
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = S2F.main(["--timing", f"{td}/timing.json", "--out", f"{td}/f.json"])
-    fj = json.load(open(f"{td}/f.json"))
-    check("S2 forecast CLI: multi-configuration record, 28.5 h budget, statuses printed, exit = the documented code",
-          rc_ == fj["exit"] and fj["budget_h"] == 28.5 and "unresolved band" in _o.getvalue() and fj["batches"]["16"]["layouts"]["shared"]["lead_in_priced"], _o.getvalue()[-400:])
-    json.dump(_mk2(8, 60.0, 70.0), open(f"{td}/b8.json", "w")); json.dump(_mk2(16, 140.0), open(f"{td}/b16.json", "w"))
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = S2F.main(["--b8", f"{td}/b8.json", "--b16", f"{td}/b16.json", "--b16_lead2", f"{td}/none.json", "--overhead_h", "0"])
-    check("S2 forecast CLI (old per-file flags): nothing lead-in priced -> NOT_PRICED everywhere -> exit 2 (never 0)",
-          rc_ == 2 and "NOT_PRICED" in _o.getvalue() and "PASS" not in _o.getvalue().replace("0 PASS somewhere", ""), _o.getvalue()[-300:])
-    with _cl.redirect_stdout(_io.StringIO()):
-        check("S2 forecast CLI: no record -> exit 3", S2F.main(["--timing", f"{td}/none.json"]) == 3)
-    json.dump({"configs": [{"name": "x", **_mk2(16, 30.0, li=2)}, {"name": "y", **_mk2(16, 20.0)}]}, open(f"{td}/fast.json", "w"))
-    json.dump({"configs": [{"name": "x", **_mk2(16, 900.0, li=2)}, {"name": "y", **_mk2(16, 900.0)}]}, open(f"{td}/slow.json", "w"))
-    with _cl.redirect_stdout(_io.StringIO()):
-        check("S2 forecast CLI exit codes: a clear PASS -> 0; every priced layout far below -> 1",
-              S2F.main(["--timing", f"{td}/fast.json"]) == 0 and S2F.main(["--timing", f"{td}/slow.json"]) == 1)
 # ---- S2 timing script: pure helpers (no torch needed), overall peak, gradient verdict, configurations
 _spt = _ilu.spec_from_file_location("wan_s2_step_timing", "scripts/wan_s2_step_timing.py"); S2T = _ilu.module_from_spec(_spt); _spt.loader.exec_module(S2T)
 check("S2 timing (Neon W2): overall_peak = the max over ALL parts (48 GB real-score forward beats a 38 GB backward)",
@@ -490,9 +270,9 @@ else:
         _r = _sp.run(_T + ["--configs", "2:0:shared", "--fault_inject", "oom:b2_lead0_shared/shared", "--ledger", "runs/x.jsonl", "--tiny", "0", "--out", f"{td}/n.json"],
                      capture_output=True, text=True, env=_env)
         check("S2 timing repro: --fault_inject with a ledger (a billed run) refuses", _r.returncode != 0 and "off-ledger" in (_r.stdout + _r.stderr))
-# ---- S2 wall forecast before the billed heartbeat (Fable 21:30 (a)4: <= 50 min billed or refuse)
+# ---- S2 wall forecast: information + the in-job clock check's prices (no compute plan, owner 29 Nov: no cap, never a refusal)
 _spw = _ilu.spec_from_file_location("wan_s2_wall_forecast", "scripts/wan_s2_wall_forecast.py"); S2W = _ilu.module_from_spec(_spw); _spw.loader.exec_module(S2W)
-check("S2 wall forecast: --selftest (work counts, unit scaling, billed formula, refusal on missing measurements) passes", S2W.selftest()[0],
+check("S2 wall forecast: --selftest (work counts, unit scaling, formula, NOT_PRICED on missing measurements) passes", S2W.selftest()[0],
       [x for x in S2W.selftest()[1] if not x[1]])
 _parts1 = {p_: 0.5 for p_ in S2W.PARTS}
 _tiny = {"planes": 2, "substeps": [1000, 400], "stop_at_exit": True, "real_passes": 1, "critic_steps": 1, "micro": 1, "load": {"import_s": 12.0, "build_s": 90.0},
@@ -504,17 +284,16 @@ with _tf.TemporaryDirectory() as td:
         rc_ = S2W.main(["--rehearsal", f"{td}/dry.json", "--out", f"{td}/w.json"])
     wj = json.load(open(f"{td}/w.json"))
     check("S2 wall forecast: priced from the rehearsal's LAST row (rep 1, warm), stage-in 120 s + load 102 s, separate NOT rehearsed priced as shared + 60 s, "
-          "assumptions and the cumulative minutes printed (information); exit matches the 50-min cap on the FIRST configuration",
+          "assumptions and the cumulative minutes printed (information); priced -> exit 0 whatever the minutes (no cap)",
           wj["raw_s"]["stage_in_s"] == 120.0 and wj["raw_s"]["model_load_s"] == 102.0 and wj["per_layout"][0]["rehearsal_row"]["rep"] == 1
           and next(x_ for x_ in wj["per_layout"] if x_["layout"] == "separate")["priced_from"].startswith("shared") and "WAN_S2_WALL assumptions" in _o.getvalue()
-          and "cumulative billed" in _o.getvalue() and rc_ == (0 if wj["billed_min"] <= 50 else 2), (rc_, wj.get("billed_min")))
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = S2W.main(["--rehearsal", f"{td}/dry.json", "--cap_min", "1"])
-    check("S2 wall forecast: the first configuration above the cap -> REFUSE exit 2 (unbilled), named", rc_ == 2 and "FIRST configuration 16:2:shared" in _o.getvalue())
+          and "cumulative" in _o.getvalue() and rc_ == 0 and wj["decision"] == "PRICED" and "cap_min" not in wj, (rc_, wj.get("billed_min")))
+    check("no compute plan: the wall forecast has no --cap_min and never prints GO / REFUSE",
+          "--cap_min" not in open("scripts/wan_s2_wall_forecast.py").read() and "REFUSE" not in open("scripts/wan_s2_wall_forecast.py").read())
     json.dump({"tiny_timing": {**_tiny, "load": {}}, "stage_record": None}, open(f"{td}/old.json", "w"))
     with _cl.redirect_stdout(_io.StringIO()) as _o:
         rc_ = S2W.main(["--rehearsal", f"{td}/old.json"])
-    check("S2 wall forecast repro: a record from the old timing script (no load measurement, no stage record) -> REFUSE exit 2, both named as missing",
+    check("S2 wall forecast repro: a record from the old timing script (no load measurement, no stage record) -> NOT_PRICED exit 2, both named as missing",
           rc_ == 2 and "model load" in _o.getvalue() and "stage-in" in _o.getvalue(), _o.getvalue())
     check("S2 wall forecast (Fable 22:30 item 1 / Neon W1): the speed-ratio route is GONE (no speed_ratio, no --speed_logs; speed fixed at 1.0)",
           not hasattr(S2W, "speed_ratio") and "--speed_logs" not in open("scripts/wan_s2_wall_forecast.py").read() and wj["assumptions"]["speed_rehearsal_to_target"] == 1.0)
@@ -556,16 +335,16 @@ with _tf.TemporaryDirectory() as td:
     check("S2 dry-run rule repro (Neon 21:30): an 'ok' record made on a 3g slice -> refused (not rehearsal hardware)", not S2D.check(td)[0] and "rehearsal hardware" in S2D.check(td)[1])
     json.dump({"ok": True, "helpers": cur_, "steps": [], "gpu_class": "h200_1g"}, open(rp_, "w"))
     check("S2 dry-run rule: a passing record for the current hashes made on a 1g slice -> accepted", S2D.check(td)[0])
-check("S2 dry-run (Neon M1a): the record binds the script, timing, forecast, wall forecast, itself, the causal wrapper, scratch, BOTH test suites, the CPU "
-      "test job + record tool and the hardware helper", set(S2D.HELPERS) == {"slurm/wan_s2_timing.sh", "scripts/wan_s2_step_timing.py", "scripts/wan_s2_forecast.py",
+check("S2 dry-run (Neon M1a): the record binds the script, timing, wall forecast, itself, the causal wrapper, scratch, BOTH test suites, the CPU "
+      "test job + record tool and the hardware helper (the S2 budget forecast is deleted)", set(S2D.HELPERS) == {"slurm/wan_s2_timing.sh", "scripts/wan_s2_step_timing.py",
       "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py", "mrv/wan_causal.py", "mrv/wan_scratch.py", "scripts/wan_tests.py", "scripts/wan_tests_r2.py",
       "slurm/wan_cpu_tests.sh", "scripts/wan_test_record.py", "mrv/wan_hw.py", "mrv/wan_dmd.py", "mrv/wan_s2data.py"})
 check("S2 dry-run rule (ii): on a 1g slice the tiny timing runs 'shared' and lists the separate layout NOT_REHEARSED; on an A6000 both layouts run",
       S2D.rehearsal_layouts("h200_1g")[0] == "shared" and "separate" in S2D.rehearsal_layouts("h200_1g")[1][0] and S2D.rehearsal_layouts("a6000") == ("both", []))
 _dsrc = open("scripts/wan_s2_dryrun.py").read()
-check("S2 dry-run (Neon M1b / pin-verify 5): the tiny timing uses --reps 2 (the nonzero check runs); the forecast step runs --selftest and the forecast on the "
-      "tiny record (a status, never a batch-mismatch error) and its no-record label; the wall forecast computes a number; the GPU is recorded",
-      '"--reps", "2", "--warm", "0"' in _dsrc and '"scripts/wan_s2_forecast.py", "--selftest"' in _dsrc and "no batch-mismatch error" in _dsrc
+check("S2 dry-run (Neon M1b / pin-verify 5): the tiny timing uses --reps 2 (the nonzero check runs); the wall forecast runs --selftest and computes a "
+      "number (exit 0, no cap); no S2 budget forecast; the GPU is recorded",
+      '"--reps", "2", "--warm", "0"' in _dsrc and "wan_s2_forecast.py" not in _dsrc and "--cap_min" not in _dsrc
       and '"scripts/wan_s2_wall_forecast.py", "--selftest"' in _dsrc and '"gpu": gname' in _dsrc and "(0, 1)" not in _dsrc)
 _tok = {"configs": [{"name": "b2_lead2_shared", "modes": {"shared": {"gradient_isolation_ok": True, "student_grads_nonzero_checked": True, "processors_restored": True}}}],
         "wan": "/s/wan", "complete": True}
@@ -574,21 +353,23 @@ check("S2 dry-run: the clean tiny record passes only with isolation, the nonzero
       and not S2D.tiny_ok({**_tok, "configs": [{"name": "x", "modes": {"shared": {"gradient_isolation_ok": True, "student_grads_nonzero_checked": False,
                                                                                   "processors_restored": True}}}]}, "shared", "/s/wan")[0])
 _s2 = open("slurm/wan_s2_timing.sh").read()
-check("S2 slurm (Neon pin-verify 5): '#SBATCH --time=1:00:00' in the header with the hard cap stated; a command-line --time above 1:00:00 refused at start",
-      _s2.splitlines()[1] == "#SBATCH --time=1:00:00" and "HARD CAP: 1.0 slice-h" in _s2 and "squeue -h -j $J -o %l" in _s2 and "not <= 1:00:00" in _s2)
+check("no compute plan (owner 29 Nov): S2 has no hour cap; the header asks the partition maximum and the clock check's deadline is the job's own "
+      "Slurm limit - 6 min (orderly stop before wall time)",
+      _s2.splitlines()[1] == "#SBATCH --time=2-00:00:00" and "HARD CAP" not in _s2 and "CAP_MIN" not in _s2 and "squeue -h -j $J -o %l" in _s2
+      and "not <= 1:00:00" not in _s2 and "DEADLINE_MIN=$(" in _s2 and "int(s // 60 - 6)" in _s2)
 check("S2 slurm (Neon S1): no test suite inside the allocation; instead the CPU test-record gate, all BEFORE the heartbeat: REHEARSAL exits first, then the "
-      "time-limit check < dry-run check < CPU test record < wall forecast (<= 50 min) < sweep < free < heartbeat",
+      "time-limit read < dry-run check < CPU test record < wall forecast (information) < sweep < free < heartbeat",
       "$PY scripts/wan_tests.py" not in _s2.split("cd $HOME/mini-reality-view", 1)[1] and _s2.index('if [ "$REHEARSAL" = 1 ]') < _s2.index("squeue -h -j $J")
       < _s2.index("$PY scripts/wan_s2_dryrun.py --check") < _s2.index("$PY scripts/wan_test_record.py check") < _s2.index("$PY scripts/wan_s2_wall_forecast.py")
-      < _s2.index("$PY -m mrv.wan_scratch sweep") < _s2.index("free --min_gb 150") < _s2.index("mrv.wan_plan beat") and "CAP_MIN=50" in _s2
-      and "--cap_min $CAP_MIN" in _s2)
+      < _s2.index("$PY -m mrv.wan_scratch sweep") < _s2.index("free --min_gb 150") < _s2.index("mrv.wan_plan beat") and "--cap_min" not in _s2
+      and "running without the per-layout clock check" in _s2 and "$CLOCK --out $O/timing.json" in _s2)
 check("S2 slurm (Fable 22:30 / Neon M2 / guard M5): ONE timing process, order 16:2:shared, 16:2:shared:cf0 + 16:2:shared:nb (optional, after the decisive one), "
       "8:2:shared, 16:0:shared, then the separates (each with a shared twin), converged settings, the staged Wan",
       _s2.count("scripts/wan_s2_step_timing.py --ckpt") == 1 and "CONFIGS=${CONFIGS:-16:2:shared,16:2:shared:cf0,16:2:shared:nb,8:2:shared,16:0:shared,16:0:separate,8:2:separate}" in _s2
       and '--configs "$CONFIGS"' in _s2 and "--planes 5 --substeps 1000,857,667,400 --t_commit 0 --stop_at_exit 1 --shared_exit 1" in _s2
       and "--critic_steps 5 --critic_fresh 1 --real_passes 1" in _s2 and "--wan $STAGE/wan" in _s2 and "CKPT=${CKPT:-runs/wan_ctest_overfit_3757187/ckpt.pt}" in _s2)
-check("S2 slurm (Neon M1c): no '|| echo' swallowing a failure; a failed timing process exits with its code, a forecast with no record exits 3",
-      "|| echo" not in _s2 and '[ $TRC -eq 0 ] || {' in _s2 and "exit $TRC; }" in _s2 and "[ $FRC -eq 3 ] && {" in _s2 and _s2.rstrip().endswith("exit 0"))
+check("S2 slurm (Neon M1c): no '|| echo' swallowing a failure; a failed timing process exits with its code; no S2 budget forecast",
+      "|| echo" not in _s2 and '[ $TRC -eq 0 ] || {' in _s2 and "exit $TRC; }" in _s2 and "wan_s2_forecast.py" not in _s2 and _s2.rstrip().endswith("exit 0"))
 check("S2 slurm: the S2 ledger only; REHEARSAL refuses unless the GPU is rehearsal hardware, before the dry run; cleanup through the name-checked rm",
       "LEDGER=runs/wan_s2_ledger.jsonl" in _s2 and "wan_s1_ledger" not in _s2 and "alloc_s2_timing" in _s2
       and _s2.index("$PY scripts/wan_s2_dryrun.py --gpu_check") < _s2.index("$PY scripts/wan_s2_dryrun.py --make")
@@ -786,42 +567,6 @@ else:
                      env={**os.environ, "PYTHONPATH": os.getcwd()})
         check("S2 timing repro: --tiny 1 --data real (toy token widths) refuses", _r.returncode != 0 and "--data synthetic only" in (_r.stdout + _r.stderr))
 # ======================================================================== council 22:30 rulings (Fable 22:30 + Neon 22:30), one check per change
-# ---- A1 replay forecast: the save measurement (Neon 22:30 W2: always empty on the default inputs -> always exit 3)
-check("A1 replay forecast: the overfit run (logs every update, TEST mode) is in the default --runs; the trainer's save interval 500 / eval 100",
-      "runs/wan_ctest_overfit_3757187" in open("scripts/wan_replay_forecast.py").read() and RF.SAVE_EVERY == 500 and RF.EVAL_EVERY == 100)
-with _tf.TemporaryDirectory() as td:
-    _ups = []
-    for u in range(1, 2001):   # first update 40 s; eval after 100, 200 ... adds 6 s; the rolling save after 500 / 1000 / 1500 adds 20 s on top
-        e = 40.0 if u == 1 else (2.8 + (6.0 if (u - 1) % 100 == 0 else 0.0) + (20.0 if (u - 1) % 500 == 0 else 0.0))
-        _ups.append((u, round(e, 3)))
-    _log_run(f"{td}/overfit", [({"process_to_first_update_s": 2000.0, "stage_in_s": 1200.0, "stage_cold": True}, _ups)])
-    kx_, how_ = RF.known_save_stats(f"{td}/overfit")
-    check("A1 replay forecast: save extra read at the trainer's save points (updates 501 / 1001 / 1501) against the eval-only rows -> 20 s, never the "
-          "eval time (26 s) and never the 45 s first update", kx_ is not None and abs(kx_ - 20.0) < 1e-9 and "3 post-save rows" in how_, (kx_, how_))
-    check("A1 replay forecast: a 16-update run logged at 1 and 16 only has no save row -> None, said so", RF.known_save_stats(f"{td}/none")[0] is None)
-    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.74}, "save_s": 17.5}, open(f"{td}/timing.json", "w"))
-    json.dump({"mb_s": 50.0, "files": 600, "total_bytes": 97.6e9}, open(f"{td}/p1.json", "w"))
-    _rf = ["--rate_records", f"{td}/p1.json", "--job_logs", "--dryrun_records", "--restore_logs", "--restore_records", "--restore_s", "300",
-           "--stage_gb", "93.5", "--ledger_h", "5.8195", "--out", f"{td}/rf.json"]
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = RF.main(_RFX + _rf + ["--timing", f"{td}/timing.json", "--runs", f"{td}/overfit"])
-    rj = json.load(open(f"{td}/rf.json"))
-    check("A1 replay forecast: saves measured from the timing record's save_s (17.5, timed directly) AND the overfit's save points (20) -> a forecast "
-          "(exit 0 / 1, not 3), basis 'measured'", rc_ in (0, 1) and sorted(round(x, 6) for x in rj["samples"]["saves"]) == [17.5, 20.0]
-          and rj["saves_basis"] == "measured", (rc_, rj.get("samples", {}).get("saves"), rj.get("why")))
-    os.makedirs(f"{td}/ck"); open(f"{td}/ck/ckpt_8.pt", "wb").write(b"\0" * 2_000_000)
-    _log_run(f"{td}/ck", [({"process_to_first_update_s": 900.0, "stage_in_s": 0.0}, [(1, 30.0), (16, 3.0)])])
-    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.74}}, open(f"{td}/timing2.json", "w"))
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = RF.main(_RFX + _rf + ["--timing", f"{td}/timing2.json", "--runs", f"{td}/ck"])
-    rj = json.load(open(f"{td}/rf.json"))
-    check("A1 replay forecast: no save measured anywhere -> the documented FALLBACK (largest checkpoint 2 MB / the slowest stage rate 50 MB/s = 0.04 s), "
-          "printed as a fallback, never a silent exit 3", rc_ in (0, 1) and rj["saves_basis"] == "fallback_ckpt_size" and abs(rj["samples"]["saves"][0] - 0.04) < 1e-9
-          and "FALLBACK (not measured)" in _o.getvalue() and "NOTE: saves priced by the checkpoint-size FALLBACK" in _o.getvalue(), (rc_, rj.get("samples")))
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = RF.main(_RFX + _rf + ["--timing", f"{td}/timing2.json", "--runs", f"{td}/nothing"])
-    check("A1 replay forecast repro: nothing measurable and no checkpoint -> exit 3 WITH 'MISSING saves: searched ...' and the per-run detail printed",
-          rc_ == 3 and "REPLAY_FORECAST MISSING saves: searched" in _o.getvalue() and "MISSING-detail [saves]" in _o.getvalue(), _o.getvalue()[-400:])
 # ---- A2 replay dry run: the strict smoke loads Wan from the staged folder (Neon 21:30 S2)
 _spd2 = _ilu.spec_from_file_location("wan_det_dryrun2", "scripts/wan_det_dryrun.py"); DRY2 = _ilu.module_from_spec(_spd2); _spd2.loader.exec_module(DRY2)
 _drs2 = open("scripts/wan_det_dryrun.py").read()
@@ -903,13 +648,14 @@ check("B1 S2 timing: clock_ok = elapsed + 1.15 x priced x measured / priced so f
 check("B1 S2 timing: SKIPPED_FOR_TIME is a result, never a failure (exit 0)", not S2T.layout_failed({"status": "SKIPPED_FOR_TIME"}))
 _s2n = open("slurm/wan_s2_timing.sh").read()
 check("B1 S2 slurm: no SPEED_LOGS; the wall forecast gets --warm_windows; the timing process gets --budget <the job's wall_forecast.json> and "
-      "--deadline_min 54", "SPEED_LOGS" not in _s2n and "--warm_windows $WARM_WINDOWS" in _s2n and "--budget $O/wall_forecast.json --deadline_min $DEADLINE_MIN" in _s2n
-      and "DEADLINE_MIN=54" in _s2n and "WARM=${WARM:-0}; WARM_WINDOWS=${WARM_WINDOWS:-1}" in _s2n)
+      "--deadline_min <the job's own Slurm limit - 6 min>", "SPEED_LOGS" not in _s2n and "--warm_windows $WARM_WINDOWS" in _s2n
+      and 'CLOCK="--budget $O/wall_forecast.json --deadline_min $DEADLINE_MIN"' in _s2n and "DEADLINE_MIN=54" not in _s2n
+      and "WARM=${WARM:-0}; WARM_WINDOWS=${WARM_WINDOWS:-1}" in _s2n)
 _wtiny = {"planes": 2, "substeps": [1000, 400], "stop_at_exit": True, "real_passes": 1, "critic_steps": 1, "micro": 1, "load": {"import_s": 12.0, "build_s": 90.0},
           "configs": [{"name": "b2_lead2_shared", "global_batch": 2, "lead_in": 2, "modes": {"shared": {"rows": [{"rep": 1, "parts_s": {p_: 0.5 for p_ in S2W.PARTS}}],
                                                                                                         "setup_s": 2.0, "warmup_s": 3.0}}}]}
 _wr = S2W.forecast({"tiny": _wtiny, "stage": {"wall_s": 120.0}}, S2W.parse_configs("16:2:shared,8:2:shared"), {"planes": 5, "S": 4, "stop_at_exit": True,
-                   "real_passes": 1, "critic_steps": 5, "micro": 1}, 2, 0, 50.0)
+                   "real_passes": 1, "critic_steps": 5, "micro": 1}, 2, 0)
 check("B1 S2 wall forecast: billed = 1.15 x (stage + load + the FIRST configuration only + forecast + misc); the second is priced for the clock check only",
       abs(_wr["billed_min"] - round(1.15 * (120.0 + 102.0 + _wr["per_config"][0]["config_s"] + 15.0 + 60.0) / 60, 1)) < 1e-9 and len(_wr["per_layout"]) == 2
       and _wr["first_config"] == "16:2:shared" and _wr["whole_list_billed_min_info"] > _wr["billed_min"], _wr.get("billed_min"))
@@ -922,15 +668,6 @@ check("B2 counted rollout work: lead-in 1, 2 scored planes, S 2, stop at exit, e
       and S2T.counted_rollout_work([[1, 1]], 1, 2, True, 0.0) == 9.0 and S2T.counted_rollout_work([[0, 1]], 1, 2, False, 0.0) == S2W.rollout_work(1, 2, 2, False, 0.0)
       and abs(S2T.counted_rollout_work([[0, 0], [1, 1]], 2, 2, True) - (S2W.rollout_work(2, 2, 2, True) * 2)) < 1e-9)
 check("B2 attention weight 0.05 and margin 1.15 unchanged (signed)", S2W.RHO == 0.05 and S2W.MARGIN == 1.15)
-# ---- B3 S2 forecast: layouts compared like with like (Neon 22:30 M1)
-_mk3 = lambda b, li, modes: {"global_batch": b, "lead_in": li, "modes": {m: {"per_generator_update": {"cycle_s": c}} for m, c in modes.items()}}
-_f3 = S2F.forecast({16: {"lead0": _mk3(16, 0, {"separate": 100.0}), "lead2": _mk3(16, 2, {"shared": 140.0})}})["batches"][16]
-_f4 = S2F.forecast({16: {"lead0": _mk3(16, 0, {"shared": 100.0, "separate": 104.0}), "lead2": _mk3(16, 2, {"shared": 140.0, "separate": 200.0})}})["batches"][16]
-check("B3 S2 forecast: shared at lead-in 2 vs separate at lead-in 0 -> not compared (None); both at both lead-ins -> compared at lead-in 2 (140 vs 200: differ)",
-      _f3["layouts_equal_within_10pct"] is None and _f4["layouts_equal_within_10pct"] is False and _f4["layouts_equal_basis"].startswith("lead-in 2"), (_f3, _f4))
-_rr3 = S2F.recs_from_timing({"configs": [{"name": "b16_lead2_shared", **_mk3(16, 2, {"shared": 140.0})}, {"name": "b16_lead2_shared_nb", **_mk3(16, 2, {"shared_nb": 90.0})}]})
-check("B3/B5 S2 forecast: a batched-no-grad configuration is a separate layout ('shared_nb'), never merged into the plan's 'shared' price",
-      _rr3[16]["lead2"]["modes"]["shared"]["per_generator_update"]["cycle_s"] == 140.0 and "shared_nb" in _rr3[16]["lead2"]["modes"])
 # ---- B4 rehearsal hardware: the nvidia-smi fallback never passes a multi-MIG listing as 1g (Neon 22:30 M2)
 _L3 = "GPU 0: NVIDIA H200 (UUID: GPU-aa)\n  MIG 3g.71gb     Device  0: (UUID: MIG-33)\n  MIG 1g.18gb     Device  1: (UUID: MIG-11)\n"
 check("B4 hardware: a multi-MIG listing with no single-UUID CUDA_VISIBLE_DEVICES -> no name -> refused; resolved through CUDA_VISIBLE_DEVICES to the slice "
@@ -1027,70 +764,44 @@ else:
         _cw.uninstall()
 # ---- guard 23:30 (council/review-20261128-2330-guard.md M1-M5, W1) + Fable 23:30 blocker 2 / (c)2: the last change before pinning
 _spg = _ilu.spec_from_file_location("wan_s1_guards", "scripts/wan_s1_guards.py"); S1G = _ilu.module_from_spec(_spg); _spg.loader.exec_module(S1G)
-check("S1 guards: selftest (Slurm time forms, budget fit / no fit / exact / unreadable, staged source, ledger via mrv.wan_plan.Ledger) passes",
+check("S1 guards: selftest (Slurm time forms, staged source, scope, submit within the partition limit) passes",
       S1G.selftest()[0], [n for n, ok in S1G.selftest()[1] if not ok])
 def _g(args):
     with _cl.redirect_stdout(_io.StringIO()) as o_:
         rc = S1G.main(args)
     return rc, o_.getvalue()
-_NC = ["--caps", "/nonexistent/S1-caps.md"]
-check("S1 guards M2 CLI (Fable 00:30 (a)5: time LEFT at billing start): 1:30:00 left with ledger 5.8195 -> ok (0); 1:45:00 -> REFUSED (2); UNLIMITED -> "
-      "REFUSED (2); --report never refuses (0) but cannot-read -> 3",
-      _g(["budget", "--time_left", "1:30:00", "--ledger_h", "5.8195"] + _NC)[0] == 0 and _g(["budget", "--time_left", "1:45:00", "--ledger_h", "5.8195"] + _NC)[0] == 2
-      and _g(["budget", "--time_left", "UNLIMITED", "--ledger_h", "0"] + _NC)[0] == 2 and _g(["budget", "--time_left", "9:00:00", "--ledger_h", "0", "--report"] + _NC)[0] == 0
-      and _g(["budget", "--time_left", "UNLIMITED", "--ledger_h", "0", "--report"] + _NC)[0] == 3)
+_gsrc = open("scripts/wan_s1_guards.py").read()
+check("no compute plan (owner 29 Nov): wan_s1_guards has no caps / budget command, no caps-file reader and no ledger / budget in the submit check",
+      'choices=["staged", "submit", "scope", "selftest"]' in _gsrc and not hasattr(S1G, "load_caps") and not hasattr(S1G, "budget_check")
+      and "S1-caps" not in _gsrc and S1G.submit_check.__code__.co_argcount == 2)
 with _tf.TemporaryDirectory() as td:
     json.dump({"wan_source": "staged folder"}, open(f"{td}/ok.json", "w")); json.dump({"wan_source": "recipe repo id (offline HF cache)"}, open(f"{td}/hf.json", "w"))
     rc_ok, o_ok = _g(["staged", "--restore", f"{td}/ok.json"]); rc_hf, _ = _g(["staged", "--restore", f"{td}/hf.json"])
     rc_no, _ = _g(["staged", "--restore", f"{td}/none.json"])
-    check("S1 guards M1 CLI: staged folder -> 0 and prints 'restore wan source: staged folder' (the replay forecast's log marker); HF-cache (Lustre) source -> 3; "
-          "no record -> 3", rc_ok == 0 and "restore wan source: staged folder" in o_ok and rc_hf == 3 and rc_no == 3
-          and RF.staged_in(o_ok.splitlines()), (rc_ok, rc_hf, rc_no))
-    lg_ = f"{td}/l.jsonl"; open(lg_, "w").write("\n" + json.dumps({"job": "alloc-1", "kind": "alloc_x", "t0": 0.0, "t": 6.5 * 3600, "beat_s": 60.0, "note": "end"}) + "\n")
-    check("S1 guards M2: the ledger file is read (6.5 h used): a 1:00:00 limit fits exactly, 1:01:00 refuses",
-          _g(["budget", "--time_left", "1:00:00", "--ledger", lg_] + _NC)[0] == 0 and _g(["budget", "--time_left", "1:01:00", "--ledger", lg_] + _NC)[0] == 2)
+    check("S1 guards M1 CLI: staged folder -> 0 and prints 'restore wan source: staged folder'; HF-cache (Lustre) source -> 3; "
+          "no record -> 3", rc_ok == 0 and "restore wan source: staged folder" in o_ok and rc_hf == 3 and rc_no == 3, (rc_ok, rc_hf, rc_no))
 _d3 = open("slurm/wan_det_resume.sh").read(); _r3 = open("slurm/wan_resume_control.sh").read()
 _d3b, _r3b = _d3.split('if [ "$REHEARSAL" = 1 ]', 1)[1], _r3.split('if [ "$REHEARSAL" = 1 ]', 1)[1]
 for nm_, sh_, tag_ in (("replay", _d3, "DET_RESUME"), ("control", _r3, "RESUME_CONTROL")):
     body_ = sh_.split("cd $HOME/mini-reality-view", 1)[1]
-    check(f"guard M2 {nm_}: the budget stop (time left at billing start vs cap - S1 ledger) is the last check before the billed heartbeat, refuses unbilled (exit 2)",
-          body_.index("free --min_gb 150") < body_.index("$PY scripts/wan_s1_guards.py budget --job $J --ledger $LEDGER --out $O/budget.json")
-          < body_.index("mrv.wan_plan beat") and f'echo "{tag_} refused (unbilled): this job\'s time left at billing start exceeds the S1 budget left' in body_)
+    check(f"no compute plan {nm_}: no caps-file check and no budget stop before the heartbeat (scratch free check kept)",
+          "wan_s1_guards.py budget" not in sh_ and "wan_s1_guards.py caps" not in sh_ and "S1-caps" not in sh_
+          and body_.index("free --min_gb 150") < body_.index("mrv.wan_plan beat"))
     loop_ = [w_ for w_ in PIN.shell_pin_loop("slurm/wan_det_resume.sh" if nm_ == "replay" else "slurm/wan_resume_control.sh")]
     check(f"guard M3 (P2) {nm_}: the pin loop also checks the script itself, scripts/wan_tests.py and scripts/wan_s1_guards.py",
           {"slurm/wan_det_resume.sh" if nm_ == "replay" else "slurm/wan_resume_control.sh", "scripts/wan_tests.py", "scripts/wan_s1_guards.py"} <= set(loop_), loop_)
     reh_ = sh_.split('if [ "$REHEARSAL" = 1 ]', 1)[1].split("\nfi\n", 1)[0]
-    check(f"guard M1/M2 {nm_} rehearsal: drives the guards' selftest and the real budget read (--report: no bill), and hashes the guards file",
-          "$PY scripts/wan_s1_guards.py selftest" in reh_ and "budget --job $J --ledger $LEDGER --report" in reh_ and "scripts/wan_s1_guards.py" in reh_.split("echo")[0])
+    check(f"guard M1 {nm_} rehearsal: drives the guards' selftest (no budget read), and hashes the guards file",
+          "$PY scripts/wan_s1_guards.py selftest" in reh_ and "budget --job" not in reh_ and "scripts/wan_s1_guards.py" in reh_.split("echo")[0])
 check("guard M1 replay: before R the staged Wan folder must be loadable (else INVALID exit 3); after R a PASS or MISMATCH counts only if the restore record says "
       "'staged folder' (scripts/wan_s1_guards.py staged), else INVALID exit 3 before any label or restart",
       _d3b.index("[ -f $STAGE/wan/transformer/config.json ]") < _d3b.index("wan_restore_check2.py restore --ckpt $S/ckpt_8.pt --wan $STAGE/wan")
       < _d3b.index("$PY scripts/wan_s1_guards.py staged --restore $O/restore.json") < _d3b.index("case $RST in") < _d3b.index("wan_fork_copy.py --src $S/ckpt_8.pt")
       and 'if [ $RST -eq 0 ] || [ $RST -eq 5 ]; then' in _d3b and "the restore did not build Wan from the staged scratch folder (rc $RST)" in _d3b
       and _d3b.split("$PY scripts/wan_s1_guards.py staged --restore $O/restore.json", 1)[1].split("\n")[1].strip().endswith("exit 3; }"))
-check("guard M2 control header: no fixed --time=2:00:00 / --time=1:30:00 suggestions; the real run points to scripts/wan_fork_forecast.py's time_limit",
-      "--time=2:00:00" not in _r3 and "--time=1:30:00" not in _r3 and "<time_limit printed by scripts/wan_fork_forecast.py" in _r3
-      and "<time_limit printed by scripts/wan_replay_forecast.py>" in _d3 and "--time=1:30:00 -J wan-det " not in _d3)
-# W1: priced_at + priced_from
-with _tf.TemporaryDirectory() as td:
-    json.dump({"mb_s": 50.0, "files": 600, "total_bytes": 97.6e9}, open(f"{td}/p1.json", "w"))
-    json.dump({"startup": {"process_to_first_update_s": 1300.0, "stage_in_s": 800.0}, "production_loop": {"wall_s": 2.7}, "save_s": 4.0}, open(f"{td}/timing.json", "w"))
-    open(f"{td}/ctl.out", "w").write("== 10:00:00 A2\n== 10:20:00 restore\nrestore wan source: staged folder\n== 10:26:40 F1\n")
-    open(f"{td}/ledger.jsonl", "w").write("\n" + json.dumps({"job": "a", "kind": "alloc", "t0": 0.0, "t": 5.8195 * 3600, "beat_s": 60.0, "note": "end"}) + "\n")
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_ = RF.main(_RFX + ["--rate_records", f"{td}/p1.json", "--timing", f"{td}/timing.json", "--runs", "--job_logs", f"{td}/ctl.out", "--dryrun_records",
-                       "--restore_logs", "--restore_records", "--stage_gb", "93.5", "--ledger", f"{td}/ledger.jsonl", "--out", f"{td}/rf.json"])
-    rj = json.load(open(f"{td}/rf.json")); out_ = _o.getvalue()
-    paths_ = [r_.get("path") for r_ in rj.get("priced_from") or []]
-    check("guard W1 replay forecast: the record and the printout carry priced_at_utc and priced_from (each contributing file with mtime + sha prefix, the ledger "
-          "with its value); the price line names the moment", isinstance(rj.get("priced_at_utc"), str) and len(rj["priced_at_utc"]) == 19
-          and paths_ == [f"{td}/p1.json", f"{td}/timing.json", f"{td}/ctl.out", f"{td}/ledger.jsonl"]
-          and all(len(r_.get("sha16", "")) == 16 and r_.get("mtime_utc") for r_ in rj["priced_from"]) and "S1 ledger = 5.8195" in rj["priced_from"][-1].get("role", "")
-          and f"REPLAY_FORECAST priced_at {rj['priced_at_utc']} UTC from 4 records" in out_ and f"REPLAY_FORECAST record {td}/ctl.out" in out_
-          and f"[priced_at {rj['priced_at_utc']} UTC]" in out_, (paths_, out_[:400]))
-    check("Fable blocker 2 replay forecast CLI: --time from worst + suite (1,022 s default) + pre-heartbeat (180 s) + 10 min, parts printed, never capped",
-          rj["time_limit_min"] == __import__("math").ceil(rj["worst"]["slice_h"] * 60 + 1.15 * 1202 / 60 + 10 - 1e-9) and rj["time_limit_capped"] is False
-          and "--time " + rj["time_limit"] + " = " in out_, (rj.get("time_limit"), rj.get("time_limit_parts_min")))
+check("no compute plan: the replay / control headers ask any --time within the partition (the price tools are deleted)",
+      "--time=<any limit within the partition>" in _r3 and "--time=<any limit within the partition>" in _d3 and "forecast.py" not in _d3 + _r3
+      and not os.path.exists("scripts/wan_replay_forecast.py") and not os.path.exists("scripts/wan_fork_forecast.py"))
 # M3 / M5: S2 timing
 _s2n = open("slurm/wan_s2_timing.sh").read()
 _s2b = _s2n.split("cd $HOME/mini-reality-view", 1)[1]
@@ -1114,16 +825,10 @@ _tiny5 = {"planes": 2, "substeps": [1000, 400], "stop_at_exit": True, "real_pass
           "configs": [{"name": "b2_lead1_shared", "global_batch": 2, "lead_in": 1, "modes": {"shared": {"rows": [{"rep": 1, "parts_s": {k_: 1.0 for k_ in S2W.PARTS}}], "setup_s": 1.0},
                                                                                                "shared_cf0": {"rows": [{"rep": 1, "parts_s": {k_: 0.01 for k_ in S2W.PARTS}}], "setup_s": 1.0}}}]}
 _real5 = {"planes": 5, "S": 4, "stop_at_exit": True, "real_passes": 1, "critic_steps": 5, "micro": 1}
-_w5 = S2W.forecast({"tiny": _tiny5, "stage": {"wall_s": 100.0}}, S2W.parse_configs("16:2:shared,16:2:shared:cf0"), _real5, 2, 0, 50.0, rho=0.0)
+_w5 = S2W.forecast({"tiny": _tiny5, "stage": {"wall_s": 100.0}}, S2W.parse_configs("16:2:shared,16:2:shared:cf0"), _real5, 2, 0, rho=0.0)
 check("guard M5 wall forecast: the ':cf0' row is priced as the plain method (upper bound; a rehearsal 'shared_cf0' row never prices anything), keyed '16:2:shared:cf0'; "
-      "only the first configuration gates", _w5["per_layout"][1]["config"] == "16:2:shared:cf0" and abs(_w5["per_layout"][1]["layout_s"] - _w5["per_layout"][0]["layout_s"]) < 1e-9
+      "the plain configuration listed first", _w5["per_layout"][1]["config"] == "16:2:shared:cf0" and abs(_w5["per_layout"][1]["layout_s"] - _w5["per_layout"][0]["layout_s"]) < 1e-9
       and "critic_fresh 0 priced as the plain method" in _w5["per_layout"][1]["priced_from"] and _w5["first_config"] == "16:2:shared", _w5.get("per_layout"))
-_cfr = lambda b, li: {"global_batch": b, "lead_in": li, "modes": {"shared": {"per_generator_update": {"cycle_s": 500.0}, "gradient_isolation_ok": True},
-                                                                  "shared_cf0": {"per_generator_update": {"cycle_s": 20.0}, "gradient_isolation_ok": True}}}
-_f5 = S2F.forecast(S2F.recs_from_timing({"configs": [{"name": "b16_lead0_shared", **_cfr(16, 0)}, {"name": "b16_lead2_shared", **_cfr(16, 2)}]}))
-check("guard M5 S2 forecast: a 'shared_cf0' layout (a method change) is listed under method_change_layouts and never decides the batch or the exit code",
-      "shared_cf0" not in _f5["batches"][16]["layouts"] and _f5["batches"][16]["method_change_layouts"]["shared_cf0"]["status"] == "PASS"
-      and _f5["batches"][16]["status"] == "MISS" and S2F.exit_code(_f5) == S2F.EXIT["MISS"])
 check("guard M5 S2 dry run: the recovery run also drives a ':cf0' configuration, which must run clean with critic_fresh False (fault_ok cf0)",
       "2:0:shared:cf0" in open("scripts/wan_s2_dryrun.py").read() and 'cf0="b2_lead0_shared_cf0"' in open("scripts/wan_s2_dryrun.py").read()
       and not S2D.fault_ok({"configs": []}, cf0="b2_lead0_shared_cf0"))
@@ -1142,9 +847,9 @@ with _tf.TemporaryDirectory() as td:
           not ok_a and "wan_causal_tests" in why_a and TRQ.check(td)[0], (why_a, TRQ.check(td)[1]))
 # M4 + sets
 _s1n, _s2set = PIN.named("s1gate"), PIN.named("s2timing")
-check("guard M4 pin sets: s1gate adds the two price tools (replay + fork forecast), the merged production submit and the new guards file; s2timing = the S2 job's "
+check("guard M4 pin sets: s1gate adds the merged production submit and the guards file (the two price tools are deleted); s2timing = the S2 job's "
       "pin loop + its dry-run HELPERS (incl. the job itself); no duplicates",
-      {"scripts/wan_replay_forecast.py", "scripts/wan_fork_forecast.py", "slurm/wan_s1_submit.sh", "scripts/wan_s1_guards.py"} <= set(_s1n)
+      {"slurm/wan_s1_submit.sh", "scripts/wan_s1_guards.py"} <= set(_s1n) and not {"scripts/wan_replay_forecast.py", "scripts/wan_fork_forecast.py"} & set(_s1n)
       and set(_s2set) == set(S2D.HELPERS) and "slurm/wan_s2_timing.sh" in _s2set and len(_s1n) == len(set(_s1n)) and len(_s2set) == len(set(_s2set))
       and "s2timing" in PIN.SETS, (len(_s1n), len(_s2set)))
 # Fable 23:30 (c)2: start-up probe
@@ -1190,9 +895,8 @@ else:
               _r.returncode == 0 and cf_.get("critic_fresh") is False and cf_.get("gradient_isolation_ok") is True and pl_.get("critic_fresh") is True
               and len(cf_["rows"][0]["exits_drawn"]["critic"]) == 1 and len(pl_["rows"][0]["exits_drawn"]["critic"]) == 4
               and [c["method_change"] for c in tj["configs"]] == [False, True], (_r.returncode, _r.stderr[-400:], list(md)))
-# ---- Fable 00:30 PLAN (2) builder round: caps file, time left at billing start, --time, launcher start-ups, scoped line, venv warmer
+# ---- Fable 00:30 PLAN (2) builder round: --time, scoped line, venv warmer (the caps file, time-left stop and price tools were removed: no compute plan, owner 29 Nov)
 import shutil as _shx, socket as _sock, time as _tm, calendar as _cal, types as _types
-_NOCAPS = "/nonexistent/S1-caps.md"
 def _fakebin(td, squeue_out="1:20:00|2:21:00|2026-11-29T03:00:00", warm_out=None, sinfo_out="gpu* 2-00:00:00\nshort 1:00:00\n"):
     b = f"{td}/bin"; os.makedirs(b, exist_ok=True)
     wo = warm_out if warm_out is not None else f"111 {_sock.gethostname().split('.')[0]}\n222 elsewhere\n"
@@ -1201,57 +905,6 @@ def _fakebin(td, squeue_out="1:20:00|2:21:00|2026-11-29T03:00:00", warm_out=None
     for f in ("squeue", "sinfo"):
         os.chmod(f"{b}/{f}", 0o755)
     return b
-def _caps(td, txt, pin=True, name="council/S1-caps.md", freeze="council/FREEZE-s1.md"):
-    os.makedirs(os.path.dirname(f"{td}/{name}"), exist_ok=True)
-    open(f"{td}/{name}", "w").write(txt)
-    open(f"{td}/{freeze}", "w").write("```\n" + (f"{WS.sha256_file(f'{td}/{name}')}  {name}\n" if pin else "") + "```\n")
-_CAPS_OK = "# S1 caps\nS1_TOTAL_CAP_H: 7.8\nREPLAY_CAP_H: 1.9\nSIGNED: Astra 2026-11-29\n"
-check("PLAN(2) 1 caps: the guards' GATE_KEY equals the adjudicator's; defaults 7.5 / 1.0 / 24 and the file name council/S1-caps.md",
-      S1G.GATE_KEY == ADJ.GATE_KEY and S1G.DEFAULT_CAPS == {"S1_TOTAL_CAP_H": 7.5, "REPLAY_CAP_H": 1.0, "S1_TRAIN_BUDGET_H": 24.0} and S1G.CAPS_FILE == "council/S1-caps.md")
-with _tf.TemporaryDirectory() as td:
-    cwd0 = os.getcwd(); os.chdir(td); os.makedirs("council")
-    try:
-        _caps(td, _CAPS_OK, pin=False)
-        rc_un, o_un = _g(["caps"]); rc_bu, o_bu = _g(["budget", "--time_left", "1:00:00", "--ledger_h", "0"]); rc_rep, _ = _g(["budget", "--time_left", "1:00:00", "--ledger_h", "0", "--report"])
-        _caps(td, _CAPS_OK, pin=True)
-        rc_ok, o_ok = _g(["caps"]); rc_fit, o_fit = _g(["budget", "--time_left", "1:45:00", "--ledger_h", "5.8195"]); rc_76, _ = _g(["budget", "--time_left", "2:00:00", "--ledger_h", "5.8195"])
-        _caps(td, "S1_TOTAL_CAP_H: 7.8\nREPLAY_CAP_H: 1.9\n", pin=True); rc_us, o_us = _g(["caps"])
-    finally:
-        os.chdir(cwd0)
-    check("PLAN(2) 1 caps CLI: a present caps file NOT pinned -> 'S1_CAPS REFUSED', caps exit 2, budget exit 2 (unbilled), rehearsal report exit 3; never the defaults",
-          rc_un == 2 and "S1_CAPS REFUSED" in o_un and "not pinned" in o_un and rc_bu == 2 and "caps file is refused" in o_bu and rc_rep == 3, (rc_un, rc_bu, rc_rep, o_un[:300]))
-    check("PLAN(2) 1 caps CLI: signed AND pinned -> honoured: cap 7.8 lets 1:45 left fit at ledger 5.8195 (refused under 7.5), 2:00 left still refused; "
-          "the budget record carries the caps source / sha and the replay cap", rc_ok == 0 and rc_fit == 0 and rc_76 == 2 and '"cap_h": 7.8' in o_fit
-          and '"replay_cap_h": 1.9' in o_fit and '"source": "council/S1-caps.md"' in o_fit, (rc_ok, rc_fit, rc_76))
-    check("PLAN(2) 1 caps CLI: pinned but unsigned -> refused (exit 2)", rc_us == 2 and "SIGNED: Astra" in o_us, o_us[:300])
-check("PLAN(2) 1 caps: council/S1-caps.example.md documents the keys, SIGNED: Astra, the pin line and the refusals; the real council/S1-caps.md is NOT created by the builder",
-      all(k_ in open("council/S1-caps.example.md").read() for k_ in ("S1_TOTAL_CAP_H:", "REPLAY_CAP_H:", "SIGNED: Astra", "<sha256>  council/S1-caps.md", "REFUSES"))
-      and not os.path.exists("council/S1-caps.md"))
-_ex_caps, _ex_sig, _ex_bad = S1G.parse_caps_text(open("council/S1-caps.example.md").read())
-check("PLAN(2) 1 caps: the example's own code block parses (7.8 / 1.9, signed by Astra) except that its prose names no extra machine keys",
-      _ex_caps.get("S1_TOTAL_CAP_H") == 7.8 and _ex_caps.get("REPLAY_CAP_H") == 1.9 and _ex_sig and not _ex_bad, (_ex_caps, _ex_bad))
-for nm_, sh_, tag_ in (("replay", _d3, "DET_RESUME"), ("control", _r3, "RESUME_CONTROL")):
-    body_ = sh_.split('\nfi\n', 1)[1]
-    check(f"PLAN(2) 1 caps {nm_} job: 'wan_s1_guards.py caps' right after the dry-run check, before the CPU suite and the heartbeat, refusing unbilled (exit 2)",
-          body_.index("--check ||") < body_.index("$PY scripts/wan_s1_guards.py caps ||") < body_.index("$PY scripts/wan_tests.py > /dev/null") < body_.index("mrv.wan_plan beat")
-          and f'$PY scripts/wan_s1_guards.py caps || {{ echo "{tag_} refused (unbilled): council/S1-caps.md' in body_ and "--cap " not in body_)
-# 2 time left at billing start (squeue %L, else end - now), warmers listed
-with _tf.TemporaryDirectory() as td:
-    b_ = _fakebin(td); path0 = os.environ["PATH"]; os.environ["PATH"] = b_ + os.pathsep + path0
-    try:
-        rc_, o_ = _g(["budget", "--job", "9", "--ledger_h", "5.8195", "--caps", _NOCAPS, "--out", f"{td}/b.json"])
-        bj = json.load(open(f"{td}/b.json"))
-        _fakebin(td, squeue_out="INVALID|2:21:00|" + _tm.strftime("%Y-%m-%dT%H:%M:%S", _tm.localtime(_tm.time() + 3000)))
-        jt = S1G.job_times("9")
-        _fakebin(td, squeue_out="1:50:00|2:21:00|N/A"); rc2_, _ = _g(["budget", "--job", "9", "--ledger_h", "5.8195", "--caps", _NOCAPS])
-    finally:
-        os.environ["PATH"] = path0
-    check("PLAN(2) 2 time left (Fable 00:30 (a)5): the stop compares squeue %L (1:20:00 = 1.333 h) with 7.5 - ledger, NOT the whole 2:21:00 limit (2.35 h, which "
-          "would refuse): ok; the limit is recorded beside it; the venv warmers running on THIS node are listed (111, not 222 elsewhere)",
-          rc_ == 0 and bj["time_left_s"] == 4800 and bj["time_limit_s"] == 8460 and bj["left_from"] == "squeue %L" and bj["venv_warm_jobs"] == ["111"]
-          and isinstance(bj.get("when_epoch"), float), bj)
-    check("PLAN(2) 2 time left: %L unreadable -> end time %e - now (~3000 s); 1:50:00 left with 1.6805 h of budget -> REFUSED (exit 2)",
-          jt["left_from"] == "squeue %e - now" and 2990 <= jt["time_left_s"] <= 3000 and rc2_ == 2, (jt, rc2_))
 # 3 --time in the submit script
 _fb_root = _tf.mkdtemp()
 def _sub_run(args, td_setup=None, ledger_h=0.0, gates=None, sinfo="gpu* 2-00:00:00\n", env_extra=None):
@@ -1275,17 +928,14 @@ _r, _t = _sub_run(["--dry"])
 check("PLAN(2) 3 --time: default 12:00:00 (the old fixed value) on the train job; the old hard-coded --time=12:00:00 is gone from the script",
       _r.returncode == 0 and len(_t) == 1 and "--time=12:00:00" in _t[0] and "--time=12:00:00" not in open("slurm/wan_s1_submit.sh").read()
       and 'TL=12:00:00' in open("slurm/wan_s1_submit.sh").read(), (_r.returncode, _r.stdout[-300:]))
-_r, _t = _sub_run(["--time", "16:00:00", "--dry"], ledger_h=7.7)
-check("PLAN(2) 3 --time 16:00:00 with ledger 7.7 (24 - 7.7 = 16.3 h left) -> the train job gets --time=16:00:00", _r.returncode == 0 and "--time=16:00:00" in _t[0], (_r.stdout[-300:],))
-for nm_, args_, kw_ in (("over the S1 budget left (17 h > 24 - 7.7)", ["--time", "17:00:00"], {"ledger_h": 7.7}),
-                        ("over the partition limit (13 h > 12 h)", ["--time", "13:00:00"], {"sinfo": "gpu* 12:00:00\n"}),
+_r, _t = _sub_run(["--time", "2-00:00:00", "--dry"], ledger_h=23.0)
+check("no compute plan: --time 2-00:00:00 (the partition limit) with 23 h in the elapsed-time log -> accepted, the train job gets --time=2-00:00:00",
+      _r.returncode == 0 and "--time=2-00:00:00" in _t[0], (_r.stdout[-300:],))
+for nm_, args_, kw_ in (("over the partition limit (13 h > 12 h)", ["--time", "13:00:00"], {"sinfo": "gpu* 12:00:00\n"}),
                         ("the partition limit unreadable (no default partition)", ["--time", "1:00:00"], {"sinfo": "gpu 2-00:00:00\n"}),
-                        ("not a Slurm time", ["--time", "abc"], {}), ("an empty --time", ["--time"], {}),
-                        ("a caps file present but unpinned", ["--time", "1:00:00"], {"td_setup": lambda td: open(f"{td}/council/S1-caps.md", "w").write(_CAPS_OK)})):
+                        ("not a Slurm time", ["--time", "abc"], {}), ("an empty --time", ["--time"], {})):
     _r, _t = _sub_run(args_ + ["--dry"], **kw_)
     check(f"PLAN(2) 3 --time refused: {nm_} -> exit 2, nothing submitted", _r.returncode == 2 and not _t and "S1_SUBMIT refused" in _r.stdout, (_r.returncode, _r.stdout[-300:]))
-_r, _t = _sub_run(["--time", "20:00:00", "--dry"], td_setup=lambda td: _caps(td, "S1_TOTAL_CAP_H: 7.8\nREPLAY_CAP_H: 1.9\nS1_TRAIN_BUDGET_H: 20\nSIGNED: Astra 2026-11-29\n"), ledger_h=0.5)
-check("PLAN(2) 3 --time: the budget comes from a signed, pinned caps file (S1_TRAIN_BUDGET_H 20: 20 h > 19.5 left -> refused)", _r.returncode == 2 and not _t, _r.stdout[-300:])
 # 5 scoped line: never a G1-G6 PASS for the submit
 _GK = ADJ.GATE_KEY
 _scoped = {"kind": "resume_test", "gate_key": _GK, "status": "PASS", "adjudicated": True, "scope": "job 1 only"}
@@ -1340,99 +990,16 @@ with _tf.TemporaryDirectory() as td:
 _adj_src = open("scripts/wan_resume_adjudicate2.py").read()
 check("PLAN(2) 5 scoped mode: documented as BUILT, NOT PINNED (Astra checks it herself); --control_job no longer required by argparse but required in full mode",
       "BUILT, NOT PINNED" in _adj_src and 'p.error("--control_job is required (full G1-G6 mode)")' in _adj_src and '"--scope", choices=["full", "job1"]' in _adj_src)
-# 4 fork forecast: launcher start-ups, warmed-start rule, caps
-with _tf.TemporaryDirectory() as td:
-    J_ = "888"; _T0 = float(_cal.timegm((2026, 11, 29, 23, 0, 0)))
-    for k_, su in (("smoke", {"stage_cold": True, "stage_mb_s": 50.0, "process_to_first_update_s": 2000.0}), ("S", {"stage_cold": False, "process_to_first_update_s": 100.0}),
-                   ("D1", {"stage_cold": False, "process_to_first_update_s": 60.0, "alloc_to_first_update_s": 3600.0 + 1800.0 + 400.0}),
-                   ("D2", {"stage_cold": False, "process_to_first_update_s": 70.0, "alloc_to_first_update_s": 3600.0 + 2400.0 + 380.0})):
-        d = f"{td}/wan_ctest_det{k_}_{J_}"; os.makedirs(d)
-        open(f"{d}/log.jsonl", "w").write("\n" + json.dumps({"startup": su}) + "\n\n" + json.dumps({"update": 2, "e2e_s": 3.0}) + "\n")
-    json.dump({"wan": {"files": {"a": {"size": 6e9}}}}, open(f"{td}/man.json", "w"))
-    lg_ = f"{td}/wan-det-{J_}.out"
-    open(lg_, "w").write(f"MRV_ALLOC_T0 {_T0}\n== 00:20:00 restore\n== 00:30:00 D1\n== 00:40:00 D2\n")   # D1 / D2 marks after midnight UTC
-    _nw = f"{td}/vw/*.json"; os.makedirs(f"{td}/vw")
-    m1 = FF.measure(td, J_, lg_, f"{td}/man.json", _nw)
-    check("PLAN(2) 4 fork forecast (Fable 00:30 (a)6): launcher start-ups across midnight: D1 = 400 s, D2 = 380 s from the '==' lines (trainer clock 60 / 70 s "
-          "never used); warm_s = 400", m1["warm_starts_s"] == [400.0, 380.0] and m1["warm_s"] == 400.0 and m1["trainer_clock_s_not_used"] == [60.0, 70.0], m1)
-    open(lg_, "w").write("== 00:20:00 restore\n== 00:30:00 D1\n== 00:40:00 D2\n")
-    m2 = FF.measure(td, J_, lg_, f"{td}/man.json", _nw)
-    check("PLAN(2) 4 fork forecast repro: no MRV_ALLOC_T0 line in the job log -> launcher start not measurable -> NO-GO exit 3 (never the trainer clock)",
-          m2["warm_s"] is None and FF.forecast(m2, 5.0)["exit"] == 3, m2.get("warm_starts_s"))
-    open(lg_, "w").write(f"MRV_ALLOC_T0 {_T0}\n== 00:20:00 restore\n== 00:30:00 D1\n== 00:40:00 D2\n")
-    json.dump({"warm_job": "5555", "until_job": J_, "t_start": _T0, "t_last": _T0 + 3600, "passes": []}, open(f"{td}/vw/5555.json", "w"))
-    m3 = FF.measure(td, J_, lg_, f"{td}/man.json", _nw)
-    os.makedirs(f"{td}/wan_det_resume_{J_}"); json.dump({"venv_warm_jobs": ["5555"], "when_epoch": _T0 + 1300}, open(f"{td}/wan_det_resume_{J_}/budget.json", "w"))
-    m4 = FF.measure(td, J_, lg_, f"{td}/man.json", _nw)
-    check("PLAN(2) 6 warmed-start rule (Fable 00:30 (c)1) in the fork forecast: a warmer whose until_job is the replay but whose id is NOT in the replay's "
-          "budget.json -> warm start not used (exit 3); named in budget.json venv_warm_jobs -> used, and the record says it was warmed",
-          m3["warm_s"] is None and not m3["warm_rule_ok"] and "5555" in m3["warm_rule"] and m4["warm_s"] == 400.0 and m4["warm_rule_ok"] and "warmed by ['5555']" in m4["warm_rule"],
-          (m3.get("warm_rule"), m4.get("warm_rule")))
-    open(f"{td}/ledger.jsonl", "w").write("\n" + json.dumps({"job": "a", "kind": "alloc", "t0": 0.0, "t": 5.8195 * 3600, "beat_s": 60.0, "note": "end"}) + "\n")
-    _ffa = ["--replay_job", J_, "--root", td, "--job_log", lg_, "--ledger", f"{td}/ledger.jsonl", "--manifest", f"{td}/man.json", "--warm_records", _nw,
-            "--out", f"{td}/ff.json"]
-    os.makedirs(f"{td}/council"); _caps(td, _CAPS_OK.replace("7.8", "9.0"), pin=False)
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_un = FF.main(_ffa + ["--caps", f"{td}/council/S1-caps.md", "--freeze", f"{td}/council/FREEZE-s1.md"])
-    open(f"{td}/council/FREEZE-s1.md", "w").write(f"```\n{WS.sha256_file(f'{td}/council/S1-caps.md')}  {td}/council/S1-caps.md\n```\n")
-    with _cl.redirect_stdout(_io.StringIO()):
-        rc_pin = FF.main(_ffa + ["--caps", f"{td}/council/S1-caps.md", "--freeze", f"{td}/council/FREEZE-s1.md"])
-    fj = json.load(open(f"{td}/ff.json"))
-    check("PLAN(2) 1 caps in the fork forecast: an unpinned caps file -> exit 2, nothing priced; pinned + signed (total 9.0) -> priced under 9.0",
-          rc_un == 2 and "FORK_FORECAST REFUSED" in _o.getvalue() and rc_pin in (0, 1) and fj["cap_h"] == 9.0 and abs(fj["left_h"] - (9.0 - 5.8195)) < 1e-6, (rc_un, fj.get("cap_h")))
-# 2 + 6 replay forecast: caps, time-left boundary, warmed-start rule on records
-_mtl2 = {"rates": [50.0], "starts": [100.0], "updates": [2.7], "saves": [5.0], "restores": [300.0], "stage_bytes": 10e9, "misc_s": 0.0, "tests_s": 1022.0, "pre_s": 180.0,
-         "tests_min_s": 904.0, "pre_min_s": 0.0}
-_f0 = RF.forecast(_mtl2, 0.0)
-_bl = 7.5 - (_f0["time_limit_min"] * 60 - 904.0) / 3600
-check("PLAN(2) 2 replay forecast (Fable 00:30 (a)5): GO when the most time left at billing start (time limit - the fastest suite 904 s) == cap - ledger; "
-      "0.0001 h less -> NO-GO saying 'time left'", RF.forecast(_mtl2, _bl)["decision"] == "GO" and RF.forecast(_mtl2, _bl + 1e-4)["decision"] == "NO-GO"
-      and any("billing start" in w_ for w_ in RF.forecast(_mtl2, _bl + 1e-4)["why"]) and _f0["time_left_at_billing_max_h"] == round((_f0["time_limit_min"] * 60 - 904) / 3600, 4))
-_fr = RF.forecast({**_mtl2, "starts": [3000.0]}, 0.0)
-check("PLAN(2) 1 replay forecast: the caps are parameters: typical above 1.0 -> NO-GO under the default replay cap, GO under a signed 9.9 replay cap",
-      _fr["decision"] == "NO-GO" and _fr["typical"]["slice_h"] > 1.0 and RF.forecast({**_mtl2, "starts": [3000.0]}, 0.0, replay_cap_h=9.9, total_cap_h=24.0)["decision"] == "GO",
-      _fr["typical"]["slice_h"])
-with _tf.TemporaryDirectory() as td:
-    json.dump({"mb_s": 50.0, "files": 600, "total_bytes": 97.6e9}, open(f"{td}/p1.json", "w"))
-    os.makedirs(f"{td}/wan_ctest_x_555"); open(f"{td}/wan_ctest_x_555/log.jsonl", "w").write("\n" + json.dumps({"startup": {"process_to_first_update_s": 64.0, "stage_in_s": 0.0, "job": "555"}})
-                                                                                               + "\n\n" + json.dumps({"update": 1, "e2e_s": 9.0}) + "\n\n" + json.dumps({"update": 2, "e2e_s": 3.0}) + "\n")
-    _log_run(f"{td}/wan_ctest_y_556", [({"process_to_first_update_s": 500.0, "stage_in_s": 0.0, "job": "556"}, [(1, 9.0), (2, 3.0)])])
-    os.makedirs(f"{td}/vw"); json.dump({"warm_job": "7777", "until_job": "555", "t_start": 1.0, "t_last": 2.0}, open(f"{td}/vw/7777.json", "w"))
-    _rfa = ["--rate_records", f"{td}/p1.json", "--timing", "--job_logs", "--dryrun_records", "--restore_logs", "--restore_records", "--restore_s", "300", "--save_s", "5",
-            "--stage_gb", "93.5", "--ledger_h", "5.8195", "--out", f"{td}/rf.json", "--warm_records", f"{td}/vw/*.json", "--records_root", td, "--caps", _NOCAPS,
-            "--runs", f"{td}/wan_ctest_x_555", f"{td}/wan_ctest_y_556"]
-    with _cl.redirect_stdout(_io.StringIO()):
-        RF.main(_rfa)
-    r1_ = json.load(open(f"{td}/rf.json"))
-    os.makedirs(f"{td}/wan_det_resume_555"); json.dump({"venv_warm_jobs": ["7777"]}, open(f"{td}/wan_det_resume_555/budget.json", "w"))
-    with _cl.redirect_stdout(_io.StringIO()):
-        RF.main(_rfa)
-    r2_ = json.load(open(f"{td}/rf.json"))
-    _caps(td, _CAPS_OK, pin=False, name="S1-caps.md", freeze="FREEZE.md")
-    with _cl.redirect_stdout(_io.StringIO()) as _o:
-        rc_c = RF.main([x_ if x_ != _NOCAPS else f"{td}/S1-caps.md" for x_ in _rfa] + ["--freeze", f"{td}/FREEZE.md"])
-    check("PLAN(2) 6 warmed-start rule in the replay forecast: run 555's 64 s start-up, warmed by venv warmer 7777 (until_job 555) but not named in its record, "
-          "is EXCLUDED and listed; the unwarmed 556 is kept; once runs/*_555/budget.json names 7777 the 64 s start-up is used, labelled warmed",
-          r1_["samples"]["starts"] == [500.0] and any("7777" in x_ and "excluded" in x_ for x_ in r1_["sources"]["excluded"])
-          and sorted(r2_["samples"]["starts"]) == [64.0, 500.0] and any("warmed by ['7777']" in x_ for x_ in r2_["sources"]["starts"]), (r1_["samples"]["starts"], r2_["samples"]["starts"]))
-    check("PLAN(2) 1 caps in the replay forecast: an unpinned caps file -> exit 2, 'REPLAY_FORECAST REFUSED', nothing priced", rc_c == 2 and "REPLAY_FORECAST REFUSED" in _o.getvalue())
-with _tf.TemporaryDirectory() as td:
-    os.makedirs(f"{td}/vw"); os.makedirs(f"{td}/wan_det_resume_42")
-    json.dump({"warm_job": "9", "until_job": None, "t_start": 1000.0, "t_last": 2000.0}, open(f"{td}/vw/9.json", "w"))
-    check("PLAN(2) 6 warm_rule: a warmer window covering the run (log time 2500 <= t_last + 600) warms it -> refused unless named; outside the window -> no warmer near it",
-          not S1G.warm_rule("42", f"{td}/vw/*.json", td, [2500.0])[0] and S1G.warm_rule("42", f"{td}/vw/*.json", td, [2700.0])[0]
-          and S1G.warm_rule(None, f"{td}/vw/*.json", td, [3000.0])[0] and S1G.job_of_path("runs/wan_ctest_detD1_3758123") == "3758123"
-          and S1G.job_of_path("runs/wan_timing_3757153/timing.json") == "3757153")
 # 6 the venv warmer
 _spw = _ilu.spec_from_file_location("venv_warm", "scripts/venv_warm.py"); VW = _ilu.module_from_spec(_spw); _spw.loader.exec_module(VW)
 _vws = open("slurm/venv_warm.sh").read()
-check("PLAN(2) 6 venv warmer job: CPU on saxa (no --gres), 2 CPUs, --mem 16G, log logs2/%x-%j.out, job name = the name the budget stop lists, no ledger / heartbeat, "
+check("PLAN(2) 6 venv warmer job: CPU on saxa (no --gres), 2 CPUs, --mem 16G, log logs2/%x-%j.out, job name venv-warm, no ledger / heartbeat, "
       "valid bash", "#SBATCH -w saxa" in _vws and "#SBATCH --cpus-per-task=2" in _vws and "#SBATCH --mem=16G" in _vws and "#SBATCH -o logs2/%x-%j.out" in _vws
-      and f"#SBATCH -J {S1G.WARM_NAME}" in _vws and "--gres" not in _vws and "wan_plan beat" not in _vws and "LEDGER" not in _vws
+      and "#SBATCH -J venv-warm" in _vws and "--gres" not in _vws and "wan_plan beat" not in _vws and "LEDGER" not in _vws
       and _sp.run(["bash", "-n", "slurm/venv_warm.sh"]).returncode == 0 and "scripts/venv_warm.py" in _vws)
 _allsets = {f_ for s_ in PIN.SETS for f_ in PIN.named(s_)}
-check("PLAN(2) 6 venv warmer: outside every pin set (slurm/venv_warm.sh, scripts/venv_warm.py; also the caps example)",
-      not ({"slurm/venv_warm.sh", "scripts/venv_warm.py", "council/S1-caps.example.md", "council/S1-caps.md"} & _allsets))
+check("PLAN(2) 6 venv warmer: outside every pin set (slurm/venv_warm.sh, scripts/venv_warm.py); the caps files are deleted",
+      not ({"slurm/venv_warm.sh", "scripts/venv_warm.py"} & _allsets) and not os.path.exists("council/S1-caps.md") and not os.path.exists("council/S1-caps.example.md"))
 check("PLAN(2) 6 venv warmer: repeats 'import torch, diffusers, peft' + the trainer's imports in a FRESH process, re-reads .so / .py (/ .pyc), every 240 s",
       VW.LIBS == "import torch, diffusers, peft" and {"mrv.wan_cond", "mrv.wan_plan", "mrv.wan_stage", "diffusers:AutoencoderKLWan"} <= set(VW.TRAINER)
       and VW.is_lib("a.so") and VW.is_lib("libx.so.12") and VW.is_lib("m.py") and VW.is_lib("m.cpython-311.pyc") and not VW.is_lib("x.txt")
@@ -1465,7 +1032,8 @@ with _tf.TemporaryDirectory() as td:
               im_.get("rc") == 0 and isinstance(im_.get("libs"), float) and isinstance(im_.get("mrv.wan_plan"), float) and isinstance(im_.get("diffusers:AutoencoderKLWan"), float), im_)
 # 7 runbook
 _rb = open("council/S1-gate-runbook.md").read()
-check("PLAN(2) 7 runbook: names the caps file, the time-left check, --time, the warmer and the scoped line (not pinned)",
-      all(k_ in _rb for k_ in ("council/S1-caps.md", "time LEFT", "--time", "slurm/venv_warm.sh", "--scope job1", "NOT pinned")))
+check("PLAN(2) 7 runbook: the no-compute-plan line, no caps / time-left / forecast steps, --time, the scoped line (not pinned) and the --continue "
+      "continuation", "No compute plan (owner, 29 Nov)" in _rb and "time LEFT" not in _rb and "S1_TOTAL_CAP_H" not in _rb and "wan_replay_forecast.py`" not in _rb
+      and all(k_ in _rb for k_ in ("--time", "--scope job1", "NOT pinned", "slurm/wan_s1_submit.sh --continue")))
 print(f"WAN_TESTS_R2 FAILS={FAILS}")
 sys.exit(1 if FAILS else 0)

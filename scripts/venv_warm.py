@@ -19,9 +19,7 @@ It writes ONLY runs/venv_warm/<warm job>.json (replaced atomically after each pa
 Slurm log. It never writes any other runs/ file. Stops when --until_job has left squeue (or is no longer PENDING / RUNNING /
 CONFIGURING / COMPLETING / SUSPENDED), after --max_h hours (default 3), or on SIGTERM (the record says which). --until_job is
 required (the default stop); only --no_until runs without one, then --max_h alone stops it.
-Forecast rule (Fable 00:30 (c)1, scripts/wan_s1_guards.py warm_rule): a start-up from a run this warmer warmed (until_job = that
-job, or the warmer's window covers it) feeds a price only if this warmer's job id is in that run's own record (budget.json
-venv_warm_jobs, written by the job's budget stop from squeue at billing start).
+No compute plan (owner, 29 Nov): the forecasts and the budget stop that read the warmer's records are deleted; it only warms.
   python scripts/venv_warm.py --until_job <billed job> [--max_h 3] [--every_s 240] [--rest_s 120] [--reread none|so|all]
                               [--max_gap_s 480] [--out runs/venv_warm/<job>.json]
   python scripts/venv_warm.py selftest

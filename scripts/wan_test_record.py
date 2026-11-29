@@ -15,7 +15,7 @@ import argparse, glob, hashlib, json, os, socket, subprocess, sys, time
 SUITES = ("scripts/wan_tests.py", "scripts/wan_tests_r2.py", "scripts/wan_causal_tests.py")
 SUMMARY = {"scripts/wan_tests.py": "WAN_TESTS", "scripts/wan_tests_r2.py": "WAN_TESTS", "scripts/wan_causal_tests.py": "WAN_CAUSAL_TESTS"}
 BOUND_FIXED = SUITES + ("scripts/wan_test_record.py", "slurm/wan_cpu_tests.sh", "slurm/wan_s2_timing.sh", "scripts/wan_s2_step_timing.py",
-                        "scripts/wan_s2_forecast.py", "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py")
+                        "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py")
 
 
 def sha(f):

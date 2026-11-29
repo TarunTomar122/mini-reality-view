@@ -26,21 +26,22 @@
 # Fixed folder name mrv_stage_s1 (per the brief). NOTE: the frozen stage_reuse binds reuse to the receipt's job id (mrv/wan_stage.py
 # :242), so wan-s1b re-hashes nothing and RE-COPIES every file (cold, ~23 min, each copy hashed) over the old ones; correct, not
 # faster. Nothing here is run by this script except sbatch; --dry prints the lines with fake ids.
-# --time (Fable 23:30 B / 00:30 PLAN (2)): each train job's Slurm limit, default 12:00:00 (the old fixed value). Refused (exit 2,
-# nothing submitted) unless readable, <= the default partition's limit (sinfo) and <= S1_TRAIN_BUDGET_H - the S1 ledger, the budget
-# read from the signed, pinned council/S1-caps.md (absent: 24 = the frozen trainer's --budget_hours; present but unsigned /
-# unpinned: refused): scripts/wan_s1_guards.py submit. Checked per job (the frozen trainer also stops itself on the ledger).
+# --time: each train job's Slurm limit, default 12:00:00. Refused (exit 2, nothing submitted) unless readable and <= the default
+# partition's limit (sinfo; Teaching: 2 days): scripts/wan_s1_guards.py submit. No compute plan (owner, 29 Nov): no budget, caps
+# file or ledger check; the trainer stops only at --steps or the orderly USR1 stop before the Slurm --time.
+# --continue: owner-waiver continuation of runs/wan_s1 from its ckpt.pt (e.g. after job 3758236): the train job gets CONTINUE=1
+# (trainer --continue_run: the run's own gate key; no new gate tests).
 # Scoped resume PASS (Fable 23:30 option B): the 'job 1 only' line (scripts/wan_resume_adjudicate2.py --scope job1) is NEVER a full
 # G1-G6 PASS: --jobs > 1 also needs a resume_test PASS for the gate key WITHOUT a scope (scripts/wan_s1_guards.py scope), on top of
 # the countersign below.
-#   MICRO=<selected> GRAD_CKPT=<selected> slurm/wan_s1_submit.sh [--time 12:00:00] [--dry]        # wan-s1 only (default)
+#   MICRO=<selected> GRAD_CKPT=<selected> slurm/wan_s1_submit.sh [--time 12:00:00] [--continue] [--dry]   # wan-s1 only (default)
 #   MICRO=<selected> GRAD_CKPT=<selected> slurm/wan_s1_submit.sh --jobs 2     # only with the pinned council/astra-countersign-resume.md
 set -u
 cd "$(dirname "$0")/.."
-PY=${PY:-.venv/bin/python}; NJ=1; DRY=0; TL=12:00:00
+PY=${PY:-.venv/bin/python}; NJ=1; DRY=0; TL=12:00:00; CONT=0
 CSF=council/astra-countersign-resume.md; CSL="COUNTERSIGNED (resume adjudication): yes"; FREEZE=council/FREEZE-s1.md
 while [ $# -gt 0 ]; do
-  case $1 in --jobs) NJ=${2:-}; shift 2 || shift ;; --time) TL=${2:-}; shift 2 || shift ;; --dry) DRY=1; shift ;; *) echo "unknown argument $1"; exit 2 ;; esac
+  case $1 in --jobs) NJ=${2:-}; shift 2 || shift ;; --time) TL=${2:-}; shift 2 || shift ;; --dry) DRY=1; shift ;; --continue) CONT=1; shift ;; *) echo "unknown argument $1"; exit 2 ;; esac
 done
 case $NJ in ''|*[!0-9]*|0) echo "--jobs must be a positive integer"; exit 2 ;; esac
 case $TL in ''|*[!0-9:-]*) echo "S1_SUBMIT refused: --time '$TL' is not a Slurm time"; exit 2 ;; esac
@@ -51,7 +52,7 @@ if [ "$NJ" -gt 1 ]; then  # the continuation is a restart: only on Astra's count
   grep -qxF "$CSH  $CSF" "$FREEZE" || { echo "S1_SUBMIT refused: $CSF (sha256 $CSH) is not pinned in $FREEZE (Neon verifies it)"; exit 2; }
   echo "S1_SUBMIT countersign verified: $CSF $CSH"
 fi
-# caps file (signed + pinned, or absent), --time vs the partition limit and the S1 budget left, and the resume PASS scope
+# --time vs the partition limit, and the resume PASS scope
 $PY scripts/wan_s1_guards.py submit --time "$TL" --jobs $NJ || { echo "S1_SUBMIT refused: --time $TL (see S1_GUARD submit above)"; exit 2; }
 $PY scripts/wan_s1_guards.py scope --jobs $NJ || { echo "S1_SUBMIT refused: --jobs $NJ needs a full (unscoped) resume_test PASS (see S1_GUARD scope above)"; exit 2; }
 [ -n "${MICRO:-}" ] && [ -n "${GRAD_CKPT:-}" ] || { echo "MICRO=<n> GRAD_CKPT=<0|1> must be set (the re-time's selected setting)"; exit 2; }
@@ -68,7 +69,7 @@ for i in $(seq 1 $NJ); do
   P=$(sb $name-prep -w saxa --cpus-per-task=1 --mem=2G --time=0:15:00 -J $name-prep -o logs2/%x-%j.out ${prev:+-d afterany:$prev} \
          --export=ALL,ACTION=prep,STAGE=$STAGE slurm/wan_scratch_job.sh) || exit 3
   T=$(sb $name -w saxa --gres=gpu:h200_3g.71gb:1 --cpus-per-task=8 --mem=$M --time=$TL -J $name -o logs2/%x-%j.out --no-requeue \
-         -d afterok:$P --kill-on-invalid-dep=yes --export=ALL,MODE=train,MICRO=$MICRO,GRAD_CKPT=$GRAD_CKPT,MANIFEST=$MANIFEST \
+         -d afterok:$P --kill-on-invalid-dep=yes --export=ALL,MODE=train,MICRO=$MICRO,GRAD_CKPT=$GRAD_CKPT,MANIFEST=$MANIFEST,CONTINUE=$CONT \
          slurm/wan_teacher.sh --stage_dir $STAGE) || exit 3
   A=$(sb $name-audit -w saxa --cpus-per-task=8 --mem=16G --time=2:00:00 -J $name-audit -o logs2/%x-%j.out -d after:$T --kill-on-invalid-dep=yes \
          --export=ALL,TRAIN_JOB=$T,STAGE=$STAGE,MANIFEST=$MANIFEST slurm/wan_stage_audit.sh) || exit 3

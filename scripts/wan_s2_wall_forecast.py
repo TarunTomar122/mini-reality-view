@@ -1,11 +1,8 @@
-"""BILLED wall forecast of slurm/wan_s2_timing.sh from records on disk. CPU, read-only. NEW file. Runs BEFORE the billed heartbeat;
-exit 2 refuses the job unbilled.
-GATE (Fable 22:30 item 1, replacing the 21:30 whole-list gate): price ONLY the FIRST configuration (the decisive 16:2:shared), at
-speed 1.0 (rehearsal-hardware speed: a true upper bound for the 3g slice), and GO if that is <= --cap_min (50) billed. There is NO
-speed ratio (Neon 22:30 W1: the logs had no S2_CYCLE lines and one-rep tiny cycles measure compile, not speed; Fable: rollouts
-speed up only ~1.5x from 1g to 3g, so one ratio would under-price). Every LATER layout is still priced (per_layout, layout_s) and
-written to the forecast file: the timing process reads its own clock before each one (scripts/wan_s2_step_timing.py --budget:
-elapsed + 1.15 x layout_s x measured / priced of the layouts already done <= 54 min, else SKIPPED_FOR_TIME, a result, not a failure).
+"""Wall forecast of slurm/wan_s2_timing.sh from records on disk. CPU, read-only. INFORMATION ONLY (no compute plan, owner 29 Nov):
+no cap and no launch decision; it never stops a job. It prices the first configuration and every later layout (per_layout, layout_s) and
+writes the forecast file, which the timing process uses for its orderly stop before the Slurm wall time (scripts/wan_s2_step_timing.py
+--budget: elapsed + 1.15 x layout_s x measured / priced of the layouts already done <= the job's limit - 6 min, else SKIPPED_FOR_TIME,
+a result, not a failure). Speed 1.0 (rehearsal-hardware speed: an upper bound for the 3g slice); no speed ratio.
   billed_first_s = MARGIN x [ stage_in + model_load + the first configuration's layouts + forecast_s + misc_s ]
   layout_s       = reps x cycle_real + warm x cycle_real + warm_windows x cycle_real / ACC + the rehearsal's warm-up seconds + setup
                    (Fable 22:30: warm-up = ONE window, not a full cycle; the rehearsal's own warm-up time is added on top: compile)
@@ -27,9 +24,9 @@ elapsed + 1.15 x layout_s x measured / priced of the layouts already done <= 54 
                gradient-free rollouts) is priced as the plain one (an upper bound: batching only removes work); so is a ':cf0'
                configuration (guard 23:30 M5, --critic_fresh 0: re-used critic rollouts only remove work).
 Assumptions are printed and recorded (RHO 0.05 and MARGIN 1.15 both signed by Fable 22:30, E, copy_s, forecast_s, misc_s); any
-missing measurement -> exit 2 with the list of what is missing (no guess). Also printed (information only): the cumulative billed
-minutes of the whole list.
-Exit 0 = fits (billed <= --cap_min); 2 = does not fit, or cannot forecast (refuse unbilled).
+missing measurement -> exit 2 with the list of what is missing (no guess; the job then runs without the clock check). Also printed:
+the cumulative minutes of the whole list.
+Exit 0 = priced; 2 = cannot price (a measurement is missing).
   python scripts/wan_s2_wall_forecast.py --rehearsal runs/dryrun/<sha256 of slurm/wan_s2_timing.sh>.json --configs "$CONFIGS"
   python scripts/wan_s2_wall_forecast.py --selftest
 """
@@ -132,7 +129,7 @@ def ckey(gb, li, roles, nb, cf0=False):
     return f"{gb}:{li}:{roles}" + (":nb" if nb else "") + (":cf0" if cf0 else "")
 
 
-def forecast(reh, configs, real, reps, warm, cap_min, rho=RHO, margin=MARGIN, copy_s=60.0, forecast_s=15.0, misc_s=60.0,
+def forecast(reh, configs, real, reps, warm, rho=RHO, margin=MARGIN, copy_s=60.0, forecast_s=15.0, misc_s=60.0,
              extra_stage=(), warm_windows=1):
     """reh: {"tiny": timing record, "stage": stage record, "gpu": name}; real: real settings minus acc / lead (planes, S, stop_at_exit,
     real_passes, critic_steps, micro). -> record (decision, breakdown, assumptions, missing)"""
@@ -148,7 +145,7 @@ def forecast(reh, configs, real, reps, warm, cap_min, rho=RHO, margin=MARGIN, co
     if "shared" not in rows:
         miss.append("cycle: no shared-layout row in the rehearsal timing record")
     if miss:
-        return {"decision": "REFUSE", "exit": 2, "missing": miss}
+        return {"decision": "NOT_PRICED", "exit": 2, "missing": miss}
     stage_s = max(stage_walls)
     load_s = ld["import_s"] + ld["build_s"]
     sep_rehearsed = "separate" in rows
@@ -163,7 +160,7 @@ def forecast(reh, configs, real, reps, warm, cap_min, rho=RHO, margin=MARGIN, co
             s_real = {**real, "acc": acc, "lead": li}
             cyc, br, mp = real_cycle(src["parts_s"], src["settings"], s_real, rho, 1.0, src.get("counted"))
             if mp:
-                return {"decision": "REFUSE", "exit": 2, "missing": [f"cycle parts {mp} missing in the rehearsal {m} row"]}
+                return {"decision": "NOT_PRICED", "exit": 2, "missing": [f"cycle parts {mp} missing in the rehearsal {m} row"]}
             setup = (src.get("setup_s") or 0.0) if m in rows else (rows["shared"].get("setup_s") or 0.0) + copy_s
             wup = warm_windows * cyc / max(1, acc) + (src.get("warmup_s") or 0.0)
             lay_s = (warm + reps) * cyc + wup + setup
@@ -180,15 +177,15 @@ def forecast(reh, configs, real, reps, warm, cap_min, rho=RHO, margin=MARGIN, co
     first_s = lines[0]["config_s"] if lines else 0.0
     raw = stage_s + load_s + first_s + forecast_s + misc_s
     billed_min = margin * raw / 60
-    ok = bool(lines) and billed_min <= cap_min
-    return {"decision": "GO" if ok else "REFUSE", "exit": 0 if ok else 2, "billed_min": round(billed_min, 1), "cap_min": cap_min,
-            "gate": "first configuration only, at speed 1.0 (Fable 22:30 item 1); later layouts check the job's own clock",
+    ok = bool(lines)
+    return {"decision": "PRICED" if ok else "NOT_PRICED", "exit": 0 if ok else 2, "billed_min": round(billed_min, 1),
+            "note": "information only (no compute plan); every layout checks the job's own clock against its Slurm limit",
             "first_config": lines[0]["config"] if lines else None,
             "raw_s": {"stage_in_s": round(stage_s, 1), "model_load_s": round(load_s, 1), "first_config_s": round(first_s, 1), "forecast_s": forecast_s, "misc_s": misc_s},
             "whole_list_billed_min_info": round(margin * (stage_s + load_s + cum + forecast_s + misc_s) / 60, 1),
             "per_config": lines, "per_layout": items,
             "assumptions": {"margin": margin, "rho_attention_per_context_plane": rho, "exit_substeps_E": exit_substeps(real["S"], real["stop_at_exit"]),
-                            "speed_rehearsal_to_target": 1.0, "speed_source": "fixed 1.0 (Fable 22:30: no speed ratio in the gate)", "warm_windows": warm_windows,
+                            "speed_rehearsal_to_target": 1.0, "speed_source": "fixed 1.0 (Fable 22:30: no speed ratio)", "warm_windows": warm_windows,
                             "separate_layout": "rehearsed" if sep_rehearsed else f"NOT rehearsed: priced as shared + {copy_s} s for two deep copies",
                             "rehearsal_gpu": reh.get("gpu"), "warm_rep_priced_as_timed": True, "real_settings": real, "reps": reps, "warm": warm}}
 
@@ -210,30 +207,28 @@ def selftest():
             "configs": [{"name": "b2_lead1_shared", "global_batch": 2, "lead_in": 1, "modes": {"shared": {"rows": [{"rep": 0, "parts_s": parts}, {"rep": 1, "parts_s": parts}], "setup_s": 1.0}}}]}
     reh = {"tiny": tiny, "stage": {"wall_s": 100.0}, "gpu": "test"}
     real = {"planes": 5, "S": 4, "stop_at_exit": True, "real_passes": 1, "critic_steps": 5, "micro": 1}
-    r = forecast(reh, [(16, 2, "shared", False)], real, 2, 0, 50.0, rho=0.0, warm_windows=1)
+    r = forecast(reh, [(16, 2, "shared", False)], real, 2, 0, rho=0.0, warm_windows=1)
     raw = 100.0 + 60.0 + 2 * want + want / 16 + 1.0 + 15.0 + 60.0
     t("billed = 1.15 x (stage + load + reps x cycle + ONE warm-up window (cycle / ACC) + setup + forecast + misc)", abs(r["billed_min"] - round(1.15 * raw / 60, 1)) < 1e-9)
-    t("fits -> GO exit 0", r["exit"] == 0 and r["decision"] == "GO")
-    r = forecast(reh, [(16, 2, "shared", False)] + [(16, 2, "shared", False)] * 40, real, 2, 0, 50.0, rho=0.0)
-    t("ONLY the first configuration gates: a long list after it still GO, every later layout priced for the clock check",
+    t("priced -> exit 0 (information, no cap)", r["exit"] == 0 and r["decision"] == "PRICED")
+    r = forecast(reh, [(16, 2, "shared", False)] + [(16, 2, "shared", False)] * 40, real, 2, 0, rho=0.0)
+    t("a long list is priced (exit 0), every layout priced for the clock check",
       r["exit"] == 0 and len(r["per_layout"]) == 41 and r["whole_list_billed_min_info"] > 50)
-    r = forecast(reh, [(16, 2, "shared", False)], real, 2, 0, 1.0, rho=0.0)
-    t("first configuration above the cap -> REFUSE exit 2", r["exit"] == 2)
-    r = forecast(reh, [(16, 0, "both", False)], real, 2, 0, 50.0, rho=0.0)
+    r = forecast(reh, [(16, 0, "both", False)], real, 2, 0, rho=0.0)
     t("separate not rehearsed -> priced as shared + copy allowance, said so", r["per_layout"][1]["priced_from"].startswith("shared")
       and r["per_layout"][1]["setup_s"] == 61.0)
     tiny_c = {**tiny, "configs": [{**tiny["configs"][0], "modes": {"shared": {**tiny["configs"][0]["modes"]["shared"],
               "rows": [{"rep": 1, "parts_s": parts, "counted_rollout_work": {"student_rollout_grad": 2 * 7.0, "critic_rollout_nograd": 2 * 7.0}}]}}}]}
-    rc_ = forecast({**reh, "tiny": tiny_c}, [(16, 2, "shared", False)], real, 2, 0, 50.0, rho=0.0)
-    re_ = forecast(reh, [(16, 2, "shared", False)], real, 2, 0, 50.0, rho=0.0)
+    rc_ = forecast({**reh, "tiny": tiny_c}, [(16, 2, "shared", False)], real, 2, 0, rho=0.0)
+    re_ = forecast(reh, [(16, 2, "shared", False)], real, 2, 0, rho=0.0)
     t("counted exits (the tiny row drew the smaller exit: work 14 < expected 16) -> a dearer real rollout unit, said so",
       rc_["per_layout"][0]["parts_real_s"]["student_rollout_grad"] > re_["per_layout"][0]["parts_real_s"]["student_rollout_grad"]
       and rc_["per_layout"][0]["work_basis"] == "counted exits")
-    r = forecast(reh, [(16, 2, "shared", True)], real, 2, 0, 50.0, rho=0.0)
+    r = forecast(reh, [(16, 2, "shared", True)], real, 2, 0, rho=0.0)
     t("':nb' priced as the plain method (upper bound), keyed '16:2:shared:nb'", r["per_layout"][0]["config"] == "16:2:shared:nb"
       and abs(r["per_layout"][0]["layout_s"] - re_["per_layout"][0]["layout_s"]) < 1e-9)
-    r = forecast({"tiny": {**tiny, "load": {}}, "stage": {}}, [(16, 2, "shared", False)], real, 2, 0, 50.0)
-    t("no stage / load measurement -> REFUSE exit 2 with both named", r["exit"] == 2 and len(r["missing"]) == 2)
+    r = forecast({"tiny": {**tiny, "load": {}}, "stage": {}}, [(16, 2, "shared", False)], real, 2, 0)
+    t("no stage / load measurement -> NOT_PRICED exit 2 with both named", r["exit"] == 2 and len(r["missing"]) == 2)
     return all(ok for _, ok in res), res
 
 
@@ -248,7 +243,7 @@ def main(argv=None):
     p.add_argument("--planes", type=int, default=5); p.add_argument("--substeps", default="1000,857,667,400")
     p.add_argument("--stop_at_exit", type=int, default=1); p.add_argument("--real_passes", type=int, default=1)
     p.add_argument("--critic_steps", type=int, default=5); p.add_argument("--micro", type=int, default=1)
-    p.add_argument("--cap_min", type=float, default=50.0); p.add_argument("--rho", type=float, default=RHO); p.add_argument("--margin", type=float, default=MARGIN)
+    p.add_argument("--rho", type=float, default=RHO); p.add_argument("--margin", type=float, default=MARGIN)
     p.add_argument("--copy_s", type=float, default=60.0)
     p.add_argument("--forecast_s", type=float, default=15.0); p.add_argument("--misc_s", type=float, default=60.0)
     p.add_argument("--out", default=""); p.add_argument("--selftest", action="store_true")
@@ -265,12 +260,12 @@ def main(argv=None):
     extra = [x for x in (ld(f) for f in a.stage_records) if x]
     real = {"planes": a.planes, "S": len(a.substeps.split(",")), "stop_at_exit": bool(a.stop_at_exit), "real_passes": a.real_passes,
             "critic_steps": a.critic_steps, "micro": a.micro}
-    rec = forecast(reh, parse_configs(a.configs), real, a.reps, a.warm, a.cap_min, a.rho, a.margin, a.copy_s, a.forecast_s, a.misc_s, extra, a.warm_windows)
+    rec = forecast(reh, parse_configs(a.configs), real, a.reps, a.warm, a.rho, a.margin, a.copy_s, a.forecast_s, a.misc_s, extra, a.warm_windows)
     rec.update(rehearsal=a.rehearsal, configs=a.configs)
     if a.out:
         os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True); json.dump(rec, open(a.out, "w"), indent=1, default=str)
     if rec.get("missing"):
-        print("WAN_S2_WALL REFUSE (cannot forecast; unbilled exit 2). Missing:"); [print("  -", m) for m in rec["missing"]]
+        print("WAN_S2_WALL NOT_PRICED (exit 2; the job runs without the clock check). Missing:"); [print("  -", m) for m in rec["missing"]]
         return 2
     print("WAN_S2_WALL assumptions:", json.dumps(rec["assumptions"], default=str))
     print(f"WAN_S2_WALL stage-in {rec['raw_s']['stage_in_s']} s + model load {rec['raw_s']['model_load_s']} s + forecast {a.forecast_s} s + misc {a.misc_s} s")
@@ -278,9 +273,9 @@ def main(argv=None):
         print(f"WAN_S2_WALL {x['config']} {x['layout']}: cycle {x['cycle_real_s']} s x {x['cycles']} + warm-up {x['warmup_s']} s + setup {x['setup_s']} s "
               f"= {x['layout_s']} s (priced from {x['priced_from']}; {x['work_basis']}; parts {x['parts_real_s']})")
     for x in rec["per_config"]:
-        print(f"WAN_S2_WALL (information) after {x['config']}: cumulative billed {x['cum_billed_min']} min")
-    print(f"WAN_S2_WALL {rec['decision']}: FIRST configuration {rec['first_config']} billed {rec['billed_min']} min = {a.margin} x "
-          f"{sum(rec['raw_s'].values()):.0f} s vs cap {a.cap_min} min (speed 1.0); later layouts check the job's own clock (SKIPPED_FOR_TIME if they do not fit)")
+        print(f"WAN_S2_WALL (information) after {x['config']}: cumulative {x['cum_billed_min']} min")
+    print(f"WAN_S2_WALL {rec['decision']} (information): FIRST configuration {rec['first_config']} {rec['billed_min']} min = {a.margin} x "
+          f"{sum(rec['raw_s'].values()):.0f} s (speed 1.0); every layout checks the job's own clock (SKIPPED_FOR_TIME if it does not fit)")
     return rec["exit"]
 
 

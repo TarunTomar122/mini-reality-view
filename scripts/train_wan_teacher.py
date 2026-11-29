@@ -28,12 +28,13 @@ Recipe
   attn2 q / k LoRA-B gradients non-zero in all 30 blocks (the gates are open).
 - RNG: every update's draws from torch.Generator(seed * 100003 + step) (CPU) -> resumable by construction; the chained data hash
   pick_chain = sha1(prev | batch_sha) is saved and continued, so a resumed run must end on the uninterrupted run's chain.
-- budget (item 11): ONE ledger (--ledger, jsonl heartbeats every 60 s) is debited by every S1 job: timing, overfit, resume test,
-  training, panels (scripts/wan_panel.py); a job's charge = last beat - start, so preempted work is still debited. Before
-  every update: stop (save) if used + this update + the panel reserve >= --budget_hours; the reserve is the MEASURED panel
-  cost (timing.json forecast_final.panel_h_total: slice rendering only, Wan loaded once, incl. shared-mode references; scoring runs on the 2080 Ti) x --reserve_panels, never a fixed number. Verdicts: below 12k updates
-  unresolved; 24 h read -> pass / one 12 h extension only for car F1 in [0.4156, 0.4456) with every other gate passed / stop;
-  after the extension the bar stays 0.4456 (mrv.wan_plan.decide_s1, applied by scripts/wan_panel.py).
+- no compute plan (owner, 29 Nov): the cluster is free; there is no budget, reserve or ledger stop. A run stops only at --steps,
+  --max_steps_this_job, or a signal (Slurm USR1 300 s before --time, TERM): rolling checkpoint, clean exit. --ledger is a plain
+  elapsed-time log (heartbeats every 60 s), never a stop. Verdicts: mrv.wan_plan.decide_s1, applied by scripts/wan_panel.py.
+- --continue_run (owner-waiver continuation, e.g. of run 3758236 in runs/wan_s1): a production --resume of <out>/ckpt.pt keeps
+  the code identity the run was gated under (the checkpoint's code_sha -> the same gate key, so the gate records, the re-time
+  key check and the resume code check accept it; the re-time evidence-code check is skipped); the code actually running is
+  logged as code_sha_run. Refused unless the recomputed gate key equals the checkpoint's (recipe / base / VAE / guide / manifest).
 - saves: numbered ckpt_<k>.pt (--save_at) FIRST, then the rolling ckpt.pt every 500 updates; atomic; trainable weights,
   optimizer, step, RNG, pick chain, recipe, code / base / VAE / data / guide-version hashes.
 - logs (log.jsonl): loss, grad norm, lr, sigma, step_s, data_s, wait_s, e2e, peak alloc / reserved GB, batch / chain / data sha,
@@ -73,7 +74,7 @@ Modes
   MODE=train refuses to start without PASS overfit + PASS resume-test records for its gate key; a stopped run exits 7 (PENDING); both gates read at update 2,000 only (--steps 2000 required;
   a shorter job prints OVERFIT_PENDING and resumes); the update-0 eval loss is stored in every checkpoint; sampling runs in the
   fitting microbatch -> overfit.json, exit 4 on FAIL.
-  python scripts/train_wan_teacher.py --out runs/wan_s1 --steps 40000 --budget_hours 24 --ledger runs/wan_s1_ledger.jsonl --resume \
+  python scripts/train_wan_teacher.py --out runs/wan_s1 --steps 40000 --ledger runs/wan_s1_ledger.jsonl --resume [--continue_run] \
          --manifest data/wan_manifest_v1.json --micro <timing selection> --grad_ckpt <timing selection>
 """
 import argparse, atexit, glob, hashlib, json, os, queue, random, shutil, threading, time
@@ -115,18 +116,14 @@ p.add_argument("--val_every", type=int, default=500)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--resume", action="store_true")
 p.add_argument("--max_steps_this_job", type=int, default=0)
-p.add_argument("--budget_hours", type=float, default=24.0, help="S1 slice-hour cap over ALL S1 jobs in --ledger")
-p.add_argument("--reserve_hours", type=float, default=None, help="override; default = measured panel cost (timing.json forecast_final."
-               "panel_h_total, incl. shared-mode references) x --reserve_panels (Astra S1c item 4)")
-p.add_argument("--reserve_panels", type=int, default=1, help="panels still to run inside this budget (train: the 24 h read; extend: the final); >= 1 in production")
-p.add_argument("--panel_window_latents", type=int, default=5, help="rollout window size the S1 panels will use (the reserve must be priced for it)")
-p.add_argument("--panel_swap_at", type=int, default=50, help="swap position the S1 panels will use (the reserve must be priced for it)")
+p.add_argument("--continue_run", action="store_true", help="owner-waiver continuation of a production run from <out>/ckpt.pt under the "
+               "code identity / gate key it was gated with (see the docstring); needs --resume and --production")
 p.add_argument("--timing_json", default="", help="default: newest runs/wan_timing_*/timing.json")
 p.add_argument("--a_metrics", default="runs/troll/m_A20k_indep_dev.json")
 p.add_argument("--a_roll", default="runs/troll/A20k_indep_dev")
 p.add_argument("--parity_record", default="runs/wroll/score_parity_2080.json", help="MODE=train needs this bound 2080 Ti scorer-parity PASS "
                "(A@20k replay + sharded == unsharded; scripts/wan_score.py --parity_check)")
-p.add_argument("--ledger", default="runs/wan_s1_ledger.jsonl")
+p.add_argument("--ledger", default="runs/wan_s1_ledger.jsonl", help="elapsed-time log only (never a stop)")
 p.add_argument("--kind", default="", help="ledger label (default: timing / overfit / train from the flags)")
 p.add_argument("--overfit", type=int, default=0)
 p.add_argument("--overfit_ratio", type=float, default=0.25)
@@ -163,13 +160,22 @@ if a.overfit:  # Astra t1 item 10: only the signed gate (8 clips, 2,000 updates,
 os.makedirs(a.out, exist_ok=True)
 dev, AMP = "cuda", torch.bfloat16
 KIND = a.kind or ("timing" if a.timing and not a.overfit else ("overfit" if a.overfit else "train"))
-# Astra S1f / S1g 4a: production enforcement (forecast reserve, budget stops, gates) follows the RUN MODE, never the --kind label
+# Astra S1f / S1g 4a: production enforcement (gates) follows the RUN MODE, never the --kind label
 # or the output directory name: every run is production unless it is one of the three bounded test modes (timing: timed sweep
 # then exit; overfit: exactly 2,000 updates on N clips; resume test: <= 16 updates); --production (MODE=train / extend) refuses
 # any test flag, so a forwarded flag cannot turn a production job into an exempt one
 if a.resume_test and (a.steps > 16 or "ctest" not in a.out):
     raise SystemExit("--resume_test is the bounded 16-update test: --steps <= 16, a *ctest* dir")
 PROD = not (a.timing or a.overfit or a.resume_test)
+CONT = None  # --continue_run: the checkpoint's identity {code_sha, gate_key, step}
+if a.continue_run:
+    if not (PROD and a.production and a.resume and os.path.exists(f"{a.out}/ckpt.pt")):
+        raise SystemExit("--continue_run continues a production run: needs --production, --resume and an existing <out>/ckpt.pt")
+    _ck = torch.load(f"{a.out}/ckpt.pt", map_location="cpu", weights_only=False, mmap=True)
+    if _ck.get("timing") or not _ck.get("code_sha") or not _ck.get("gate_key"):
+        raise SystemExit(f"--continue_run: {a.out}/ckpt.pt is a timing / test checkpoint or has no code_sha / gate_key")
+    CONT = {"code_sha": _ck["code_sha"], "gate_key": _ck["gate_key"], "step": int(_ck["step"])}
+    del _ck
 # F5 (CONVERGED item 5): the microbatch and checkpointing choice are explicit in EVERY mode (timing, overfit, resume test, train,
 # extend) and part of the recipe / gate key; a trainer default can no longer pick them silently (defaults were 8 and 1 while
 # timing chose micro 1)
@@ -194,20 +200,16 @@ if not a.timing:  # CONVERGED item 7: no overfit / resume test / production unle
     except Exception as _e:  # noqa: BLE001
         raise SystemExit(f"{('overfit' if a.overfit else 'resume test' if a.resume_test else 'MODE=train')} needs a re-time timing.json "
                          f"({TJ_PATH!r}: {type(_e).__name__}); run MODE=timing")
-    # Astra t1 item 11: the stored PASS is not enough: the forecast is refreshed against the ACTUAL ledger (every job since the
-    # timing, this allocation included) and the gate registry before each stage is authorised
-    _gk = TJ.get("gate_key")
-    _done = {k for k in ("overfit", "resume_test") if _gk and any(r.get("kind") == k and r.get("status") == "PASS" and r.get("gate_key") == _gk
-                                                                  for r in WP.gate_records(a.gates))}
-    _start0 = 0
-    if PROD and os.path.exists(f"{a.out}/ckpt.pt"):
-        _start0 = int(torch.load(f"{a.out}/ckpt.pt", map_location="cpu", weights_only=False, mmap=True)["step"])
-    ok_rt, why_rt = WP.retime_gate(TJ, a.micro, a.grad_ckpt, evidence=EVIDENCE_SHA, used_h=LEDGER.hours(), done_kinds=_done,
-                                   start_step=_start0 if PROD else 0, ledger_path=a.ledger)
+    # no compute plan (owner, 29 Nov): no ledger / forecast refresh; a --continue_run skips the evidence-code check (owner waiver)
+    ok_rt, why_rt = WP.retime_gate(TJ, a.micro, a.grad_ckpt, evidence=None if CONT else EVIDENCE_SHA)
     if not ok_rt:
         LEDGER.stop("failed")
         raise SystemExit(f"refused by the re-time rule ({TJ_PATH}): {why_rt}")
-CODE_SHA = WC.code_sha(__file__, "mrv/wan_cond.py", "mrv/wan_plan.py")
+CODE_SHA_RUN = WC.code_sha(__file__, "mrv/wan_cond.py", "mrv/wan_plan.py")  # the code actually running
+CODE_SHA = CONT["code_sha"] if CONT else CODE_SHA_RUN  # identity for the gate key / resume check (the run's own under --continue_run)
+if CONT:
+    print(f"CONTINUE_RUN (owner waiver): {a.out} at update {CONT['step']}, gate key {CONT['gate_key']}, code identity {CODE_SHA}, "
+          f"running code {CODE_SHA_RUN}", flush=True)
 LISTS = json.load(open(a.lists))
 CANON = json.load(open(WP.CANON_LISTS))
 # Astra t1 item 3: timing / train / extend use EXACTLY the 144 distinct canonical train IDs and the 6 dev IDs; the gates may use a
@@ -221,19 +223,6 @@ assert not set(TRAIN) & set(DEVL), "train / dev overlap"
 assert not (set(TRAIN) | set(DEVL)) & (set(LISTS.get("decision", [])) | set(LISTS.get("final", []))), "sealed drives in train / dev"
 NL = 5
 S_SLOTS = WC.SLOTS[a.tok_ticks]
-if PROD:  # production: ALWAYS the measured total for the panel's own settings; overrides may only raise it (S1e 4a / 4b)
-    _tj = TJ_PATH
-    try:
-        _fc = json.load(open(_tj)).get("forecast_final")
-    except Exception as _e:  # noqa: BLE001
-        raise SystemExit(f"MODE=train needs the measured panel cost for its reserve ({_tj!r}: {type(_e).__name__}); run MODE=timing")
-    a.reserve_hours = WP.production_reserve_h(_fc, a.reserve_panels, a.reserve_hours, a.panel_window_latents, a.panel_swap_at)
-    print(f"panel reserve {a.reserve_hours:.2f} h (>= {a.reserve_panels} x measured panel cost for window {a.panel_window_latents}, "
-          f"swap at {a.panel_swap_at}, from {_tj})", flush=True)
-elif a.reserve_hours is None:  # timing / overfit / resume test: no panel reserve
-    a.reserve_hours = 0.0
-if PROD and LEDGER.hours() + a.reserve_hours >= a.budget_hours:
-    raise SystemExit(f"S1 budget exhausted: {LEDGER.hours():.2f} h used + {a.reserve_hours} h reserve >= {a.budget_hours} h")
 
 
 # ------------------------------------------------------------------------------------------------------------- data
@@ -455,11 +444,9 @@ GATE_KEY = WP.gate_key(CODE_SHA, RECIPE, BASE_SHA, VAE_SHA, GUIDE_VERSION, MANIF
 if TJ is not None and TJ.get("gate_key") != GATE_KEY:  # the re-time must have run this code / recipe / data (CONVERGED item 7)
     raise SystemExit(f"re-time {TJ_PATH} was measured for gate key {TJ.get('gate_key')}, this run is {GATE_KEY} (code / recipe / data / "
                      f"micro / grad_ckpt changed since): re-run MODE=timing")
-if PROD and a.budget_hours > 24.0 + 1e-9:  # Astra 08:30: more than 24 h only on the qualifying 24 h EXTEND verdict
-    MK = f"{a.out}/S1_24H_DECISION.json"
-    v_ = json.load(open(MK)).get("verdict", "") if os.path.exists(MK) else ""
-    if not v_.startswith("EXTEND"):
-        raise SystemExit(f"--budget_hours {a.budget_hours} > 24 refused: {MK} missing or not an EXTEND verdict ({v_!r})")
+if CONT and GATE_KEY != CONT["gate_key"]:
+    raise SystemExit(f"--continue_run refused: this job's gate key {GATE_KEY} != the checkpoint's {CONT['gate_key']} (recipe / base / VAE / "
+                     f"guide version / manifest / micro / grad_ckpt differ from the run's)")
 if PROD:  # Astra S1c item 6 + CONVERGED item 4: the scorer parity OFF the slice (2080 Ti: A@20k replay + sharded == unsharded),
     # bound to device / references / adapter / scorer / decoder / wrapper code, must have PASSED before production starts
     _ok_p, _why_p = WP.score_parity_ok(a.parity_record, WP.score_binding(a.a_metrics, a.a_roll))
@@ -491,7 +478,7 @@ if os.path.exists(ck):
         raise SystemExit("resumed overfit run without its update-0 eval loss in the checkpoint")
     torch.set_rng_state(s_["rng"]["torch"]); torch.cuda.set_rng_state(s_["rng"]["cuda"]); random.setstate(s_["rng"]["python"]); np.random.set_state(s_["rng"]["numpy"])
     print(f"resumed at update {start}; ledger {LEDGER.hours():.2f} h used", flush=True)
-json.dump({**vars(a), "kind": KIND, "code_sha": CODE_SHA, "base_sha": BASE_SHA, "vae_sha": VAE_SHA, "data_sha": DATA_SHA, "manifest_sha": MANIFEST_SHA,
+json.dump({**vars(a), "kind": KIND, "code_sha": CODE_SHA, "code_sha_run": CODE_SHA_RUN, "continue_run": CONT, "base_sha": BASE_SHA, "vae_sha": VAE_SHA, "data_sha": DATA_SHA, "manifest_sha": MANIFEST_SHA,
            "stage": STAGE_REC, "init_sha": INIT_SHA,
            "guide_version": GUIDE_VERSION, "mid_clips": len(MID), "start_clips": len(START), "clips_per_drive": PER_DRIVE,
            "drives_without_clips": no_clip, "trainable_lora_M": round(n_lora / 1e6, 2), "trainable_new_M": round(n_new / 1e6, 3),
@@ -500,7 +487,7 @@ json.dump({**vars(a), "kind": KIND, "code_sha": CODE_SHA, "base_sha": BASE_SHA, 
 
 def save(step, path):
     d = {"trainable": model.trainable_state(), "opt": opt.state_dict(), "step": step, "hours": LEDGER.hours(), "recipe": RECIPE, "cfg": CFG,
-         "code_sha": CODE_SHA, "base_sha": BASE_SHA, "vae_sha": VAE_SHA, "data_sha": DATA_SHA, "manifest_sha": MANIFEST_SHA, "guide_version": GUIDE_VERSION,
+         "code_sha": CODE_SHA, "code_sha_run": CODE_SHA_RUN, "base_sha": BASE_SHA, "vae_sha": VAE_SHA, "data_sha": DATA_SHA, "manifest_sha": MANIFEST_SHA, "guide_version": GUIDE_VERSION,
          "init_sha": INIT_SHA, "pick_chain": CHAIN, "timing": bool(TEST), "args": vars(a), "overfit_eval0": OF0, "overfit_hist": OF_HIST, "gate_key": GATE_KEY,
          "rng": {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state(), "python": random.getstate(), "numpy": np.random.get_state()}}
     torch.save(d, path + ".tmp"); os.replace(path + ".tmp", path)
@@ -905,10 +892,7 @@ if a.timing and not a.overfit:
                       "startup_s": round(sum(COMP.values()), 1) if all(v is not None for v in COMP.values()) else None,
                       "timing_only_excluded_s": float(os.environ.get("MRV_TIMING_ONLY_S") or 0.0), "parity_check_error": par_err}
     rep["startup_s"] = rep["startup"]["startup_s"]
-    rem = a.budget_hours - LEDGER.hours() - a.reserve_hours
-    ups = rem * 3600 / WALL_FC
-    rep["forecast"] = {"basis": "provisional (scripts/wan_forecast.py adds the rehearsal rates and every deduction)", "remaining_hours_after_reserve": round(rem, 2),
-                       "updates_in_remaining": int(ups), "floor_12k_reachable": ups >= WP.FLOOR_UPDATES, "ledger_by_kind": LEDGER.by_kind()}
+    rep["ledger_by_kind"] = LEDGER.by_kind()  # elapsed-time log, information only
     json.dump(rep, open(f"{a.out}/timing.json", "w"), indent=1, default=str)
     print("WAN_TIMING", json.dumps({k: v for k, v in rep.items() if k not in ("sweep", "matched_update")}, default=str)[:4000], flush=True)
     LEDGER.stop(); raise SystemExit(0)
@@ -939,7 +923,7 @@ Q = start_producer(start, end)
 SAVE = set(int(x) for x in a.save_at.split(","))
 T_WIN, N_WIN = time.time(), 0
 acc = {"data": 0.0, "gpu": 0.0, "wait": 0.0, "n": 0}
-stopped, last_wall = None, None
+stopped = None
 if a.overfit and start == 0:
     OF0 = overfit_eval(0)  # persisted in every checkpoint: a resumed run keeps the update-0 baseline
 import signal as _signal
@@ -960,16 +944,6 @@ for step in range(start, end):
         rec = {"signal_stop": step, "signal": SIG["got"], "ledger_hours": round(LEDGER.hours(), 3)}
         print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
         break
-    if PROD:  # remaining-hours check BEFORE the update (item 11)
-        used = LEDGER.hours(); est = (last_wall or 0.0) / 3600
-        if used + est + a.reserve_hours >= a.budget_hours:
-            if step > start:
-                save(step, ck)
-            stopped = step
-            rec = {"budget_stop": step, "ledger_hours": round(used, 3), "reserve": a.reserve_hours, "budget_hours": a.budget_hours, "by_kind": LEDGER.by_kind()}
-            print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
-            break
-    tstep = time.time()
     tw = time.time(); bt = qget(Q, step)
     acc["wait"] += time.time() - tw; acc["data"] += bt["data_s"]
     CHAIN = hashlib.sha1((CHAIN + "|" + bt["sha"]).encode()).hexdigest()
@@ -1001,7 +975,7 @@ for step in range(start, end):
                "mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1), "reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 1),
                "gate_norm": round(sum(g.norm().item() ** 2 for g in gates) ** 0.5, 4), "extra_norm": round(model.tf.patch_embedding.extra.weight.norm().item(), 4),
                "batch_sha": bt["sha"], "pick_chain": CHAIN[:12], "data_sha": DATA_SHA, "manifest_sha": MANIFEST_SHA[:16],
-               "ledger_hours": round(LEDGER.hours(), 3), "code_sha": CODE_SHA}
+               "ledger_hours": round(LEDGER.hours(), 3), "code_sha": CODE_SHA, "code_sha_run": CODE_SHA_RUN}
         print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
         acc = {"data": 0.0, "gpu": 0.0, "wait": 0.0, "n": 0}; T_WIN, N_WIN = time.time(), step + 1 - start
     if step + 1 in SAVE and not a.overfit:  # numbered milestone FIRST, then the rolling file
@@ -1012,10 +986,9 @@ for step in range(start, end):
         probe(step + 1)
     if a.overfit and (step + 1) % 100 == 0:
         overfit_eval(step + 1)
-    last_wall = time.time() - tstep
 
 # ------------------------------------------------------------------------------------------------ overfit verdict
-DONE_STEP = stopped if stopped is not None else end  # a signal / budget stop ends before `end`
+DONE_STEP = stopped if stopped is not None else end  # a signal stop ends before `end`
 if a.overfit and DONE_STEP < OVERFIT_STEPS:
     print(f"OVERFIT_PENDING at update {DONE_STEP} (gates are read at {OVERFIT_STEPS}); resume with --resume", flush=True)
     LEDGER.stop(); raise SystemExit(7)  # non-zero: an afterok chain must not treat a stopped gate as success (Fable 08:30)
@@ -1100,5 +1073,5 @@ if a.overfit:
     print("OVERFIT_GATE", json.dumps(res), flush=True)
     LEDGER.stop(); raise SystemExit(0 if res["PASS"] else (6 if status.startswith("NOT_REACHED") else 4))
 LEDGER.stop()
-print(("WAN_TEACHER_SIGNAL_STOP" if SIG["got"] else "WAN_TEACHER_BUDGET_STOP") if stopped is not None else "WAN_TEACHER_DONE",
+print("WAN_TEACHER_SIGNAL_STOP" if stopped is not None else "WAN_TEACHER_DONE",
       stopped if stopped is not None else end)

@@ -160,56 +160,12 @@ for bad_ in (["--max_t=10"], ["--sw"], ["--cond", "guide"], ["--drive", "x"], ["
     except SystemExit:
         ok_ = True
     check(f"rollout extras: forbidden / abbreviated {bad_} refused", ok_)
-FC_OK = {"donor_plan_ok": True, "donor_plan": {f"r{i}": {"donor": "d", "mode": "full", "n": None} for i in range(6)}, "panel_h_total": 2.2, "panel_h": 2.0,
-         "panel_settings": {"window_latents": 5, "swap_at": 50}, "rollout_window_latents": 5}
-check("S1d: reserve = measured total x panels", abs(WP.train_reserve_h(FC_OK, 1) - 2.2) < 1e-12)
-for name_, fc_ in (("S1d repro 4: legacy panel_h only (2.0 h vs a 2.2 h panel)", {"panel_h": 2.0}),
-                   ("S1d: plan with an omitted receiver", {**FC_OK, "donor_plan": {**FC_OK["donor_plan"], "r5": None}}),
-                   ("S1d: plan of five receivers", {**FC_OK, "donor_plan": {f"r{i}": {"donor": "d"} for i in range(5)}}),
-                   ("S1d: plan not ok", {**FC_OK, "donor_plan_ok": False}),
-                   ("S1d: no measured total", {**FC_OK, "panel_h_total": None})):
-    try:
-        WP.train_reserve_h(fc_, 1); ok_ = False
-    except SystemExit:
-        ok_ = True
-    check(f"{name_} -> train / extend refused", ok_)
-
-# --- Astra S1e repro fixtures ----------------------------------------------------------------------------------------
-FC5 = {**FC_OK, "panel_settings": {"window_latents": 5, "swap_at": 50}}
-for name_, args_ in (("S1e repro 4a: --reserve_panels 0", (FC5, 0, None)), ("S1e: --reserve_panels -1", (FC5, -1, None)),
-                     ("S1e repro 4a: --reserve_hours 0 below the measured 2.2 h", (FC5, 1, 0.0)),
-                     ("S1e: --reserve_hours 1.0 below the measured 2.2 h", (FC5, 1, 1.0))):
-    try:
-        WP.production_reserve_h(*args_); ok_ = False
-    except SystemExit:
-        ok_ = True
-    check(f"{name_} -> production refused", ok_)
-check("S1e: an explicit reserve above the measured total is kept", abs(WP.production_reserve_h(FC5, 1, 3.0) - 3.0) < 1e-12)
-check("S1e: default production reserve = measured total", abs(WP.production_reserve_h(FC5, 1, None) - 2.2) < 1e-12)
 mkA = lambda n_, rej=(): {"ticks": list(range(n_)), "ok": [i not in rej for i in range(n_)], "hard": [False] * n_}
 DRVE = {"A": mkA(200), "B": mkA(200, rej=range(50, 57)), "C": mkA(180), "D": mkA(180), "E": mkA(180), "F": mkA(180)}
 p5, p2 = WP.plan_donors(DRVE, 5, 50), WP.plan_donors(DRVE, 2, 50)
 sh = lambda pl: [r for r, v in pl["donors"].items() if v and v["mode"] == "shared"]
 check("S1e repro 4b: both plans pass; width 5 needs no shared reference, width 2 needs one 180-tick reference",
       p5["ok"] and p2["ok"] and sh(p5) == [] and len(sh(p2)) == 1 and p2["donors"][sh(p2)[0]]["n"] == 180, (p5["donors"], p2["donors"]))
-check("S1e: the shared reference is priced (2 seeds x 180 ticks + start)",
-      abs(WP.panel_with_shared_h(2.0, p2["donors"], 0.5, 60) - (2.0 + (60 + 2 * 180 * 0.5) / 3600)) < 1e-9)
-for w_ in (2, 1):
-    try:
-        WP.production_reserve_h(FC5, 1, None, window_latents=w_); ok_ = False
-    except SystemExit:
-        ok_ = True
-    check(f"S1e: reserve priced for width 5 refused for a width-{w_} panel", ok_)
-try:
-    WP.production_reserve_h(FC5, 1, None, swap_at=60); ok_ = False
-except SystemExit:
-    ok_ = True
-check("S1e: reserve priced for swap at 50 refused for swap at 60", ok_)
-try:
-    WP.production_reserve_h({k: v for k, v in FC_OK.items() if k != "panel_settings"}, 1, None); ok_ = False
-except SystemExit:
-    ok_ = True
-check("S1e: legacy forecast without panel_settings refused", ok_)
 
 # --- swap donor preflight (Astra / Neon 08:30) ---------------------------------------------------------------------------
 mk = lambda n_, hard_at=(): {"ticks": list(range(n_)), "ok": [True] * n_, "hard": [i in hard_at for i in range(n_)]}
@@ -230,19 +186,7 @@ check("donor plan: longest drive falls back to SHARED mode at the longest donor'
       pl2["ok"] and pl2["donors"]["x"] == {"donor": "y", "mode": "shared", "n": 100} and pl2["donors"]["y"]["mode"] == "full", pl2["donors"])
 check("donor plan: impossible when no donor passes", not WP.plan_donors({"x": mk(300), "y": mk(30)})["ok"])
 
-# --- forecast (S1b item 5) --------------------------------------------------------------------------------------------
-T_ = {"budget_h": 24.0, "used_h": 1.0, "done_kinds": {"timing"}, "wall_s": 2.0, "startup_s": 300.0, "probe_s": 30.0, "val_every": 500,
-      "save_s": 20.0, "save_every": 500, "n_numbered": 10, "job_h": 12.0, "panel_h": 1.0, "n_panels": 2, "overfit_updates": 2000,
-      "resume_updates": 32, "overfit_verdict_h": 0.2}
-fc = WP.forecast_s1(T_)
-exp_pend = (300 + 2000 * 2) / 3600 + 0.2 + (900 + 64) / 3600 + 2.0
-exp_avail = 24 - 1 - exp_pend - 10 * 20 / 3600
-check("forecast deducts overfit / resume test / panels / numbered saves", abs(fc["available_h"] - exp_avail) < 1e-3, fc)
-exp_ups = int((exp_avail - 2 * 300 / 3600) * 3600 / (2.0 + 30 / 500 + 20 / 500))
-check("forecast updates after job starts and recurring probes / saves", fc["updates"] == exp_ups and fc["training_jobs"] == 2, (fc, exp_ups))
-check("forecast charges recurring overfit evals", abs(WP.forecast_s1({**T_, "overfit_evals_h": 0.5})["pending"]["overfit_h"] - (exp_pend - 2.0 - (900 + 64) / 3600 + 0.5)) < 1e-3)
-check("forecast skips charged kinds", "overfit_h" not in WP.forecast_s1({**T_, "done_kinds": {"overfit", "resume_test"}})["pending"])
-check("forecast floor flag", WP.forecast_s1({**T_, "wall_s": 7.0})["floor_12k_reachable"] is False)
+# --- panel cost (information only; no compute plan, owner 29 Nov) ---
 check("panel cost", abs(WP.panel_cost_h(1000, 0.5, 60, 1.0, 120) - (5 * (60 + 500) + 8 * (120 + 1000)) / 3600) < 1e-9)
 
 # --- joint dropout / overfit reading (Fable 07:30) ----------------------------------------------------------------------
@@ -332,10 +276,13 @@ with tempfile.TemporaryDirectory() as td:
 import subprocess as _sp, tempfile as _tf
 # ---- Astra S1f 4a: production enforcement follows the run mode, not the --kind label
 _src = open("scripts/train_wan_teacher.py").read()
-check("S1f 4a: no enforcement keyed on the KIND label", 'KIND == "train"' not in _src and _src.count("if PROD") >= 6)
+check("S1f 4a: no enforcement keyed on the KIND label", 'KIND == "train"' not in _src and _src.count("if PROD") >= 2)
+check("no compute plan (owner 29 Nov): the trainer has no budget / reserve / ledger stop",
+      "budget_hours" not in _src and "budget_stop" not in _src and "reserve_hours" not in _src and "BUDGET_STOP" not in _src)
 check("S1g 4a: PROD from the run mode only", "PROD = not (a.timing or a.overfit or a.resume_test)" in _src)
 _tsh = open("slurm/wan_teacher.sh").read()
-check("S1g 4a: train / extend pass --production after forwarded args", _tsh.count('--resume "$@" --production;') == 2)
+check("S1g 4a: train passes --production after forwarded args (MODE=extend removed with the compute plan)",
+      _tsh.count('"$@" --production;') == 1 and '--resume $CR "$@" --production;' in _tsh and "extend)" not in _tsh and "budget" not in _tsh)
 check("S1g 4a: resume test uses the bounded flag", "--resume_test --kind resume_test --steps 16" in _tsh)
 for _args, _name in ((["--out", "runs/wan_timing_followup", "--production", "--timing"], "--production + --timing"),
                      (["--out", "runs/wan_ctest_x", "--resume_test", "--steps", "40000"], "--resume_test with 40,000 steps"),
@@ -345,12 +292,6 @@ for _args, _name in ((["--out", "runs/wan_timing_followup", "--production", "--t
     if "No module named" in _msg:
         print(f"SKIP S1g 4a repro: {_name} (trainer imports unavailable here; runs in every slurm job)"); continue
     check(f"S1g 4a repro: {_name} refused", _r.returncode != 0 and ("overlapping run modes" in _msg or "bounded 16-update" in _msg), _msg[-160:])
-for _w, _ok in ((5, True), (2, False), (None, False)):
-    try:
-        WP.train_reserve_h({**FC_OK, "rollout_window_latents": _w}, 1); _got = True
-    except SystemExit:
-        _got = False
-    check(f"S1g 4b: stored forecast measured at width {_w} for a width-5 panel -> {'accepted' if _ok else 'refused'}", _got == _ok)
 # ---- Astra S1f 4b (rates now from the load-once rehearsal): a forecast width different from the measured one is refused
 _d = _tf.mkdtemp()
 os.makedirs(f"{_d}/rehearsal")
@@ -573,12 +514,12 @@ def _J(**kw):
          "memory": {"rule": {"pass": True, "ratio": 0.7}, "sampled_from_allocation": True,
                     "final": {"pass": True, "includes_rehearsal": True, "sampler_valid": True, "rule": {"pass": True, "ratio": 0.7}}}, "manifest_sha": "m"}
     J.update(kw); return J
-FCP = {"donor_plan_ok": True, "donor_plan": {f"r{i}": {} for i in range(6)}, "floor_12k_reachable": True, "updates": 14000, "n_panels": 1,
-       "panel_plan_complete": True, "panel_h_total": 2.1, "inputs": {"n_panels": 1, "budget_h": 24.0, "job_h": 12.0, "panel_h": 2.1},
-       "startup_info": {"complete": True}, "ledger_evidence": {"ok": True, "timing_allocations": ["3756964", "3760001"]}, "evidence_sha": "E"}
+FCP = {"donor_plan_ok": True, "donor_plan": {f"r{i}": {} for i in range(6)}, "panel_plan_complete": True, "panel_h_total": 2.1,
+       "inputs": {"panel_h": 2.1}, "startup_info": {"complete": True}, "evidence_sha": "E"}  # no update / budget fields: no compute plan
 RHP_ = {"pass": True, "why": "byte-equal", "fresh_all_ticks": True, "ckpt_sha": "C" * 16, "inputs_manifest_sha": "m"}
 RTa = WP.retime_rules(_J(), FCP, CAN, (True, "ok"), RHP_)
-check("re-time: a complete passing record -> all 17 rules pass", RTa["all_pass"] and len(RTa["rules"]) == 17, RTa["failing"])
+check("re-time: a complete passing record -> all 16 rules pass (no forecast rule: no compute plan)", RTa["all_pass"] and len(RTa["rules"]) == 16
+      and "forecast_ge_13200_one_panel" not in RTa["rules"], RTa["failing"])
 L48 = {"train": CAN["train"][:48], "dev": CAN["dev"]}
 J48 = _J(train_drives=48, train_ids_sha=WP.ids_sha(L48["train"]))
 check("T1 item 3 repro (Astra): a 48-drive timing with a 48-drive forecast list -> exact_production_lists FAILS",
@@ -588,9 +529,6 @@ J100 = _J(production_loop={"updates": 200, "block": 100, "micro": 1, "grad_ckpt"
                            "blocks": WS.block_stats([{"wall_s": 4.0, "gpu_s": 3.9, "queue_wait_s": 0.01}] * 200, 100)})
 check("T1 item 4 repro (Astra): two 100-update blocks -> blocks_32_consecutive FAILS",
       "blocks_32_consecutive" in WP.retime_rules(J100, FCP, CAN, (True, ""), RHP_)["failing"])
-FC0 = {**FCP, "n_panels": 0, "inputs": {**FCP["inputs"], "n_panels": 0}, "updates": 16000}
-check("T1 item 5 repro (Astra): a zero-panel forecast with >= 13,200 updates -> forecast rule FAILS",
-      "forecast_ge_13200_one_panel" in WP.retime_rules(_J(), FC0, CAN, (True, ""), RHP_)["failing"])
 for name_, J_, fc_, sp_, rh_, rule_ in (
         ("T1 item 1: inertness not measured at optimizer step 0", _J(init_inertness={"pass": True, "opt_step": 250}), FCP, (True, ""), RHP_, "gates_final_recipe"),
         ("T1 item 1 repro: 'update-0' sensitivity read after 250 Adam steps", _J(early_sensitivity={"pass": True, "opt_step": 250, "micro": 1, "grad_ckpt": 0}), FCP, (True, ""), RHP_, "gates_final_recipe"),
@@ -603,10 +541,6 @@ for name_, J_, fc_, sp_, rh_, rule_ in (
         ("T1 item 4: global batch 4", _J(batch=4), FCP, (True, ""), RHP_, "declared_recipe_and_sweep"),
         ("T1 item 4: tokens off", _J(use_tokens=False), FCP, (True, ""), RHP_, "declared_recipe_and_sweep"),
         ("T1 item 4: production loop on another setting than the selection", _J(production_loop={**_J()["production_loop"], "micro": 8}), FCP, (True, ""), RHP_, "declared_recipe_and_sweep"),
-        ("T1 item 5: budget 30 h", _J(), {**FCP, "inputs": {**FCP["inputs"], "budget_h": 30.0}}, (True, ""), RHP_, "forecast_ge_13200_one_panel"),
-        ("T1 item 5: 24 h jobs", _J(), {**FCP, "inputs": {**FCP["inputs"], "job_h": 24.0}}, (True, ""), RHP_, "forecast_ge_13200_one_panel"),
-        ("T1 item 5: no ledger evidence for both timing allocations", _J(), {**FCP, "ledger_evidence": {"ok": False}}, (True, ""), RHP_, "forecast_ge_13200_one_panel"),
-        ("T1 item 5: panel cost unmeasured", _J(), {**FCP, "panel_h_total": None}, (True, ""), RHP_, "forecast_ge_13200_one_panel"),
         ("T1 item 6 repro: a rehearsal of ANOTHER checkpoint", _J(), FCP, (True, ""), {**RHP_, "ckpt_sha": "D" * 16}, "panel_rehearsal_byte_equal"),
         ("T1 item 6 repro: a rehearsal that reused existing RGB", _J(), FCP, (True, ""), {**RHP_, "fresh_all_ticks": False}, "panel_rehearsal_byte_equal"),
         ("T1 item 7: start-up components incomplete (no frozen snapshot / guard)", _J(startup={"components": {"pre_trainer_s": 1.0, "process_to_ready_s": 800.0}}), FCP, (True, ""), RHP_, "cold_allocation_startup_measured"),
@@ -625,8 +559,7 @@ for name_, J_, fc_, sp_, rh_, rule_ in (
         ("7 of 8 batches equal", _J(staged_vs_lustre={"all_equal": False, "batches": 8}), FCP, (True, ""), RHP_, "staged_batches_byte_equal_lustre"),
         ("no 2080 Ti scorer parity yet", _J(), FCP, (False, "no record"), RHP_, "scorer_parity_off_slice"),
         ("five valid donors", _J(), {**FCP, "donor_plan_ok": False}, (True, ""), RHP_, "six_valid_donors"),
-        ("rehearsal not byte-equal", _J(), FCP, (True, ""), {**RHP_, "pass": False}, "panel_rehearsal_byte_equal"),
-        ("12,900 updates (floor met, < 13,200)", _J(), {**FCP, "updates": 12900}, (True, ""), RHP_, "forecast_ge_13200_one_panel")):
+        ("rehearsal not byte-equal", _J(), FCP, (True, ""), {**RHP_, "pass": False}, "panel_rehearsal_byte_equal")):
     rt_ = WP.retime_rules(J_, fc_, CAN, sp_, rh_)
     check(f"re-time repro: {name_} -> rule {rule_} fails, overall FAIL", not rt_["all_pass"] and rule_ in rt_["failing"], rt_["failing"])
 # item 1: init inertness / early sensitivity definitions
@@ -666,13 +599,6 @@ check("T1 item 4: an OOM row with the larger micro marked skipped-after-OOM is c
 check("T1 item 4 repro: 'skipped' without an OOM at a smaller micro is not evidence",
       not WP.sweep_complete({**_sw(), "gc0_m8": {"micro": 8, "grad_ckpt": 0, "skipped_after_oom": "gc1_m4"}})[0])
 check("T1 item 4: blocks_ok on 7 x 32 consecutive", WP.blocks_ok(_J()["production_loop"])[0])
-# item 5: forecast inputs
-check("T1 item 5: ledger evidence needs both timing allocations, this job included",
-      WP.ledger_evidence({"alloc-3756964-1-1": {"kind": "alloc_timing"}, "alloc-3760001-2-2": {"kind": "alloc_timing"}}, "3760001")["ok"]
-      and not WP.ledger_evidence({"alloc-3760001-2-2": {"kind": "alloc_timing"}}, "3760001")["ok"]
-      and not WP.ledger_evidence({"alloc-3756964-1-1": {"kind": "alloc_timing"}, "alloc-3760001-2-2": {"kind": "alloc_timing"}}, "3770000")["ok"])
-_fsrc = open("scripts/wan_forecast.py").read()
-check("T1 item 5: a missing ledger refuses the forecast (never zero spend)", "missing: refused (spend cannot be read)" in _fsrc and "WP.ledger_evidence(" in _fsrc)
 # item 6
 check("T1 item 6: plan_fresh catches a skipped (reused) run", WP.plan_fresh([{"ticks_rendered": 174}, {"ticks_rendered": 0}], [174, 174])[0] is False
       and WP.plan_fresh([{"ticks_rendered": 174}], [174])[0])
@@ -729,7 +655,7 @@ check("T1 item 9: the trainer stages through stage_reuse (re-hash) and the geome
       "WS.stage_reuse(_jobs, _RECEIPT" in _trs and "--guides $GEOM/guides_v1 --tokens $GEOM/wan_tok_v1" in _tsh)
 # item 11 (gate): evidence identity + refreshed forecast
 TJok = {"selected_setting": {"micro": 1, "grad_ckpt": 0}, "retime_pass": {"all_pass": True}, "evidence_sha": "E",
-        "forecast_final": {"evidence_sha": "E", "inputs": {**T_, "n_panels": 1, "done_kinds": []}}}
+        "forecast_final": {"evidence_sha": "E"}}
 check("CONVERGED 7: overfit / train allowed only with the selected setting and an all-pass re-time", WP.retime_gate(TJok, 1, 0, evidence="E")[0])
 for nm_, tj_, mc_, gc_ in (("micro mismatch", TJok, 8, 0), ("grad_ckpt mismatch", TJok, 1, 1),
                            ("re-time failed", {**TJok, "retime_pass": {"all_pass": False, "failing": ["x"]}}, 1, 0),
@@ -738,19 +664,14 @@ for nm_, tj_, mc_, gc_ in (("micro mismatch", TJok, 8, 0), ("grad_ckpt mismatch"
 check("CONVERGED 7: the trainer gates every non-timing mode on the re-time and the timing's gate key",
       "WP.retime_gate(TJ, a.micro, a.grad_ckpt" in _trs and 'TJ.get("gate_key") != GATE_KEY' in _trs)
 
-# panel cost: rendering only, one model load; scoring priced separately with its cap
+# panel cost: rendering only, one model load; scoring priced separately (information)
 check("F3: slice panel cost = ONE load + 5 x ticks x 2 seeds at the load-once rate (+ shared references)",
       abs(WP.panel_render_h(2092, 0.7, 381) - (381 + 5 * 2092 * 0.7) / 3600) < 1e-12
       and abs(WP.panel_render_h(2092, 0.7, 381, donors={"r": {"mode": "shared", "n": 100}, "s": {"mode": "full", "n": None}}) - (381 + (5 * 2092 + 200) * 0.7) / 3600) < 1e-12)
 check("F3 repro: the measured 13.9 h panel (scoring on the slice, 5 loads) becomes ~2.1 h of slice time",
       abs(WP.panel_cost_h(2092, 0.70, 381, 2.41, 0.0) - 13.9) < 0.3 and WP.panel_render_h(2092, 0.70, 381) < 2.2)
-check("F3: score GPU-h per panel = 7 scorings x ticks x rate; cap = 1.25 x", abs(WP.panel_score_h(2092, 3.0) - 7 * 2092 * 3 / 3600) < 1e-12
-      and abs(WP.score_cap_h(2092, 3.0) - 1.25 * WP.panel_score_h(2092, 3.0)) < 1e-12)
-_fcs = open("scripts/wan_forecast.py").read()
-check("CONVERGED 1: wan_forecast --n_panels defaults to ONE; the two-panel number is recorded with 'no spare for a second read'",
-      'p.add_argument("--n_panels", type=int, default=1' in _fcs and '"no spare for a second read"' in _fcs and "two_panels=two" in _fcs)
-fc1 = WP.forecast_s1({**T_, "n_panels": 1}); fc2_ = WP.forecast_s1({**T_, "n_panels": 2})
-check("CONVERGED 1: one panel in the 24 h buys more updates than two", fc1["updates"] > fc2_["updates"])
+check("F3: score GPU-h per panel = 7 scorings x ticks x rate (information; no cap: score_cap_h is infinite)",
+      abs(WP.panel_score_h(2092, 3.0) - 7 * 2092 * 3 / 3600) < 1e-12 and WP.score_cap_h(2092, 3.0) == float("inf"))
 
 # off-slice scoring: parity record, binding, shard merge
 _WKEYS = list(WP.METRIC_HF) + list(WP.METRIC_HUB) + ["lpips_alex"]
@@ -806,8 +727,7 @@ for nm_, parts_, what_, lag_ in (
         ("T1 item 13: a missing shard (folder not covered)", [part()], "hybrid", None),
         ("F3: a run scored twice", [part(), part(i=1, drives={"scene-a_s0": {"car_f1": 0.4}})], "hybrid", None)):
     check(f"{nm_} -> the panel decision refuses", bool(WP.merge_score_shards(parts_, what_, MANX, "M", PRr, RC, lag_)[1]))
-for nm_, rc_ in (("T1 item 14 repro: a shard whose receipt says it finished OVER the cap", {**RC, "m_x_hybrid_dev.shard1of2.json": {"rc": 0, "over_cap": True}}),
-                 ("T1 item 12: a shard with a failed receipt", {**RC, "m_x_hybrid_dev.shard1of2.json": {"rc": 1}}),
+for nm_, rc_ in (("T1 item 12: a shard with a failed receipt", {**RC, "m_x_hybrid_dev.shard1of2.json": {"rc": 1}}),
                  ("T1 item 12: a shard without a receipt", {k: v for k, v in RC.items() if k != "m_x_hybrid_dev.shard1of2.json"})):
     check(f"{nm_} -> refused", bool(WP.merge_score_shards([part(), part(i=1)], "hybrid", MANX, "M", PRr, rc_)[1]))
 # item 12: parity parts bound at execution
@@ -826,23 +746,14 @@ for nm_, pp_, ar_, sig_ in (("a shard receipt failed (rc 1)", [PP[0], PP[1], ("s
 _wl = WP.metric_weights()
 check("T1 item 12: metric weights cover every model the signed scorer loads (SD VAE, Mask2Former, DINOv2, RAFT, AlexNet, LPIPS)",
       set(_wl) == set(WP.METRIC_HF) | set(WP.METRIC_HUB) | {"lpips_alex"})
-# item 14: aggregate headroom across live workers
-now_ = time.time()
-JB = {"alloc-101-1-1": {"kind": "score_x", "t0": now_ - 1800, "t": now_ - 10, "ended": False, "beat_s": 60},   # live, 0.5 h in
-      "alloc-102-1-1": {"kind": "score_x", "t0": now_ - 7200, "t": now_ - 3600, "ended": True, "beat_s": 60},  # finished
-      "alloc-103-1-1": {"kind": "score_x", "t0": now_ - 9000, "t": now_ - 8000, "ended": False, "beat_s": 60}}  # dead
-RV = [{"job": "101", "est_h": 2.0, "t": now_ - 1800}, {"job": "102", "est_h": 1.0, "t": now_ - 7200}, {"job": "103", "est_h": 3.0, "t": now_ - 9000},
-      {"job": "104", "est_h": 1.0, "t": now_}]
-ar_h = WP.active_reserved_h(RV, JB, "score_x", now_)
-check("T1 item 14: only LIVE workers' remaining reservations count (2.0 - 0.5 h)", abs(ar_h - 1.5) < 1e-3, ar_h)
-check("T1 item 14 repro: spent 3 h + live reservations 1.5 h + this shard 1 h > cap 5 h -> refused before scoring",
-      not WP.score_headroom(3.0, ar_h, 1.0, 5.0)[0] and WP.score_headroom(3.0, ar_h, 0.4, 5.0)[0])
-_wsc = open("scripts/wan_score.py").read(); _pan = open("scripts/wan_panel.py").read()
-check("T1 item 14: wan_score reserves under a cross-node lock, re-checks after finishing and sets an over-cap output aside",
-      "os.mkdir(LOCK)" in _wsc and "WP.score_headroom(" in _wsc and 'os.replace(out, out + ".overcap")' in _wsc and '"over_cap": over' in _wsc)
-check("T1 item 14: the decision refuses publication on a missing or over-cap scoring ledger", "no publication" in _pan and "WP.reconcile_scoring(" in _pan)
 check("T1 item 12: score_rgb binds wrapper / weights / signed reference / lag reference files at execution; parity_check verifies them",
       '"weights": W_BEFORE' in open("scripts/score_rgb.py").read())
+_wsc = open("scripts/wan_score.py").read(); _pan = open("scripts/wan_panel.py").read()
+check("no compute plan (owner 29 Nov): scripts/wan_score.py is kept byte-identical (its sha is bound by the 2080 Ti parity record) and its cap "
+      "calls are no-ops: infinite cap, headroom always ok, no reservations; no ledger refusal in the panel decision",
+      _hl.sha256(open("scripts/wan_score.py", "rb").read()).hexdigest() == "5c9186c0e54ea32b1da7f84307099a790dd4bb90f52e4f0797b9390a1281cd60"
+      and WP.score_cap_h(2092, 3.0) == float("inf") and WP.score_headroom(1e9, 1e9, 1e9, 0.0)[0] and WP.active_reserved_h([{"job": "1", "est_h": 9.0}], {}, "x") == 0.0
+      and "reconcile_scoring" not in _pan and "budget" not in _pan.split('"""', 2)[2] and not hasattr(WP, "reconcile_scoring"))
 check("T1 item 12: parity_check uses parity_parts_ok (receipts + execution bindings)", "WP.parity_parts_ok(" in _wsc)
 # item 15: checkpoint / donor plan digests
 MR15 = {"ckpt_sha256": "A" * 64, "donors_sha256": "D" * 64, "donor_plan": {"donors": {}}, "dirs": {"swap": "w/swap"},
@@ -872,8 +783,7 @@ check("F3: shards by drive partition the runs and keep both seeds of a drive tog
 _scr = open("scripts/score_rgb.py").read(); _wsc = open("scripts/wan_score.py").read(); _pan = open("scripts/wan_panel.py").read()
 check("F3: score_rgb verifies every input against the slice's RGB manifest and records the binding",
       "differs from the slice's sha manifest" in _scr and 'OUTJ["binding"]' in _scr and "shard_by_drive(" in _scr)
-check("F3: scoring has its own ledger file with a 1.25 x cap, refusal / termination at the cap",
-      'default="runs/wan_score_ledger.jsonl"' in _wsc and "WP.score_cap_h(" in _wsc and "SCORE_CAP_EXCEEDED" in _wsc and "sys.exit(10)" in _wsc)
+check("F3: scoring has its own elapsed-time log file (no cap: the cap calls resolve to no-ops)", 'default="runs/wan_score_ledger.jsonl"' in _wsc)
 check("F3: wan_score.sh charges the 2080 Ti allocation to the score ledger, never the S1 slice ledger",
       "SL=runs/wan_score_ledger.jsonl" in open("slurm/wan_score.sh").read() and "wan_s1_ledger" not in open("slurm/wan_score.sh").read())
 check("F3: the panel renders every run in ONE rollout process and the decision reads only shards of its RGB manifest",
@@ -896,7 +806,7 @@ for _a, _nm in (((4, 2000, 0.25, 0.8), "4 clips"), ((8, 1000, 0.25, 0.8), "1,000
 _trs = open("scripts/train_wan_teacher.py").read()
 check("T1 item 10: the trainer rejects overlapping modes first and re-checks the signed gate before gate_append",
       _trs.index("MODE_ = WP.check_modes(") < _trs.index("TEST = a.timing or a.overfit") and "a PASS is registered only under the signed" in _trs)
-# ---- Astra t1 item 11: evidence identity + refreshed forecast against the actual ledger
+# ---- Astra t1 item 11: evidence identity (the ledger / forecast refresh was removed with the compute plan, owner 29 Nov)
 with _tf.TemporaryDirectory() as td:
     for f_ in WP.EVIDENCE_FILES:
         os.makedirs(os.path.dirname(f"{td}/{f_}"), exist_ok=True); _sh_.copyfile(f_, f"{td}/{f_}")
@@ -904,17 +814,27 @@ with _tf.TemporaryDirectory() as td:
     open(f"{td}/mrv/wan_stage.py", "a").write("\n# edit\n"); e1 = WP.evidence_sha(td)
     open(f"{td}/scripts/wan_forecast.py", "a").write("\n# edit\n"); e2 = WP.evidence_sha(td)
 check("T1 item 11 repro: staging / forecast code edits change the evidence identity (they were outside the timing identity)", len({e0, e1, e2}) == 3)
-TJe = {"selected_setting": {"micro": 1, "grad_ckpt": 0}, "retime_pass": {"all_pass": True}, "evidence_sha": "E",
-       "forecast_final": {"evidence_sha": "E", "inputs": {**T_, "budget_h": 24.0, "used_h": 1.0, "n_panels": 1, "panel_h": 2.0, "wall_s": 2.0, "done_kinds": []}}}
+TJe = {"selected_setting": {"micro": 1, "grad_ckpt": 0}, "retime_pass": {"all_pass": True}, "evidence_sha": "E", "forecast_final": {"evidence_sha": "E"}}
 check("T1 item 11 repro: re-time evidence from older staging / forecast code -> overfit refused", not WP.retime_gate(TJe, 1, 0, evidence="E2")[0])
-ok_a, r_a = WP.refresh_forecast(TJe["forecast_final"], 1.0, set())
-ok_b, r_b = WP.refresh_forecast(TJe["forecast_final"], 15.0, set())
-check("T1 item 11 repro: a stored PASS whose headroom was consumed (ledger 1 h -> 15 h) is refused at the next stage",
-      ok_a and not ok_b and WP.retime_gate(TJe, 1, 0, evidence="E", used_h=1.0)[0] and not WP.retime_gate(TJe, 1, 0, evidence="E", used_h=15.0)[0], (r_a["updates"], r_b["updates"]))
-ok_c, r_c = WP.refresh_forecast(TJe["forecast_final"], 15.0, set(), start_step=9000)
-check("T1 item 11: a production resume counts the updates already done (start + affordable >= 12k)", ok_c == (9000 + r_c["updates"] >= 12000))
-check("T1 item 11: the trainer refreshes the forecast with the live ledger and gate registry before every non-timing stage",
-      "WP.retime_gate(TJ, a.micro, a.grad_ckpt, evidence=EVIDENCE_SHA, used_h=LEDGER.hours(), done_kinds=_done" in _trs)
+check("no compute plan: retime_gate takes no ledger / forecast arguments; the same evidence passes",
+      WP.retime_gate(TJe, 1, 0, evidence="E")[0] and "used_h" not in WP.retime_gate.__code__.co_varnames and not hasattr(WP, "refresh_forecast"))
+check("owner-waiver continuation: evidence=None skips only the evidence-code check (selection + all-pass still checked)",
+      WP.retime_gate(TJe, 1, 0, evidence=None)[0] and not WP.retime_gate(TJe, 8, 0, evidence=None)[0]
+      and not WP.retime_gate({**TJe, "retime_pass": {"all_pass": False}}, 1, 0, evidence=None)[0])
+check("--continue_run: the trainer keeps the checkpoint's code identity / gate key, logs the running code, refuses another key",
+      'CODE_SHA = CONT["code_sha"] if CONT else CODE_SHA_RUN' in _trs and 'if CONT and GATE_KEY != CONT["gate_key"]:' in _trs
+      and "WP.retime_gate(TJ, a.micro, a.grad_ckpt, evidence=None if CONT else EVIDENCE_SHA)" in _trs and '"code_sha_run": CODE_SHA_RUN' in _trs
+      and "needs --production, --resume and an existing <out>/ckpt.pt" in _trs)
+with _tf.TemporaryDirectory() as td:
+    _gk = WP.gate_key("OLDCODE", {"micro": 1, "grad_ckpt": 0}, "B", "V", "G", "M")
+    _gp = f"{td}/gates.jsonl"
+    WP.gate_append(_gp, {"kind": "overfit", "gate_key": _gk, "status": "PASS"})
+    WP.gate_append(_gp, {"kind": "resume_test", "gate_key": _gk, "status": "PASS", "scope": "job 1 only (owner waiver)", "waiver": "owner", "test_ran": False})
+    _same = WP.gate_key("OLDCODE", {"micro": 1, "grad_ckpt": 0}, "B", "V", "G", "M")
+    _new = WP.gate_key("NEWCODE", {"micro": 1, "grad_ckpt": 0}, "B", "V", "G", "M")
+    _ok_same, _ok_new = WP.gates_ok(_gp, _same)[0], WP.gates_ok(_gp, _new)[0]
+check("--continue_run repro: the run's own code identity reproduces its gate key, accepted by the existing records (owner-waiver line); "
+      "the edited code's own key would need new gates", _same == _gk and _ok_same and _new != _gk and not _ok_new)
 
 # =========================================================================================================================
 # Astra t2 (council/codereview-wan-t2-astra.md): timing items 3, 4, 5, 7, 8, 9, 11 + the additional rehearsal blocker
@@ -950,15 +870,11 @@ _csd = getattr(WP, "check_sweep_declared", None)
 check("T2 item 4: the exact grid is validated before the sweep (other grids refused)",
       _csd is not None and _refused(_csd, [2, 1, 0], [1, 2, 4, 8]) and _refused(_csd, [1, 0], [1, 2, 4]) and not _refused(_csd, [1, 0], [1, 2, 4, 8])
       and "if a.timing:  # Astra t2 item 4" in open("scripts/train_wan_teacher.py").read())
-# item 5: full precision once; the charged ORIGINAL timing id
+# item 5: full precision once
 FC5 = {**FCP, "panel_h_total": 2.3010425, "inputs": {**FCP["inputs"], "panel_h": 2.3010425}}
-check("T2 item 5: a valid 14,000-update forecast with full-precision panel hours (2.3010425 h) passes", WP.retime_rules(_J(), FC5, CAN, (True, ""), RHP_)["all_pass"])
+check("T2 item 5: a record with full-precision panel hours (2.3010425 h) passes", WP.retime_rules(_J(), FC5, CAN, (True, ""), RHP_)["all_pass"])
 check("T2 item 5 repro (Astra): the forecast no longer stores rounded panel hours beside the raw input (2.3010425 vs 2.301)",
       "round(panel_h, 3)" not in _fsrc and "round(panel_base_h, 3)" not in _fsrc and "panel_h_total=panel_h" in _fsrc)
-_le = _try(WP.ledger_evidence, {"alloc-3700000-1-1": {"kind": "alloc_timing"}, "alloc-3760001-2-2": {"kind": "alloc_timing"}}, "3760001")
-check("T2 item 5 repro: an earlier timing id other than the charged original 3756964 is not ledger evidence", isinstance(_le, dict) and not _le["ok"], _le)
-check("T2 item 5: the original 3756964 + this re-time is evidence",
-      _try(WP.ledger_evidence, {"alloc-3756964-1-1": {"kind": "alloc_timing"}, "alloc-3760001-2-2": {"kind": "alloc_timing"}}, "3760001")["ok"])
 # item 7: production's parity-check I/O is a start-up component
 _c7 = {k: 10.0 for k in ("pre_trainer_s", "process_to_ready_s", "frozen_snapshot_s", "first_update_s", "guard_verify_s", "first_probe_s", "resume_load_s")}
 check("T2 item 7 repro: start-up without the production parity-check I/O is incomplete (forecast refuses)",
@@ -1002,28 +918,10 @@ if "No module named" in _msg:
     print("SKIP T2 item 9 repro: forwarded --manifest (trainer imports unavailable here; runs in every slurm job)")
 else:
     check("T2 item 9 repro: a forwarded --manifest different from MRV_MANIFEST -> refused", _r.returncode != 0 and "forwarded override refused" in _msg, _msg[-200:])
-# item 11: bound ledger, both charges at refresh, missing ledger is an error, mrv/guide.py in the evidence list
-with _tf.TemporaryDirectory() as td:
-    lp = f"{td}/s1_ledger.jsonl"
-    with open(lp, "w") as f_:
-        for jid in ("3756964", "3760001"):
-            f_.write(json.dumps({"job": f"alloc-{jid}-1-1", "kind": "alloc_timing", "t0": 0, "t": 3600, "note": "end"}) + "\n")
-    TJ11 = {"selected_setting": {"micro": 1, "grad_ckpt": 0}, "retime_pass": {"all_pass": True}, "evidence_sha": "E", "job": "3760001",
-            "forecast_final": {"evidence_sha": "E", "ledger_path": lp, "inputs": {**T_, "n_panels": 1, "panel_h": 2.0, "done_kinds": []}}}
-    _g = lambda **kw: _try(WP.retime_gate, TJ11, 1, 0, evidence="E", used_h=1.0, **kw)
-    _ok = lambda r: isinstance(r, tuple) and r[0]
-    _no = lambda r: isinstance(r, tuple) and not r[0]  # a real refusal (an exception from an old signature is not one)
-    check("T2 item 11: the timing's own ledger with both charges -> stage authorised", _ok(_g(ledger_path=lp)), _g(ledger_path=lp))
-    open(f"{td}/other.jsonl", "w").write("")
-    check("T2 item 11 repro: a caller-selected ledger (not the timing's) -> refused", _no(_g(ledger_path=f"{td}/other.jsonl")))
-    os.rename(lp, lp + ".gone")
-    check("T2 item 11 repro: the timing's ledger missing -> refused (never zero spend)", _no(_g(ledger_path=lp)))
-    with open(lp, "w") as f_:
-        f_.write(json.dumps({"job": "alloc-3760001-1-1", "kind": "alloc_timing", "t0": 0, "t": 3600, "note": "end"}) + "\n")
-    check("T2 item 11 repro: the ledger lost the original timing charge -> refused at refresh", _no(_g(ledger_path=lp)))
-check("T2 item 11: the trainer passes its --ledger to the refresh; mrv/guide.py (geometry check) is evidence code",
-      "start_step=_start0 if PROD else 0, ledger_path=a.ledger)" in _trs and "mrv/guide.py" in WP.EVIDENCE_FILES)
-check("T2 item 11: the forecast refuses a ledger other than the timing's", "is not the timing's ledger" in _fsrc and "ledger_path=os.path.normpath(a.ledger)" in _fsrc)
+# item 11: mrv/guide.py in the evidence list; no ledger refusal in the forecast (no compute plan, owner 29 Nov)
+check("T2 item 11: mrv/guide.py (geometry check) is evidence code", "mrv/guide.py" in WP.EVIDENCE_FILES)
+check("no compute plan: the forecast never refuses on the ledger and computes no update budget",
+      "is not the timing's ledger" not in _fsrc and "forecast_s1" not in _fsrc and "budget_hours" not in _fsrc and "ledger_path=os.path.normpath(a.ledger)" in _fsrc)
 # additional blocker: rehearsal inputs vs the trainer's manifest digest
 check("T2 extra repro: a rehearsal whose inputs were checked against sidecars only (no manifest digest) -> rehearsal rule FAILS",
       "panel_rehearsal_byte_equal" in WP.retime_rules(_J(), FCP, CAN, (True, ""), {**RHP_, "inputs_manifest_sha": None})["failing"]
@@ -1053,22 +951,6 @@ _scr = open("scripts/score_rgb.py").read()
 check("T2 item 12: score_rgb binds code / weights / signed reference BEFORE scoring and hashes the bytes it parses (inputs, lag / cold refs)",
       -1 < _scr.find("W_BEFORE = metric_weights()") < _scr.find("exec(compile(TM_SRC") and "W_AFTER != W_BEFORE" in _scr
       and "R, _fsha = _consume(f)" in _scr and "R, sha = _consume(f); REF_IN[name]" in _scr and "json.loads(PREF_RAW)" in _scr and "runpy" not in _scr)
-# item 14
-now_ = time.time()
-JB14 = {"alloc-201-1-1": {"kind": "score_x", "t0": now_ - 1800, "t": now_ - 5, "ended": False, "beat_s": 60}}
-ar14 = WP.active_reserved_h([{"job": "201", "est_h": 1.0, "t": now_}], JB14, "score_x", now_)
-check("T2 item 14 repro (Astra): a fresh 1 h reservation made after 0.5 h of setup holds the full 1 h", abs(ar14 - 1.0) < 1e-3, ar14)
-_rec = getattr(WP, "reconcile_scoring", None)
-_JL = {"alloc-101-1-1": {"kind": "score_x", "t0": 0, "t": 3600, "ended": True, "beat_s": 60},
-       "alloc-102-1-1": {"kind": "score_x", "t0": 0, "t": 1800, "ended": True, "beat_s": 60}}
-check("T2 item 14: every receipt job charged and finished, total within cap -> publication allowed",
-      _rec is not None and _rec([{"job": "101"}, {"job": "102"}], _JL, "score_x", 5.0)[0])
-for _nm, _rc, _jl, _cap in (("a partial ledger with only one of the two workers", [{"job": "101"}, {"job": "102"}], {"alloc-101-1-1": _JL["alloc-101-1-1"]}, 5.0),
-                            ("a worker still live", [{"job": "101"}], {**_JL, "alloc-103-1-1": {"kind": "score_x", "t0": 0, "t": time.time(), "ended": False, "beat_s": 60}}, 5.0),
-                            ("final charges over the cap", [{"job": "101"}, {"job": "102"}], _JL, 1.0),
-                            ("no charges at all", [{"job": "101"}], {}, 5.0)):
-    check(f"T2 item 14 repro: {_nm} -> publication refused", _rec is not None and not _rec(_rc, _jl, "score_x", _cap)[0])
-check("T2 item 14: the decision reconciles accepted receipts with the final score ledger", "WP.reconcile_scoring(USED" in open("scripts/wan_panel.py").read())
 # item 15
 MR15b = {**MR15, "runs": {**MR15["runs"], "w/swap/f_s0.pt": {"ckpt_sha": "A" * 16, "ckpt_sha256": "A" * 64, "donors_sha256": "X" * 64}}}
 check("T2 item 15 repro: the swap render consumed a different donor-plan snapshot than the one recorded -> refused", not WP.render_binding_ok(MR15b, "A" * 64, "D" * 64)[0])
@@ -1108,12 +990,6 @@ check("Neon A: slurm usage and docstring state the formula", "(staged bytes + 45
       and "(staged bytes + 45 GB measured trainer RSS allowance) / 0.80" in open("mrv/wan_stage.py").read())
 # ---- Neon 11:30 B: score ledger rows exactly as the cluster wrote them ("proc-<job>-..." with kind score_*)
 now_ = time.time()
-_CL = {"proc-3757121-48211-1764329000": {"kind": "score_parity", "t0": now_ - 1800, "t": now_ - 20, "ended": False, "beat_s": 60.0}}
-check("Neon B repro: a live 2080 Ti worker written as proc-3757121-... holds its reservation (headroom not a no-op)",
-      abs(WP.active_reserved_h([{"job": "3757121", "est_h": 1.0, "t": now_}], _CL, "score_parity", now_) - 1.0) < 1e-3)
-_CL2 = {"proc-3757121-48211-1764329000": {"kind": "score_x", "t0": 0, "t": 3600, "ended": True, "beat_s": 60.0}}
-check("Neon B repro: decide reconciles a receipt of job 3757121 with the cluster's proc-3757121-... charge",
-      WP.reconcile_scoring([{"job": "3757121"}], _CL2, "score_x", 5.0)[0])
 with _tf.TemporaryDirectory() as td:
     _lp = f"{td}/score_ledger.jsonl"
     with open(_lp, "w") as f_:  # the rows as written on the cluster (old Ledger naming)
@@ -1471,7 +1347,7 @@ else:
 _dls = open("scripts/wan_det_launch.py").read(); _dsh = open("slurm/wan_det_resume.sh").read(); _dcs = open("scripts/wan_det_compare.py").read()
 check("det launcher: the frozen trainer is executed unchanged by path (runpy, original argv; its bytes only read), so CODE_SHA / evidence / gate key "
       "are unchanged", 'runpy.run_path(target, run_name="__main__")' in _dls and 'TRAINER = "scripts/train_wan_teacher.py"' in _dls
-      and 'open(target, "rb")' in _dls and "open(target, \"w" not in _dls and "CODE_SHA = WC.code_sha(__file__," in open("scripts/train_wan_teacher.py").read()
+      and 'open(target, "rb")' in _dls and "open(target, \"w" not in _dls and "CODE_SHA_RUN = WC.code_sha(__file__," in open("scripts/train_wan_teacher.py").read()
       and not any(f in WP.EVIDENCE_FILES for f in ("scripts/wan_det_launch.py", "scripts/wan_det_compare.py", "slurm/wan_det_resume.sh")))
 check("det launcher: strict mode only (warn_only=False), default attention left to torch's deterministic FA2 / efficient paths, math only on request",
       "torch.use_deterministic_algorithms(True, warn_only=False)" in _dls and "warn_only=True)" not in _dls and '"--sdpa": "default"' in _dls
@@ -2047,14 +1923,13 @@ _tsh = open("slurm/wan_teacher.sh").read(); _tsrc = open("scripts/train_wan_teac
 check("production: the frozen wan_teacher.sh puts the sbatch script arguments AFTER its own --stage_dir in MODE=train, and the trainer's "
       "--stage_dir is a plain store option used only for STAGE",
       'T="$PY scripts/train_wan_teacher.py --ledger $LEDGER --manifest $MANIFEST --micro $MICRO --grad_ckpt $GRAD_CKPT --stage_dir $STAGE --keep_stage 1"' in _tsh
-      and 'train)  run_fg $T --out runs/wan_s1' in _tsh and '--resume "$@" --production; rc=$? ;;' in _tsh
+      and 'run_fg $T --out runs/wan_s1 --steps 40000 --resume $CR "$@" --production; rc=$? ;;' in _tsh
       and 'p.add_argument("--stage_dir", default="", help=' in _tsrc and _tsrc.count("a.stage_dir") == 1 and "stage_dir" not in WP.GATE_RECIPE_KEYS
       and '"stage_dir"' not in _tsrc[_tsrc.index("RECIPE = {k: getattr(a, k)"):_tsrc.index("CFG = {")])
 _ap = argparse.ArgumentParser(); _ap.add_argument("--stage_dir", default=""); _ap.add_argument("--resume", action="store_true")
 check("production: argparse keeps the LAST --stage_dir", _ap.parse_args(["--stage_dir", "/dev/shm/mrv_1", "--resume", "--stage_dir", "/disk/scratch/u/mrv_stage_s1"]).stage_dir
       == "/disk/scratch/u/mrv_stage_s1")
-# Fable 00:30 PLAN (2): the submit now runs scripts/wan_s1_guards.py (caps file, --time vs sinfo's partition limit and the budget,
-# resume PASS scope): a fake sinfo on PATH and this python as $PY (no cluster here)
+# the submit runs scripts/wan_s1_guards.py (--time vs sinfo's partition limit, resume PASS scope; no caps / budget since 29 Nov): a fake sinfo on PATH and this python as $PY (no cluster here)
 _fbin = _tf.mkdtemp()
 open(f"{_fbin}/sinfo", "w").write("#!/bin/bash\nprintf 'gpu* 2-00:00:00\\n'\n"); os.chmod(f"{_fbin}/sinfo", 0o755)
 _subenv = {**os.environ, "MICRO": "1", "GRAD_CKPT": "0", "MEM": "170G", "SCRATCH_USER": "u", "PY": sys.executable, "PATH": _fbin + os.pathsep + os.environ["PATH"]}
@@ -2069,6 +1944,11 @@ check("resume-r2 (3)(i)(ii) production chain (--dry, default): ONE train job (wa
       and "wan-s1b" not in _r.stderr and "-d after:DRY_wan-s1 " in _lines[2] and "slurm/wan_stage_audit.sh" in _lines[2] and "TRAIN_JOB=DRY_wan-s1," in _lines[2]
       and "--gres" not in _lines[2] and "ACTION=clean,STAGE=/disk/scratch/u/mrv_stage_s1" in _lines[-1] and "-d afterany:DRY_wan-s1:DRY_wan-s1-audit " in _lines[-1]
       and len(_lines) == 4, (_r.returncode, _lines))
+_rc_ = _sp.run(["bash", "slurm/wan_s1_submit.sh", "--continue", "--time", "2-00:00:00", "--dry"], capture_output=True, text=True, env=_subenv)
+_trc = [l for l in _rc_.stderr.splitlines() if l.startswith("sbatch ") and "slurm/wan_teacher.sh" in l]
+check("no compute plan: the default train job carries CONTINUE=0; --continue -> CONTINUE=1 (trainer --continue_run) on ONE train job, and a --time of the "
+      "partition's 2 days is accepted (no budget check)", "CONTINUE=0" in _tr[0] and _rc_.returncode == 0 and len(_trc) == 1 and "CONTINUE=1" in _trc[0]
+      and "--time=2-00:00:00" in _trc[0], (_rc_.returncode, _rc_.stdout[-300:]))
 # Fable 19:30 (a5): the continuation needs Astra's SIGNED artefact (fixed name, exact last line, sha pinned), never "a file with the word"
 _CSL = "COUNTERSIGNED (resume adjudication): yes"
 def _cs_run(setup):

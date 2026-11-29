@@ -8,9 +8,9 @@ Named sets (--set): the files the S1 gate's own refusals check (every file whose
   replay   : slurm/wan_det_resume.sh pin loop + scripts/wan_det_dryrun.py HELPERS
   control  : slurm/wan_resume_control.sh pin loop + scripts/wan_resume_dryrun.py HELPERS
   adjudicator: scripts/wan_resume_adjudicate2.py INPUTS (it refuses unless each is pinned)
-  s1gate   : the union of the three + the two price tools that set GO and --time for the billed replay / forks (guard 23:30 M4:
-             scripts/wan_replay_forecast.py, scripts/wan_fork_forecast.py) + the production submit (slurm/wan_s1_submit.sh, merged in
-             93238a9: its --jobs 1 / --no-requeue / countersign refusals are the gate's lock on a restart)
+  s1gate   : the union of the three + the production submit (slurm/wan_s1_submit.sh, merged in 93238a9: its --jobs 1 /
+             --no-requeue / countersign refusals are the gate's lock on a restart); the replay / fork price tools were deleted with
+             the compute plan (owner, 29 Nov)
   s2timing : slurm/wan_s2_timing.sh pin loop + scripts/wan_s2_dryrun.py HELPERS (guard 23:30 M3: the S2 job now refuses unless each
              is pinned)
   python scripts/wan_pin.py --set s1gate            |   python scripts/wan_pin.py scripts/a.py scripts/b.py --block
@@ -60,7 +60,7 @@ def shell_pin_loop(script):
     return files
 
 
-S1GATE_EXTRA = ("scripts/wan_replay_forecast.py", "scripts/wan_fork_forecast.py", "slurm/wan_s1_submit.sh")
+S1GATE_EXTRA = ("slurm/wan_s1_submit.sh",)
 SETS = ("replay", "control", "adjudicator", "s1gate", "s2timing")
 
 

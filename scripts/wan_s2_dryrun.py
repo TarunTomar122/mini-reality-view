@@ -23,11 +23,8 @@ unknown (Neon 21:30: 3757836 on a 3g slice broke the off-ledger rule).
                      configurations run with the stock attention restored; an injected error exits 4 (stop labels reached on purpose);
                      in the same process the batched gradient-free rollouts (a ':nb' configuration) run clean, and the in-job clock
                      check (--budget) skips a layout priced past the deadline as SKIPPED_FOR_TIME (a result, not a failure);
-          forecast : scripts/wan_s2_forecast.py --selftest (the arithmetic and reading rule on synthetic records with matching batch
-                     sizes, exit 0) AND the forecast on the tiny record itself (batch 2 is forecast against its tick floor: must give
-                     a layout status, never a batch-mismatch error), and the no-record label (exit 3);
           wall     : scripts/wan_s2_wall_forecast.py --selftest (exit 0) and the real job's wall-forecast command on this record
-                     (must compute a number; GO / REFUSE is the real job's decision);
+                     (must compute a number: information + the in-job clock check's prices; no compute plan, owner 29 Nov);
         Writes runs/dryrun/<sha256 of slurm/wan_s2_timing.sh>.json with the sha256 of the script and every helper (HELPERS), the GPU,
         the embedded tiny timing and stage records (the wall forecast reads them) and the NOT_REHEARSED list.
 --check (the real job, before its heartbeat): the record for the CURRENT script sha exists, passed, was made on rehearsal hardware,
@@ -38,7 +35,7 @@ import argparse, hashlib, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = "slurm/wan_s2_timing.sh"
-HELPERS = (SCRIPT, "scripts/wan_s2_step_timing.py", "scripts/wan_s2_forecast.py", "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py",
+HELPERS = (SCRIPT, "scripts/wan_s2_step_timing.py", "scripts/wan_s2_wall_forecast.py", "scripts/wan_s2_dryrun.py",
            "mrv/wan_causal.py", "mrv/wan_scratch.py", "scripts/wan_tests.py", "scripts/wan_tests_r2.py", "slurm/wan_cpu_tests.sh",
            "scripts/wan_test_record.py", "mrv/wan_hw.py", "mrv/wan_dmd.py", "mrv/wan_s2data.py")   # + the real S2 losses and data loader
 from mrv.wan_hw import ALLOWED, gpu_class, detect_gpu   # noqa: E402  (shared with scripts/wan_resume_dryrun.py)
@@ -208,22 +205,10 @@ def make(out_dir, stage, manifest, ckpt, py=sys.executable):
     steps.append({"name": "recovery record: OOM / error / clean as injected, processors restored after each; ':nb' and ':cf0' clean; separate SKIPPED_FOR_TIME",
                   "ok": fault_ok(fj, f"b2_lead{oom_li}_shared", "b2_lead0_shared", f"b2_lead{clean_li}_shared", "b2_lead0_shared_nb", "b2_lead0_separate",
                                  cf0="b2_lead0_shared_cf0")})
-    step("forecast self-test (synthetic records, matching batch sizes, reading rule) -> 0", [py, "scripts/wan_s2_forecast.py", "--selftest"], (0,))
-    # the forecast prices lead-in 0 / 2 only; a shrunk tiny case runs lead-in 1, so the forecast arithmetic is exercised on the first
-    # (2-plane, lead-in 2) attempt, which completed before the shrink (rehearsal 3757978: exit 3 on the lead-in-1 record)
-    f_rec = f"{D}/tiny_2planes.json" if shrunk and os.path.exists(f"{D}/tiny_2planes.json") else f"{D}/tiny.json"
-    step("forecast on the tiny record (batch 2 vs its tick floor) -> 0 / 1 / 2", [py, "scripts/wan_s2_forecast.py", "--timing", f_rec,
-                                                                                 "--out", f"{D}/forecast.json"], (0, 1, 2))
-    fc = json.load(open(f"{D}/forecast.json")) if os.path.exists(f"{D}/forecast.json") else {}
-    b2 = (fc.get("batches") or {}).get("2") or {}
-    steps.append({"name": "the forecast arithmetic ran on the tiny record (a layout status, no batch-mismatch error)",
-                  "ok": "error" not in b2 and bool(b2.get("layouts")) and all(v.get("status") in ("PASS", "MISS", "UNRESOLVED", "NOT_PRICED") for v in (b2.get("layouts") or {}).values()),
-                  "batch2": {k: v.get("status") for k, v in (b2.get("layouts") or {}).items()} if "error" not in b2 else b2})
-    step("forecast with no record -> 3", [py, "scripts/wan_s2_forecast.py", "--timing", f"{D}/missing.json"], (3,))
     step("wall-forecast self-test -> 0", [py, "scripts/wan_s2_wall_forecast.py", "--selftest"], (0,))
-    step("wall forecast as the real job runs it, on this rehearsal's records -> 0 (GO) / 2 (REFUSE)",
+    step("wall forecast as the real job runs it, on this rehearsal's records -> 0 (priced)",
          [py, "scripts/wan_s2_wall_forecast.py", "--tiny_timing", f"{D}/tiny.json", "--stage_record", f"{D}/stage_wan.json", "--configs", REAL_CONFIGS,
-          "--reps", "2", "--warm", "0", "--warm_windows", "1", "--cap_min", "50", "--out", f"{D}/wall.json"], (0, 2))
+          "--reps", "2", "--warm", "0", "--warm_windows", "1", "--out", f"{D}/wall.json"], (0,))
     wj = json.load(open(f"{D}/wall.json")) if os.path.exists(f"{D}/wall.json") else {}
     steps.append({"name": "the wall forecast computed a number (no missing measurement)", "ok": not wj.get("missing") and isinstance(wj.get("billed_min"), (int, float)),
                   "billed_min": wj.get("billed_min"), "missing": wj.get("missing")})

@@ -38,9 +38,10 @@ Council 21:30 fixes (Neon W2 / M1b / S1, Fable 21:30 (a)4):
     exercise it and reads gradient_isolation_ok False. Also checked per rep: critic gradients nonzero after every critic update,
     real-score gradients empty after both phases, every DMD / critic loss finite (losses recorded per row).
 Council 22:30 (Fable, one change):
-  - --budget <the job's wall_forecast.json> --deadline_min 54: before EVERY layout the process reads its own clock (from the
-    allocation start, MRV_ALLOC_T0) and starts the layout only if elapsed + 1.15 x its priced time x (measured / priced of the
-    layouts already done) <= 54 min; else the layout is recorded as SKIPPED_FOR_TIME (a result, exit 0, never a failure);
+  - --budget <the job's wall_forecast.json (per-layout prices)> --deadline_min <the job's Slurm limit - 6 min>: the orderly stop
+    before wall time (no compute plan, owner 29 Nov): before EVERY layout the process reads its own clock (from the allocation
+    start, MRV_ALLOC_T0) and starts the layout only if elapsed + 1.15 x its priced time x (measured / priced of the layouts already
+    done) <= the deadline; else the layout is recorded as SKIPPED_FOR_TIME (a result, exit 0, never a failure);
   - --warm_windows 1: the untimed warm-up is ONE window (student rollout + DMD backward + step, one fresh critic rollout + critic
     step), recorded as warmup_s, instead of a full untimed cycle (--warm, kept for the old form);
   - every row logs the exits actually drawn (exits_drawn) and the counted rollout work they imply (the wall forecast prices the
@@ -55,8 +56,8 @@ only); recorded under the layout key '<layout>_cf0' and the config name '..._cf0
 Also recorded: process import seconds and model build seconds (the wall forecast's model-load measurement), per-layout wall.
 Exit 0 = every layout ran or OOMed with gradients isolated; 4 = a layout raised a non-OOM error or failed the gradient check;
 143 = stopped by a signal (finished layouts are in the JSON). --fault_inject (off-ledger only) reaches the OOM / error paths on purpose.
-Ledger: --ledger (default runs/wan_s2_ledger.jsonl, the S2 budget, never the S1 ledger); --tiny 1 never writes a ledger.
-  slurm/wan_s2_timing.sh (the billed job: one process, --configs, 1:00:00 limit)
+Ledger: --ledger (default runs/wan_s2_ledger.jsonl, an elapsed-time log only, never the S1 ledger); --tiny 1 never writes a ledger.
+  slurm/wan_s2_timing.sh (the slice job: one process, --configs)
   python scripts/wan_s2_step_timing.py --tiny 1 --device cpu --dtype fp32 --out /tmp/s2t.json      # CPU self-test, no ledger
 """
 import time

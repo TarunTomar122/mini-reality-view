@@ -602,33 +602,7 @@ def parity_parts_ok(parts, current, a_roll_inputs, a_metrics_sha):
     return not why, why
 
 
-# ------------------------------------------------------------------------------------------------------------ forecast
-def forecast_s1(t):
-    """updates S1 training can still buy (S1b item 5). t: dict with
-      budget_h, used_h (ledger, all kinds), done_kinds (set of ledger kinds already charged, e.g. {'timing', 'overfit'}),
-      wall_s (production-loop seconds / update incl. prefetch wait), startup_s (one trainer start), probe_s, val_every,
-      save_s, save_every, n_numbered (numbered saves in the planned run), job_h (wall limit of one training job),
-      panel_h (measured cost of ONE full panel), n_panels, overfit_updates (2000), resume_updates (16 + 8 + 8),
-      overfit_verdict_h (sampling of the 8 clips in all THREE modes + decodes + scorer), overfit_evals_h (the recurring
-      fixed-noise evals every 100 updates).
-    Pending overfit / resume test are charged at the same per-update cost plus their starts unless done_kinds says they have a
-    PASS record (a failed gate is not finished: it will run again)."""
-    per_upd = t["wall_s"] + t["probe_s"] / max(1, t["val_every"]) + t["save_s"] / max(1, t["save_every"])
-    pend = {}
-    if "overfit" not in t["done_kinds"]:
-        pend["overfit_h"] = (t["startup_s"] + t["overfit_updates"] * t["wall_s"]) / 3600 + t["overfit_verdict_h"] + t.get("overfit_evals_h", 0.0)
-    if "resume_test" not in t["done_kinds"]:
-        pend["resume_test_h"] = (3 * t["startup_s"] + t["resume_updates"] * t["wall_s"]) / 3600
-    pend["panels_h"] = t["n_panels"] * t["panel_h"]
-    avail = t["budget_h"] - t["used_h"] - sum(pend.values()) - t["n_numbered"] * t["save_s"] / 3600
-    jobs = max(1, math.ceil(max(avail, 0) / t["job_h"]))
-    avail_train = avail - jobs * t["startup_s"] / 3600
-    ups = int(max(0.0, avail_train) * 3600 / per_upd)
-    return {"per_update_s": round(per_upd, 3), "pending": {k: round(v, 3) for k, v in pend.items()}, "available_h": round(avail, 3),
-            "training_jobs": jobs, "updates": ups, "floor_12k_reachable": ups >= FLOOR_UPDATES,
-            "max_s_per_update_for_12k": round(max(0.0, avail_train) * 3600 / FLOOR_UPDATES, 3)}
-
-
+# ------------------------------------------------------------------------------------------- panel cost (information only)
 def panel_render_h(dev_ticks_x_seeds, roll_tick_s, load_s, n_modes=4, donors=None, enc_fill_tick_s=0.0, drive_ticks=None):
     """CONVERGED items 4 / 7: the SLICE cost of one panel is rendering only, with Wan loaded ONCE per panel process: one load +
     (n_modes + 1 swap) rollouts of every dev tick x 2 seeds + one unswapped same-length reference (2 seeds) per shared-mode donor,
@@ -660,11 +634,18 @@ def panel_score_h(dev_ticks_x_seeds, score_tick_s, n_modes=4):
     return (n_modes + 3) * dev_ticks_x_seeds * score_tick_s / 3600
 
 
-SCORE_CAP_FACTOR = 1.25  # CONVERGED item 4: score ledger cap = 1.25 x measured scoring GPU-h per panel (S0c precedent)
+# No compute plan (owner, 29 Nov): scoring has no cap. scripts/wan_score.py stays byte-identical because the 2080 Ti scorer-parity
+# record binds its sha256 (MODE=train and every panel decision check that binding); its cap calls resolve to these no-ops.
+def score_cap_h(*_a, **_k):
+    return math.inf
 
 
-def score_cap_h(dev_ticks_x_seeds, score_tick_s, n_modes=4, factor=SCORE_CAP_FACTOR):
-    return factor * panel_score_h(dev_ticks_x_seeds, score_tick_s, n_modes)
+def active_reserved_h(*_a, **_k):
+    return 0.0
+
+
+def score_headroom(spent_h, others_reserved_h, own_est_h, cap_h=math.inf):
+    return True, round(spent_h + others_reserved_h + own_est_h, 4)
 
 
 def panel_cost_h(dev_ticks_x_seeds, roll_tick_s, roll_start_s, score_tick_s, score_start_s, n_modes=4):
@@ -720,8 +701,8 @@ def merge_score_shards(parts, what, manifest, manifest_sha, parity_rec, receipts
     """the panel decision's intake (CONVERGED item 4, Astra t1 items 12-14). parts: [(file name, score json, i, n)]. Each shard
     must: be bound to the RGB manifest the slice rendered (sha); have scored exactly its partition (shard i/n by drive) of THIS
     scoring's folder with the manifest's bytes; carry this scoring's flags (post-swap / receiver / lag reference, the lag
-    reference's files == lag_inputs); match the parity record's device / scorer / adapter / wrapper / weights; have a successful,
-    not over-cap receipt. Shards must cover the folder exactly once. -> (merged {"drives", "cold"}, why list)"""
+    reference's files == lag_inputs); match the parity record's device / scorer / adapter / wrapper / weights; have a successful
+    receipt. Shards must cover the folder exactly once. -> (merged {"drives", "cold"}, why list)"""
     why, out, seen = [], {"drives": {}, "cold": None}, set()
     src = os.path.normpath(manifest["dirs"]["swap" if what.startswith("swap") else what])
     files = sorted(f for f in manifest["runs"] if os.path.dirname(f) == src)
@@ -744,8 +725,8 @@ def merge_score_shards(parts, what, manifest, manifest_sha, parity_rec, receipts
         if not ok_b:
             why.append(f"{name}: {why_b}"); continue
         rc = receipts.get(name)
-        if not rc or rc.get("rc") != 0 or rc.get("over_cap"):
-            why.append(f"{name}: no successful in-cap receipt ({rc})"); continue
+        if not rc or rc.get("rc") != 0:
+            why.append(f"{name}: no successful receipt ({rc})"); continue
         dup = set(out["drives"]) & set(j["drives"])
         if dup:
             why.append(f"{name}: runs scored twice {sorted(dup)[:3]}")
@@ -762,49 +743,6 @@ def ledger_slurm_id(jid):
     slurm/wan_score.sh were written as "proc-<job>-..." with kind score_*; both prefixes are one allocation's charge) or None"""
     parts = str(jid).split("-")
     return parts[1] if len(parts) >= 4 and parts[0] in ("alloc", "proc") else None
-
-
-def active_reserved_h(reservations, jobs, kind, now=None, exclude=None):
-    """Astra t1 item 14: hours still reserved by OTHER live scoring workers of this panel: per reservation {job, est_h}, if that
-    Slurm job's ledger entry (kind) is still beating, its estimate minus what it has already been charged"""
-    now = time.time() if now is None else now
-    tot = 0.0
-    for r in reservations:
-        if exclude is not None and str(r.get("job")) == str(exclude):
-            continue
-        for jid, j in jobs.items():
-            if j.get("kind") == kind and ledger_slurm_id(jid) == str(r.get("job")) and not j.get("ended") and now - j["t"] <= 2 * j.get("beat_s", 60.0):
-                # Astra t2 item 14: the reservation holds its estimate from the moment it was MADE (not the allocation start)
-                tot += max(0.0, float(r.get("est_h", 0.0)) - (now - float(r.get("t", now))) / 3600)
-                break
-    return tot
-
-
-def reconcile_scoring(receipts, jobs, kind, cap_h, now=None):
-    """Astra t2 item 14: before publication every accepted shard's receipt job must have a FINISHED charge of this panel's kind in
-    the score ledger, no worker of the kind may still be live, and the total charge must be within the cap -> (ok, why, spent)"""
-    why = []
-    kj = {jid: j for jid, j in jobs.items() if j.get("kind") == kind}
-    ids = {ledger_slurm_id(jid) for jid in kj} - {None}
-    if not kj:
-        why.append(f"no {kind} charges in the score ledger")
-    miss = sorted({str(r.get("job")) for r in receipts} - ids)
-    if miss:
-        why.append(f"receipt jobs without a ledger charge: {miss[:4]}")
-    live = sorted(jid for jid, j in kj.items() if not j.get("ended"))
-    if live:
-        why.append(f"scoring workers still live / unfinished in the ledger: {live[:3]}")
-    spent = sum(Ledger.charge_h(j, now) for j in kj.values())
-    if spent > cap_h:
-        why.append(f"score ledger {spent:.3f} h > cap {cap_h:.3f} h")
-    return not why, why, spent
-
-
-def score_headroom(spent_h, others_reserved_h, own_est_h, cap_h):
-    """aggregate headroom across active workers: spent (all charged so far) + other live workers' remaining reservations + this
-    worker's estimate must fit under the cap -> (ok, total)"""
-    tot = spent_h + others_reserved_h + own_est_h
-    return tot <= cap_h, round(tot, 4)
 
 
 def render_binding_ok(manifest, ckpt_sha256, donors_sha256, swap_dir=None):
@@ -878,7 +816,6 @@ def select_setting(fits, match):
     return {"key": k, "micro": int(fits[k]["micro"]), "grad_ckpt": int(fits[k]["grad_ckpt"]), "gpu_s": fits[k]["gpu_s"]}
 
 
-UPDATE_TARGET = 13200       # CONVERGED item 7: the forecast must buy >= floor + 10 %
 RETIME_MIN_UPDATES = 200    # Astra: >= 200 consecutive production updates
 RETIME_QUEUE_FRAC = 0.05
 RETIME_WALL_OVER_GPU = 1.10
@@ -889,7 +826,6 @@ GLOBAL_BATCH = 8
 N_TRAIN, N_DEV = 144, 6     # Astra t1 item 3: the production lists, exactly
 CANON_LISTS = "data/temporal_lists.json"
 SENS_STEP = 32              # Astra t1 item 1: positive input sensitivity is required after exactly this many optimizer steps
-BUDGET_H, JOB_H = 24.0, 12.0
 STARTUP_PARTS = ("pre_trainer_s", "process_to_ready_s", "parity_check_s", "frozen_snapshot_s", "first_update_s", "guard_verify_s",
                  "first_probe_s", "resume_load_s")  # parity_check_s: production's scorer-parity binding I/O per start (Astra t2 item 7)
 EVIDENCE_FILES = ("scripts/train_wan_teacher.py", "mrv/wan_cond.py", "mrv/wan_plan.py", "mrv/wan_stage.py", "scripts/wan_forecast.py",
@@ -1021,18 +957,6 @@ def evidence_sha(root="."):
     return h.hexdigest()[:16]
 
 
-ORIGINAL_TIMING_JOB = "3756964"  # the first S1 timing allocation, charged to the ledger (council/s1-timing-r1.md)
-
-
-def ledger_evidence(jobs, this_job, original=ORIGINAL_TIMING_JOB):
-    """Astra t1 item 5 / t2 item 5: the S1 ledger must hold BOTH timing allocations: the charged ORIGINAL timing (3756964, not
-    any earlier id) and this re-time -> dict"""
-    tj = sorted({j.split("-")[1] for j, v in jobs.items() if v.get("kind") == "alloc_timing" and j.startswith("alloc-")})
-    return {"timing_allocations": tj, "this_job": this_job, "original": original, "original_charged": original in tj,
-            "this_job_charged": bool(this_job) and str(this_job) in tj,
-            "ok": original in tj and bool(this_job) and str(this_job) in tj and str(this_job) != original}
-
-
 def sampler_valid(AS, this_job=None):
     """Astra t2 item 8: an allocation sampler record counts only with >= 1 VALID job-level read (memory.peak or memory.current
     of a job_<id> cgroup) of this job"""
@@ -1123,14 +1047,6 @@ def retime_rules(J, fc, canon, score_parity, rehearsal, token_geom=None):
                                        "inputs_manifest_sha": rh.get("inputs_manifest_sha"),
                                        "why": rh.get("why", "no rehearsal record"), "ckpt_sha": rh.get("ckpt_sha"), "timing_ckpt_sha": J.get("ckpt_sha16"),
                                        "fresh_all_ticks": rh.get("fresh_all_ticks")}
-    inp = fc.get("inputs") or {}
-    le = fc.get("ledger_evidence") or {}
-    ok_f = (fc.get("floor_12k_reachable") and (fc.get("updates") or 0) >= UPDATE_TARGET and fc.get("n_panels") == 1 and inp.get("n_panels") == 1
-            and inp.get("budget_h") == BUDGET_H and inp.get("job_h") == JOB_H and fc.get("panel_plan_complete") is True
-            and _num(fc.get("panel_h_total")) and fc["panel_h_total"] > 0 and inp.get("panel_h") == fc.get("panel_h_total") and le.get("ok"))
-    R["forecast_ge_13200_one_panel"] = {"pass": bool(ok_f), "updates": fc.get("updates"), "target": UPDATE_TARGET, "n_panels": fc.get("n_panels"),
-                                        "budget_h": inp.get("budget_h"), "job_h": inp.get("job_h"), "panel_h_total": fc.get("panel_h_total"),
-                                        "ledger_evidence": le}
     R["evidence_code_identity"] = {"pass": bool(J.get("evidence_sha") and J.get("evidence_sha") == fc.get("evidence_sha")),
                                    "timing": J.get("evidence_sha"), "forecast": fc.get("evidence_sha")}
     failing = [k for k, v in R.items() if not v["pass"]]
@@ -1152,22 +1068,10 @@ def dir_empty(d):
     return not os.path.exists(d) or not os.listdir(d)
 
 
-def refresh_forecast(fc, used_h, done_kinds, start_step=0):
-    """Astra t1 item 11: the stored forecast re-run against the ACTUAL ledger now (every job since the timing charged) and the gate
-    registry -> (ok, refreshed). Before production: >= UPDATE_TARGET; a production resume: start_step + affordable >= floor."""
-    inp = dict(fc.get("inputs") or {})
-    if not inp:
-        return False, {"why": "forecast has no inputs (legacy)"}
-    inp.update(used_h=used_h, done_kinds=set(done_kinds))
-    r = forecast_s1(inp)
-    need = UPDATE_TARGET if start_step == 0 else FLOOR_UPDATES
-    r["start_step"] = start_step; r["need"] = need; r["used_h"] = round(used_h, 3)
-    return (start_step + r["updates"]) >= need, r
-
-
-def retime_gate(tj, micro, grad_ckpt, evidence=None, used_h=None, done_kinds=(), start_step=0, ledger_path=None, ledger_jobs=None):
-    """overfit / resume test / train / extend precondition -> (ok, why): the newest re-time passed every rule, selected exactly
-    this (micro, grad_ckpt), was produced by the CURRENT evidence code, and its forecast still holds against the actual ledger"""
+def retime_gate(tj, micro, grad_ckpt, evidence=None):
+    """overfit / resume test / train precondition -> (ok, why): the newest re-time passed every rule, selected exactly this
+    (micro, grad_ckpt) and was produced by the CURRENT evidence code (evidence=None: not checked, e.g. an owner-waiver
+    continuation). No compute plan (owner, 29 Nov): no ledger, budget or forecast check."""
     sel = (tj or {}).get("selected_setting")
     rp = (tj or {}).get("retime_pass") or {}
     if not sel:
@@ -1178,24 +1082,10 @@ def retime_gate(tj, micro, grad_ckpt, evidence=None, used_h=None, done_kinds=(),
         return False, f"re-time rule failed: {rp.get('failing') or 'no retime_pass block (run scripts/wan_forecast.py)'}"
     if evidence is not None and (tj.get("evidence_sha") != evidence or (tj.get("forecast_final") or {}).get("evidence_sha") != evidence):
         return False, f"evidence code changed since the re-time ({tj.get('evidence_sha')} -> {evidence}): re-run MODE=timing"
-    if ledger_path is not None:  # Astra t2 item 11: the refresh reads THE timing's ledger, which must exist and hold both charges
-        fl = (tj.get("forecast_final") or {}).get("ledger_path")
-        if not fl or os.path.normpath(ledger_path) != os.path.normpath(fl):
-            return False, f"--ledger {ledger_path} is not the ledger the re-time was forecast on ({fl})"
-        if not os.path.exists(ledger_path):
-            return False, f"ledger {ledger_path} missing: spend unreadable (never zero)"
-        le = ledger_evidence(ledger_jobs if ledger_jobs is not None else Ledger.read(ledger_path), tj.get("job"))
-        if not le["ok"]:
-            return False, f"ledger does not hold both timing charges at refresh: {le}"
-    if used_h is not None:
-        ok, r = refresh_forecast(tj.get("forecast_final") or {}, used_h, done_kinds, start_step)
-        if not ok:
-            return False, (f"refreshed forecast against the actual ledger ({used_h:.2f} h used): {start_step} + {r.get('updates')} updates < "
-                           f"{r.get('need')}: report to the owner")
     return True, "ok"
 
 
-# ------------------------------------------------------------------------------------------------------------- budget
+# --------------------------------------------------------------------------------------------------------- rollout options
 # rollout option mirror (Astra S1d item 3): the EXACT option set of scripts/wan_rollout.py (tested against its source), so
 # argparse resolves abbreviations ("--window=1") the same way the rollout will; the panel parses its --rollout_args ONCE here
 ROLLOUT_FLAGS = {"unseal", "swap", "mp4", "mp4_keys", "allow_inert"}
@@ -1236,47 +1126,9 @@ def parse_rollout_extra(extra):
     return win, canon + ["--window_latents", str(win)]
 
 
-def train_reserve_h(fc, reserve_panels, window_latents=5, swap_at=50):
-    """Astra S1d / S1e item 4: the measured TOTAL panel cost of a COMPLETE donor plan (six valid assignments, shared-mode
-    references priced) computed for the SAME panel settings (rollout window size, swap position) the panel will use, times
-    reserve_panels; legacy / incomplete forecasts and forecasts for other settings are refused."""
-    if not isinstance(fc, dict):
-        raise SystemExit("no forecast_final in timing.json: run MODE=timing with the current code")
-    ps = fc.get("panel_settings") or {}
-    if ps.get("window_latents") != window_latents or ps.get("swap_at") != swap_at:
-        raise SystemExit(f"forecast priced the panel for {ps} but the panel uses window_latents={window_latents}, swap_at={swap_at}: "
-                         f"rerun scripts/wan_forecast.py with those settings")
-    if fc.get("rollout_window_latents") != window_latents:  # Astra S1g 4b: the RATES must have been measured at that width too
-        raise SystemExit(f"forecast rates measured at rollout window {fc.get('rollout_window_latents')}, panel uses {window_latents}: "
-                         f"rerun MODE=timing with PANEL_WIN={window_latents}")
-    plan = fc.get("donor_plan") or {}
-    if not fc.get("donor_plan_ok") or len(plan) != 6 or any(not v for v in plan.values()):
-        raise SystemExit(f"forecast donor plan incomplete ({len(plan)} receivers, ok={fc.get('donor_plan_ok')}): no valid reserve")
-    tot = fc.get("panel_h_total")
-    if not _num(tot) or tot <= 0:
-        raise SystemExit("forecast has no measured total panel cost (panel_h_total): legacy timing.json, rerun MODE=timing")
-    return float(tot) * reserve_panels
-
-
-def production_reserve_h(fc, reserve_panels, explicit_h=None, window_latents=5, swap_at=50):
-    """the reserve a production (train / extend) run keeps (Astra S1e item 4a): at least one measured panel, never below the
-    measured total; an explicit --reserve_hours may only RAISE it"""
-    if reserve_panels < 1:
-        raise SystemExit(f"--reserve_panels {reserve_panels} < 1: production keeps at least one measured panel in reserve")
-    measured = train_reserve_h(fc, reserve_panels, window_latents, swap_at)
-    if explicit_h is not None and explicit_h < measured:
-        raise SystemExit(f"--reserve_hours {explicit_h} is below the measured panel reserve {measured:.2f} h: refused")
-    return max(measured, explicit_h or 0.0)
-
-
-def panel_with_shared_h(panel_h, donors, roll_tick_s, roll_start_s):
-    """measured panel cost + one extra UNSWAPPED same-length hybrid rollout (2 seeds) per shared-mode receiver (Astra S1c item 4)"""
-    extra = sum(roll_start_s + 2 * int(v["n"]) * roll_tick_s for v in donors.values() if v and v.get("mode") == "shared")
-    return panel_h + extra / 3600
-
-
 class Ledger:
-    """S1 slice-hour ledger (Astra items 11 / S1b 10). ONE jsonl file of heartbeats {"job", "kind", "t0", "t"[, "note"]}.
+    """elapsed-time LOG (plain logging only: no compute plan, owner 29 Nov; nothing stops or refuses on it). ONE jsonl file of
+    heartbeats {"job", "kind", "t0", "t"[, "note"]}.
     Whole allocation: slurm/wan_teacher.sh and slurm/wan_panel.sh start ONE outer heartbeat for the entire allocation
     (python -m mrv.wan_plan beat ...; exports WAN_LEDGER_OUTER=1), so every process inside, including the timing scorer and
     the shell between steps, is charged exactly once; inner Ledger objects then only READ. A job's charge: finished (end

@@ -31,7 +31,11 @@ caps (typical > 1.0; worst > 1.68 left). Soft (shares on the single-sample price
 price assumes 93.5 GB). Price with BOTH samples (priced 03:19:43, informational; archived runs/forecast_bothrates_20261129T0319.json):
 best 0.43 / typical 1.10 / worst 1.79 slice-h -> still NO-GO (typical 1.10 > 1.0). Its "typical" is just the average of two rates a
 factor of two apart; nothing says which one 08:00 will look like, and the worst still uses 52.4 MB/s. The record set is frozen from
-now; the 07:30 re-price quotes both prices and confirms option B's margin.
+now; the 07:30 re-price quotes both prices and confirms option B's margin explicitly: time left at billing start must stay
+<= 8.0 - 5.8195 = 2.1805 h (now 2.0989 h, ~4.9 min spare). Exact 07:30 command (archived with its output):
+  .venv/bin/python scripts/wan_replay_forecast.py --rate_records runs/stage_rehearsal_3757644/p1.json
+    runs/stage_rehearsal_3758179/p1.json "runs/dryrun/work_*/stage_wan.json" --out runs/forecast_0730.json
+The five Wan-only stage samples (42.2-65.7 MB/s) are listed but kept apart, NOT priced (checked 04:40: same 0.428 / 1.099 / 1.786).
 
 Price-of-record rule (Fable 03:30): at 07:30 the price of record uses BOTH full-set samples (0.43 / 1.10 / 1.79). It changes no
 decision and no cap: caps rest on the worst / time-left line, which did not move. No further copy-rate sample can produce a GO under

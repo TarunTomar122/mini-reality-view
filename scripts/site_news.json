@@ -1,5 +1,10 @@
 [
  {
+  "when": "29 Nov, 16:50",
+  "text": "On the same 200-frame drive and 50-update student, switching off attention history reduces late image breakup on both seeds. Image distance to the reference falls by 0.220 and 0.195 in frames 150–169. Traffic placement still has errors.",
+  "img": "figs/wan_s2_ema50_attention_history.jpg"
+ },
+ {
   "when": "29 Nov, 16:40",
   "text": "After 50 distillation updates the student scores 0.050 and 0.000 car F1, compared with 0.086 and 0.000 after warm-up. This is one 200-frame drive and two seeds. The close left car is still missing, and both seeds show heavy image corruption late in the drive.",
   "img": "figs/wan_s2_ema50_scene0468.jpg"

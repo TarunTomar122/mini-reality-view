@@ -45,6 +45,9 @@ The **12,000-update preview** is mixed. The centreline looks clearer in one scen
 
 After **50 distillation updates**, the four-step student still misses the close left car at frame 50 on both seeds. At frame 155 both runs show heavy image corruption. On that drive, car F1 went from **0.086 to 0.050** on the first seed and stayed at **0.000** on the second. Road overlap fell on both seeds. This is an early check on one drive. [Warm-up and 50-update student side by side](docs/figs/wan_s2_ema50_scene0468.jpg)
 
+On that same 200-frame drive, **switching off attention history reduces late image breakup**. We replayed the same checkpoint, camera inputs and noise twice and decoded both full sequences the same way. Over frames 150–169, image distance to the reference (LPIPS) fell by **0.220 and 0.195** for the two seeds. The road and ego car remain recognizable at frame 155. Traffic placement still has errors. [Matched history-on and history-off frames](docs/figs/wan_s2_ema50_attention_history.jpg)
+
+
 
 
 

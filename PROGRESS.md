@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 16:50 UTC — removing attention history reduces late breakup in both seeds
+- Matched zero-history render 3758949 and drift score 3758952 completed. The same 50-update EMA and conditioning produced identical frame 0 on both seeds. Verified both render manifests, four referenced file hashes, position/tick and noise plans, resets, precision, base and decoder identity. Only the retained attention window differed (4 vs 0). Both arms decoded each generated segment in full.
+- On scene-0468, history-on minus history-off LPIPS to the reference over ticks 150–169 was +0.220 / +0.195. Early gap was +0.007 / −0.031. Lower LPIPS is better. Frame 155 with history off shows a recognizable road and ego car on both seeds. Real traffic still has placement errors. This isolates the accumulated effect of attention history on one drive, including downstream changes in decoder inputs.
+- Submitted 3758968 to score placement and ghosts on the full history-off replay. S1 at 13,500 and S2 at 70 completed distillation updates. Training continues toward the 250-update matched replay. The formal panel remains pending.
+
 ## 2026-11-29 16:30 UTC — council complete; attention-history control rendering
 - Astra recommended a zero-window comparison at the verified 50-update EMA, keeping absolute position, camera inputs, noise and full-segment decode. Keep the pinned teacher and the 250-update replay. Formal S2 cold scoring and selection still need the agreed full evaluation and independent review.
 - Implemented on s2-batched 99d40c5. CPU fixture passed first-frame equivalence, equal per-segment appends and zero retained attention planes. The signed scorer called through the RGB adapter gave exactly zero early and late LPIPS/F1 gaps on an identical-RGB control. The main checkout's scorer is unchanged.

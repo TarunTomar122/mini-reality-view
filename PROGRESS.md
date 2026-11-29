@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 12:43 UTC — S2 whole-drive evaluation code deployed, first real paired run pending
+- Integrated renderer 48f9030 into s2-batched (3aa3498 includes the separate-checkout cold-reference path). Cluster renderer SHA-256 matches the local commit. It starts the model and decoder cold and uses generated history across the drive. It pairs the teacher with the raw warm-end student and optionally the DMD EMA at identical ticks and seeds.
+- Builder CPU test: six synthetic arm/seed renders, 32 ticks each; first plane, tail, reset, eviction, key independence and future-input perturbation checked. Signed scorer 764dd3ec95db consumed byte-identical RGB with synthetic metric backends. Real GPU compatibility, memory, throughput and quality remain open.
+- First rehearsal: dev scene-0043, seeds 0 and 1, pinned S1@4k and raw S2@1000. Verified the cluster manifest lists its camera-guide, encoding and token files and local Wan snapshot. S2 last logged 520/1,000, S1 7,700; account had 16 queued/running jobs. No new Slurm submission. Next regular check should start the one-drive rehearsal when the numbered checkpoint and a job slot are available. See council/S2-rollout.md on s2-batched.
+
 ## 2026-11-29 12:30 UTC — hourly council review
 - S1 job 3758273 reached update 7,400. S2 job 3758612 logged RESUMED at 318 and warm step 470/1,000 at 12.17 s. The critic batching GPU speed remains unmeasured. Both training jobs continue.
 - Matched scene-0285 frames show a faint left-hand row already at 4k and a clearer row at 6k. The prominent right-hand row is missing at both. Corrected the earlier first-appearance claim in the site and notes. At 10k compare these ticks again, along with the missing near-left car in scene-0234.

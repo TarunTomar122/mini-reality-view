@@ -1,7 +1,12 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 15:30 UTC — hourly student placement review in progress
+- S1 reached 11,700; S2 completed 33 distillation updates. The last 20 complete distillation updates took a median 128.47 s. Native S1@10k comparison 3758843 is running.
+- Checked signed transition eligibility for the two-drive comparison and recorded exact pairing checks for the first numbered EMA. A matched cold render remains necessary for the late LPIPS gap.
+- Astra reviewing teacher choice and early checkpoint diagnostics. Neon remains quota-limited and Fable paused. Decisions requiring their independent review stay open.
+
 ## 2026-11-29 15:20 UTC — warm student finds some cars on one seed; native 4k teacher is weak
-- Both diagnostics completed. On scene-0468 (200 frames, 184 accepted, 40 placement ticks per seed), warm S2 car F1 was 0.086 / 0.000 vs signed A@20k 0.822 / 0.810. Road IoU was 0.378 / 0.337. Seed 0 matched 16/243 car transitions, seed 1 matched 0/243. At tick 50 both seeds miss the close left car. At tick 100 both frames show heavy corruption. The matched-cold drift comparison remains pending.
+- Both diagnostics completed. On scene-0468 (200 frames, 184 accepted, 40 placement ticks per seed), warm S2 car F1 was 0.086 / 0.000 vs signed A@20k 0.822 / 0.810. Road IoU was 0.378 / 0.337. Seed 0 had 16/243 matched ID transitions and 4/243 eligible W transitions. Seed 1 had none for either. At tick 50 both seeds miss the close left car. At tick 100 both frames show heavy corruption. The matched-cold drift comparison remains pending.
 - Pinned S1@4k on scene-0043, with native windowed UniPC and matched seeds: 4-step car F1 0.000 / 0.074, 30-step 0.040 / 0.052, against A@20k 0.271 / 0.281. The 30-step image draws traffic around the junction at tick 50, with the near car in the wrong place. Held the checkpoint, windows, ticks, and seeds fixed. One drive and both scores are low.
 - Verified all eight RGB file hashes against the scorer bindings. Warm-run RGB manifest and pairing matched; the native four- and 30-step renders used the same checkpoint and window plan. Published the same-tick comparison and scores.
 - Submitted 3758843 for native S1@10k, 30 steps, both drives and seeds. This checks the newer teacher's placement before considering any training changes. S1 at 11,400, S2 at 28 completed distillation updates at the 15:20 check. The next student comparison remains S2@1,250.

@@ -85,6 +85,6 @@ Option B instead (Astra's ruling only; the mode is NOT pinned until she has chec
 ## 6. Countersign
 Astra writes `council/astra-countersign-resume.md`, last line exactly `COUNTERSIGNED (resume adjudication): yes`; Neon pins its sha in FREEZE. Needed only for `--jobs 2` (the restart); job 1 starts on step 5.
 
-## 7. Production (branch resume-r2-production, 6c31c06)
-After step 5 only (the merge changes `scripts/wan_tests.py`, which voids the step-1 records): `git merge resume-r2-production`, re-run the CPU tests (`slurm/wan_cpu_tests.sh`), tell the owner the one plain line (resume-r2 (iv)), then
+## 7. Production (resume-r2-production is ALREADY merged into main: 93238a9, 28 Nov 23:4x; no merge step)
+After step 5 only: tell the owner the one plain line (resume-r2 (iv)), then
 `MICRO=1 GRAD_CKPT=0 slurm/wan_s1_submit.sh [--time <h:mm:ss>] --dry` -> check the lines (`S1_CAPS`, `S1_GUARD submit ok`, `S1_GUARD scope ok`) -> the same without --dry (one train job, --no-requeue, stage audit). `--jobs 2` only after step 6 AND a full (unscoped) resume PASS.

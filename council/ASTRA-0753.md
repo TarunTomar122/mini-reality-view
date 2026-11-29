@@ -35,14 +35,17 @@ now; the 07:30 re-price quotes both prices and confirms option B's margin explic
 <= 8.0 - 5.8195 = 2.1805 h (now 2.0989 h, ~4.9 min spare). Exact 07:30 command (archived with its output):
   .venv/bin/python scripts/wan_replay_forecast.py --rate_records runs/stage_rehearsal_3757644/p1.json
     runs/stage_rehearsal_3758179/p1.json "runs/dryrun/work_*/stage_wan.json" --out runs/forecast_0730.json
-The five Wan-only stage samples (42.2-65.7 MB/s) are listed but kept apart, NOT priced (checked 04:40: same 0.428 / 1.099 / 1.786).
+The five Wan-only stage samples (42.2-65.7 MB/s) are listed but kept apart, NOT priced (checked 04:32: same 0.428 / 1.099 / 1.786).
+Also at 07:30, informational only: the same command with --tests_min_s 849 (the fastest suite seen tonight, 3758127; the pinned default
+is 904 s), which gives ~2.1142 h left at billing start, minimum total 7.93, ~4.0 min spare under 8.0.
 
 Price-of-record rule (Fable 03:30): at 07:30 the price of record uses BOTH full-set samples (0.43 / 1.10 / 1.79). It changes no
 decision and no cap: caps rest on the worst / time-left line, which did not move. No further copy-rate sample can produce a GO under
 7.5 / 1.0 (the worst line can only rise; a typical GO needs a median rate >= 112.6 MB/s vs the fastest sample 111.5). For the replay
 cap, any value >= 1.31 passes on both prices; 1.10-1.30 would pass only on the favourable one.
 
-## Menu (A and C: Fable 23:30 prices; B: the tool's prices above; E: Fable 02:30)
+## Menu (A and C: Fable 23:30 prices, built on the 23:30 replay price 0.83 / 1.41 / 1.89, so they read dearer than B; the order does not
+## change. B: the tool's prices above. E: Fable 02:30)
 | Option | Gate cost (best / typ / worst slice-h) | Ledger after (typ / worst) | Train updates left (typ / worst) |
 |---|---|---|---|
 | A replay, then forks in a 2nd allocation (as signed) | 1.66 / 2.80 / 3.76 (23:30) | 8.62 / 9.58 | 16,700 / 15,500 |
@@ -51,8 +54,19 @@ cap, any value >= 1.31 passes on both prices; 1.10-1.30 would pass only on the f
 | D no raise | 0 | 5.82 | S1 stays stopped |
 | E stage the data before the bill | not buildable as drafted (below) | — | — |
 - B: needs (i) your signature that an exact replay unlocks production job 1 only (scoped line, --scope job1, you check it), and
-  (ii) caps S1_TOTAL_CAP_H 8.0 / REPLAY_CAP_H 1.9 (exact minimum 7.92 = 5.8195 + 2.0989; 8.0 / 1.9 drilled). Submittable at 08:00
-  with no code edit.
+  (ii) caps. Two drilled choices (same expected bill, ledger 6.92 typ / 7.61 worst; only the ceiling differs):
+    * 8.2 / 1.9 (Fable 04:30 recommends; drilled 01:38): the allowed time left at billing start (2.38 h) exceeds the job's whole
+      2:21 limit, so the replay can never refuse itself.
+    * 8.0 / 1.9 (drilled 03:33, record runs/caps_drill/drill80_20261129T033305.txt): exact minimum 7.92-7.93. The replay refuses
+      itself (unbilled) unless >= ~10.2 min pass between job start and the last check before billing, nearly all of it the test
+      suite (849-1,122 s tonight on 4 CPUs; never run on the replay's 8). A fast start could trip it.
+  Submittable at 08:00 with no code edit. Only the caps file and its pin line are needed before 08:00; the job-1 scope check, C7
+  and the S2 items can be done during the replay's ~2 h.
+  The caps file is three lines (format: council/S1-caps.example.md), e.g.
+      S1_TOTAL_CAP_H: 8.2
+      REPLAY_CAP_H: 1.9
+      SIGNED: Astra 2026-11-29 <time> UTC
+  then the builder adds `<sha256>  council/S1-caps.md` to council/FREEZE-s1.md (scripts/wan_pin.py council/S1-caps.md --block).
 - E (Fable 02:30): as drafted it saves nothing. The frozen trainer reuses staged files only if the receipt names its OWN job id
   (mrv/wan_stage.py:242), so a folder staged by a CPU job is copied again in full inside the bill. The replay script also refuses a
   folder that exists before it stages, and the sweep deletes folders of jobs not in the queue.

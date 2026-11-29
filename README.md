@@ -21,7 +21,7 @@ every frame on its own, with no memory, so cars can shift a little between frame
 | 4 | Real photos in, clean game-style chase view out (single-frame model "A") | **done: our best model** |
 | 5 | Smooth video with a one-frame memory on top of A | closed: smoother, but drift and car mistakes grew |
 | 6 | Live video by bolting small time layers onto the frozen image model | closed: see below |
-| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **teacher and causal student training; first whole-drive rehearsal rendered** |
+| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **training paused after whole-drive replays showed missing cars and unstable motion** |
 
 **Now (29 Nov):** we stopped trying to turn an image model into a video model and switched to **Wan 2.1 (1.3B)**, an
 open video model (Apache-2.0) that has already learned motion from millions of videos ([PLAN-video](council/PLAN-video.md)).

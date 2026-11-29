@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 17:13 UTC — owner paused cluster runs
+- The Wan teacher (3758273) and student (3758612) both exited cleanly after saving rolling checkpoints. The teacher saved update 14,086. The student saved update 1,081, after 1,000 warm-up and 81 distillation updates.
+- Cancelled the preview watcher (3758276) and queued cleanup follow-up (3758275). Verified no Mini Reality View jobs remain running or queued. Both scheduled checks are paused. Keep cluster runs paused until the owner explicitly restarts them.
+
 ## 2026-11-29 16:50 UTC — removing attention history reduces late breakup in both seeds
 - Matched zero-history render 3758949 and drift score 3758952 completed. The same 50-update EMA and conditioning produced identical frame 0 on both seeds. Verified both render manifests, four referenced file hashes, position/tick and noise plans, resets, precision, base and decoder identity. Only the retained attention window differed (4 vs 0). Both arms decoded each generated segment in full.
 - On scene-0468, history-on minus history-off LPIPS to the reference over ticks 150–169 was +0.220 / +0.195. Early gap was +0.007 / −0.031. Lower LPIPS is better. Frame 155 with history off shows a recognizable road and ego car on both seeds. Real traffic still has placement errors. This isolates the accumulated effect of attention history on one drive, including downstream changes in decoder inputs.

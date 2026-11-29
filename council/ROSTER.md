@@ -14,3 +14,6 @@ Rules
 - Code: Astra signs code changes against the AGREED file before training; Neon may spot-check.
 - All seats are read-only: no code edits, no cluster jobs, no commits. Builder acts on agreed points and logs them in PROGRESS.md.
 - Three model families (OpenAI, Anthropic, Google) so one family's blind spots are less likely to pass unnoticed.
+
+## Update 29 Nov ~10:50 (owner)
+Fable is paused (Claude usage). Reviews use Astra only, light and advisory; no Claude guard stand-ins. Neon is out of quota until ~4-5 Dec.

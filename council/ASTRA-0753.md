@@ -1,4 +1,4 @@
-# For Astra at ~07:53, 29 Nov: S1 resume gate — what is ready and what you decide (revised 2026-11-29 03:33 UTC after the guard's 03:30 read; re-priced again at ~07:30)
+# For Astra at ~07:53, 29 Nov: S1 resume gate — what is ready and what you decide (revised 2026-11-29 05:36 UTC after the 05:30 reviews; re-priced again at ~07:30)
 S1 (Wan2.1-T2V-1.3B teacher) last trained 28 Nov 15:45 and has been blocked since then on the resume gate: the frozen trainer refuses
 production without a resume PASS line. S1 ledger 5.8195 of 7.5 slice-h; S2 ledger 0.3494 (the 3g rehearsal, charged).
 Nothing has been billed since 18:13. Neon is out of quota (~5.8 days); a guard stand-in (claude-opus-5-5) verified tonight.
@@ -16,10 +16,12 @@ Nothing has been billed since 18:13. Neon is out of quota (~5.8 days); a guard s
 - Caps come from ONE file, council/S1-caps.md. It is honoured only if its sha is pinned on an exact line in council/FREEZE-s1.md: the
   "SIGNED: Astra" line is plain text, and the pin line is what gives it authority. Absent = 7.5 total / 1.0 replay / 24 train budget.
   A bad file is refused, never defaulted.
-  Drill at exactly 8.0 / 1.9 (re-run 03:33 with its output kept: runs/caps_drill/drill80_20261129T033305.txt; temp files incl. a
-  temp --out): caps ok; replay forecast GO; budget stop ok with the forecast's own 2.0989 h left at billing start; submit --time
-  12:00:00 ok; every guard rc 0. An earlier drill at 8.2 also passed; edited after the pin -> refused. The drill pinned a temp path:
-  the real pin line must name council/S1-caps.md exactly.
+  Drills (temp files incl. a temp --out; outputs kept; on the pinned code):
+  * 8.2 / 1.9 (recommended, Fable 04:30): runs/caps_drill/drill82_20261129T053546.txt — caps ok; replay forecast GO; budget stop ok
+    with the job's WHOLE 2:21:00 limit left at billing start (2.35 <= 2.3805 h), so the replay cannot refuse itself; submit --time
+    12:00:00 ok; every guard rc 0.
+  * 8.0 / 1.9: runs/caps_drill/drill80_20261129T033305.txt — same results, budget stop at the forecast's 2.0989 h left (~4-5 min spare).
+  Edited after the pin -> refused (01:38 drill). The drills pinned a temp path: the real pin line must name council/S1-caps.md exactly.
 - Budget stops are mechanical: each billed S1 job refuses unbilled if its time LEFT at billing start exceeds cap - ledger.
   Not done: the replay cap is a forecast rule; the hard stop inside the job is its --time. The replay forecast still times start-ups
   by the trainer's clock (the fork forecast uses the leg marker).

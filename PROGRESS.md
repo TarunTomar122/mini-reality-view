@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 10:31 UTC — Stage-1 preview at update 4,000 (watcher, 2x2 grid) published; S2 staging; hourly council skipped (nothing to decide)
+- s1prev-u4000 3758412 (2080 Ti, 17 min; 1024x578). Looked at the frames: cars sharper than at 2,000; scene-0396 now has cars on both sides like the key; scene-0234 still an invented row of cars on the right (the near-left car missing); scene-0285 barriers not drawn. Previews only — no verdict. Published (single grid frames, normal aspect: docs/figs/wan_s1_preview_u4000.jpg / _b.jpg; video + gif) and sent to the owner thread.
+- wan-s2 3758407: started 10:18 on saxa, staging 93.5 GB to /disk/scratch (815.8 GB free). wan-s1 3758273 ~update 4,700, healthy.
+- Hourly council 10:30 skipped: no decision pending (the 09:30 Astra advice was acted on); reviews are advisory only.
+
 ## 2026-11-29 10:20 UTC — S2 STARTED alongside S1 (wan-s2 3758407 from S1 ckpt_4000); update-4,000 preview rendering
 - s2-wait4k 3758368 copied S1 ckpt_4000 and submitted wan-s2 3758407 at 09:58:06 (~/mini-reality-view-s2, OUT=runs/wan_s2, launcher defaults: warm start B 1,000 updates, batch 16, DMD 3,000, critic 5:1, guidance 1.0); it started on a free h200_3g slice and is staging its data.
 - Preview watcher: u4000 copied (sha16 a2e229089429fb6f, verified) and rendering (s1prev-u4000 3758412, 2x2 grid with the guide column).

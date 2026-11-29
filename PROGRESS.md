@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 14:20 UTC — S1 saved 10k; first real S2 whole-drive comparison running
+- S1 job 3758273 wrote ckpt_10000.pt (loss 0.09518 at that update). Preview watcher 3758276 is active on its ten-minute interval. At the check it had not yet logged a 10k render submission.
+- S2 job 3758612 finished 1,000 warm updates and wrote ckpt_1000.pt. Submitted s2-warm-rehearse 3758798 and verified RUNNING on a 2080 Ti. It renders the pinned S1@4k and raw S2@1k on scene-0043 with seeds 0/1, then scores both through the signed RGB route. Real GPU outputs and scores are pending.
+- Next: verify matching ticks, resets and segment noise, 96 accepted and 22 placement ticks per seed; inspect the frames and check production distillation timing once complete cycles have been logged.
+
 ## 2026-11-29 13:49 UTC — training check
 - S1 job 3758273 reached 9,300 (2.49 s/update). The preview watcher is running; the latest rendered preview is 6k and the next is scheduled at 10k.
 - S2 job 3758612 reached 850/1,000 warm updates (12.17 s/update). Only its rolling checkpoint exists so far. The one-drive comparison will use the numbered 1,000 checkpoint once saved.

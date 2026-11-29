@@ -1,5 +1,11 @@
 [
  {
+  "when": "29 Nov, 09:20",
+  "text": "Training step 2,000 preview, now with a 4th column: what the model is actually given (the camera pixels projected into the drone view; black = nothing seen there). Roads and road markings are cleaner than at step 1,000. Other cars are still not reliably in place: on one drive the model draws the parked cars the cameras saw, on another it invents a row of cars on the wrong side. The input itself puts cars on the correct side, so this is the model still learning, not a wiring bug. A look, not a verdict; next preview at step 4,000.",
+  "img": "figs/wan_s1_preview_u2000.jpg",
+  "video": "videos/wan_s1_preview_u2000.mp4"
+ },
+ {
   "when": "29 Nov, 08:19",
   "text": "The full training run of the video model is going (job 3758273). First preview at training step 1,000, on three test drives it has never seen: real cameras | answer drawing | model. Already a drone-style chase view with the red car and the road, but other cars are still smeared blobs and not yet in the right places. Very early: a look, not a verdict. Next preview at step 4,000.",
   "img": "figs/wan_s1_preview_u1000.jpg",

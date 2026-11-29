@@ -121,7 +121,7 @@ def prepare_drive(vae, meta, guide, src_lr, tok, tt, dev):
 
 
 @torch.no_grad()
-def render_drive(model, vae, sc, meta, parts, seed, spec, dtype, dev):
+def render_drive(model, vae, sc, meta, parts, seed, spec, dtype, dev, *, window=WK.WINDOW):
     ticks = meta["ticks"]
     rgb = torch.zeros(len(ticks), 3, 256, 512, dtype=torch.uint8)
     restart = meta["hard"].bool().clone()
@@ -132,7 +132,8 @@ def render_drive(model, vae, sc, meta, parts, seed, spec, dtype, dev):
         noise = zlib.crc32(f"{sc}|{seed}|{first}|0".encode())
         inp = (extra.to(dev), tok.to(dev) if tok is not None else None,
                ray.to(dev, torch.float32) if ray is not None else None, torch.ones(1, dtype=torch.bool, device=dev))
-        generated, appends, max_cache = causal_rollout(model, inp, spec["substeps"], spec["t_commit"], noise, dtype, dev, dev)
+        generated, appends, max_cache = causal_rollout(
+            model, inp, spec["substeps"], spec["t_commit"], noise, dtype, dev, dev, window=window)
         # Wan's VAE starts a fresh causal decoder cache on each call. Its entire input is generated.
         video = WC.wan_decode(vae, generated)[0]
         if (video.shape != (3, 4 * len(spans) - 3, 256, 512) or not torch.isfinite(generated).all()
@@ -152,6 +153,7 @@ def main(argv=None):
     p.add_argument("--teacher", required=True, help="S2 trainer's pinned s1_teacher.pt")
     p.add_argument("--warm", required=True, help="numbered checkpoint at the exact warm-end update")
     p.add_argument("--ema", help="numbered DMD checkpoint with EMA weights")
+    p.add_argument("--ema_cold_only", action="store_true", help="render just EMA with zero retained attention planes")
     p.add_argument("--out", required=True, help="new folder for arm directories and the RGB manifest")
     p.add_argument("--manifest", default="data/wan_manifest_v1.json")
     p.add_argument("--manifest_sha", required=True, help="full SHA-256 of the verified training input manifest")
@@ -163,6 +165,8 @@ def main(argv=None):
     p.add_argument("--tokens", default="data/wan_tok_v1")
     p.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     a = p.parse_args(argv)
+    if a.ema_cold_only and not a.ema:
+        p.error("--ema_cold_only requires --ema")
     seeds = [int(s) for s in a.seeds.split(",")]
     if len(set(seeds)) != len(seeds) or min(seeds) < 0:
         p.error("--seeds needs distinct nonnegative integers")
@@ -182,6 +186,10 @@ def main(argv=None):
         p.error("input manifest version or split-list digest differs")
     WP.check_split_membership(drives, manifest["split"], allowed=("dev",))
     arms, cfg, spec, pins = load_checkpoints(a)
+    teacher_sha = arms["teacher"][1]["ckpt_sha256"]
+    if a.ema_cold_only:
+        arms = {"ema_cold": arms["ema"]}
+    window = 0 if a.ema_cold_only else WK.WINDOW
     wan = manifest["wan"]
     wan_dir = wan["dir"]
     if wan["id"] != cfg["wan"] or set(WS.wan_files(wan_dir)) != set(wan["files"]):
@@ -210,8 +218,8 @@ def main(argv=None):
     if WC.vae_sha(vae) != pins["vae_sha"]:
         raise SystemExit("Wan VAE differs from the teacher's vae_sha")
     settings = {"split": "dev", "inputs_manifest_sha": a.manifest_sha, "substeps": spec["substeps"], "t_commit": spec["t_commit"],
-                "cache_planes": WK.WINDOW, "base_sha": pins["base_sha"], "loaded_base_sha": loaded_base_sha, "vae_sha": pins["vae_sha"], "amp": str(dtype),
-                "teacher_sha256": arms["teacher"][1]["ckpt_sha256"],
+                "cache_planes": window, "base_sha": pins["base_sha"], "loaded_base_sha": loaded_base_sha, "vae_sha": pins["vae_sha"], "amp": str(dtype),
+                "teacher_sha256": teacher_sha,
                 "roll_code": WC.code_sha(__file__, str(Path(__file__).with_name("wan_s2_preview.py")),
                                         "mrv/wan_cond.py", "mrv/wan_causal.py", "mrv/wan_dmd.py", "mrv/wan_plan.py")}
     entries = {}
@@ -222,7 +230,7 @@ def main(argv=None):
         for arm, (weights, ident) in arms.items():
             model.load_trainable(weights)
             for seed in seeds:
-                rec = render_drive(model, vae, sc, meta, parts, seed, spec, dtype, dev)
+                rec = render_drive(model, vae, sc, meta, parts, seed, spec, dtype, dev, window=window)
                 path = dirs[arm] / f"{sc}_s{seed}.pt"
                 torch.save({**rec, **settings, **ident, "arm": arm, "method": f"wan_s2_causal_{arm}"}, path)
                 entries[os.path.normpath(path)] = {**ident, "arm": arm, "seed": seed, "ticks": len(rec["ticks"]),

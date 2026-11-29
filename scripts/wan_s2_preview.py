@@ -78,13 +78,13 @@ def run_inputs(C, T, si, j0, n_planes, tok_ticks, use_tok, dev):
     return (ex.to(dev), tok, ray, torch.ones(1, dtype=torch.bool, device=dev)), spans
 
 
-def causal_rollout(model, inp, substeps, t_commit, seed, amp, ac, dev):
+def causal_rollout(model, inp, substeps, t_commit, seed, amp, ac, dev, *, window=None):
     """one continuous own-history rollout of every plane in inp (mrv.wan_dmd.rollout, all substeps, no gradient)"""
     import torch
     from mrv import wan_causal as WK, wan_dmd as DMD
     n = inp[0].shape[2]
     spec = DMD.Spec(substeps, t_commit, stop_at_exit=False, shared_exit=True, lead_in=0, planes=n, amp=amp, autocast_device=ac)
-    cw = WK.CausalWan(model)
+    cw = WK.CausalWan(model, window=WK.WINDOW if window is None else window)
     try:
         with torch.no_grad():
             z = DMD.rollout(cw, inp, spec, torch.Generator().manual_seed(seed), random.Random(seed), False, dev)

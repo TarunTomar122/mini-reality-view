@@ -11,6 +11,8 @@ Extensions (Astra item 9):
       real SD VAE, exactly as the scorer's to_img does (fp32 decode, clamp, ((x + 1) * 127.5).round().byte()), registered in the
       same index table and written as pseudo-rollouts; the scorer then gets those folders, so swaps (lag vs the donor's cold
       reference) and drift can be scored without the stand-in misreading a real latent.
+  --cold DIR --cold_rgb_manifest FILE : compare to a matched Wan RGB zero-history reference. Both arms must
+      match their respective render manifests and share checkpoint, conditioning, precision, ticks and noise.
   --from_lat DIR : score SD-latent rollouts through this RGB path (A@20k replay: with --parity_ref <signed metrics json> every
       per-run field must equal the signed result; exit 1 otherwise).
   --as_receiver  : strip the swap (swap_from = -1, src_ticks = ticks): a swapped render scored against the RECEIVER's keys.
@@ -38,6 +40,7 @@ import torch, diffusers
 p = argparse.ArgumentParser()
 p.add_argument("--rgb", default=""); p.add_argument("--from_lat", default=""); p.add_argument("--out", required=True)
 p.add_argument("--lag_ref", default=""); p.add_argument("--cold", default="")
+p.add_argument("--cold_rgb_manifest", help="bind a matched Wan zero-history RGB reference passed as --cold")
 p.add_argument("--as_receiver", action="store_true"); p.add_argument("--post_swap_only", action="store_true")
 p.add_argument("--parity_ref", default=""); p.add_argument("--tag", default="")
 p.add_argument("--keys", default="data/sim/keys_tpv10", help="key folder (post-swap common-frame selection only)")
@@ -46,6 +49,8 @@ p.add_argument("--rgb_manifest", default="", help="sha manifest of the RGB writt
 a = p.parse_args()
 if bool(a.rgb) == bool(a.from_lat):
     raise SystemExit("give exactly one of --rgb / --from_lat")
+if a.cold_rgb_manifest and (not a.rgb or not a.rgb_manifest or not a.cold or a.post_swap_only or a.as_receiver):
+    p.error("--cold_rgb_manifest requires --rgb, --rgb_manifest and --cold for unmodified RGB rollouts")
 SRC = (a.rgb or a.from_lat).rstrip("/")
 tag = a.tag or ("recv" if a.as_receiver else "") + ("post" if a.post_swap_only else "") or "main"
 ROOT = f"{SRC}_roll_{tag}_{os.getpid()}_{int(time.time())}"
@@ -114,12 +119,51 @@ def _consume(path):
     return torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False), sha
 
 
+COLD_MAN_SHA = None
+COLD_RUNS = None
+COLD_INPUTS = {}
+if a.cold_rgb_manifest:
+    raw = open(a.cold_rgb_manifest, "rb").read()
+    COLD_MAN_SHA = hashlib.sha256(raw).hexdigest()
+    COLD_RUNS = json.loads(raw)["runs"]
+    cold_rgb_roll = f"{ROOT}/cold"
+    os.makedirs(cold_rgb_roll)
+
+PAIR_FIELDS = ("snapshot_step", "seed", "ckpt_sha256", "weights_sha16", "inputs_manifest_sha",
+               "amp", "loaded_base_sha", "vae_sha", "substeps", "t_commit", "teacher_sha256")
+PAIR_SEGMENT_FIELDS = ("ticks", "plane_ticks", "noise_seed", "cache_appends_per_layer")
+
+
+def register_matched_cold(path, primary):
+    name = os.path.basename(path)
+    cold_path = os.path.join(a.cold, name)
+    cold, digest = _consume(cold_path)
+    if (COLD_RUNS.get(os.path.normpath(cold_path)) or {}).get("sha256") != digest:
+        raise SystemExit(f"{cold_path}: does not match the cold RGB manifest")
+    same_fields = all(key in primary and key in cold and primary[key] == cold[key] for key in PAIR_FIELDS)
+    same_ticks = all(key in primary and key in cold and torch.equal(primary[key], cold[key]) for key in PER_TICK)
+    a_segments, b_segments = primary.get("segments", []), cold.get("segments", [])
+    same_segments = bool(a_segments) and len(a_segments) == len(b_segments) and all(
+        all(x[key] == y[key] for key in PAIR_SEGMENT_FIELDS) and y["max_cached_planes"] == 0
+        for x, y in zip(a_segments, b_segments)
+    )
+    if (primary.get("cache_planes"), cold.get("cache_planes")) != (4, 0) or not (
+            same_fields and same_ticks and same_segments):
+        raise SystemExit(f"{name}: cold RGB reference differs in more than retained attention history")
+    if "rgb" not in primary or "rgb" not in cold or primary["rgb"].shape != cold["rgb"].shape:
+        raise SystemExit(f"{name}: missing or misaligned paired RGB")
+    register(cold, cold.pop("rgb"), os.path.join(cold_rgb_roll, name))
+    COLD_INPUTS[name] = digest
+
+
 NTICKS = 0
 for f in FILES:
     R, _fsha = _consume(f); b = os.path.basename(f)[:-3]; sc, seed = b.rsplit("_s", 1)
     INPUTS[os.path.basename(f)] = _fsha
     if RUNS_M is not None and (RUNS_M.get(os.path.normpath(f)) or {}).get("sha256") != _fsha:
         raise SystemExit(f"RGB file {f} differs from the slice's sha manifest {a.rgb_manifest} (or is not in it)")
+    if COLD_RUNS is not None:
+        register_matched_cold(f, R)
     NTICKS += len(R["ticks"])
     rgb = R.pop("rgb") if "rgb" in R else decode_like_scorer(R["lat"])
     sf = int(R.get("swap_from", -1))
@@ -167,7 +211,10 @@ REF_IN = {}
 argv = ["scripts/temporal_metrics.py", "--roll", roll, "--out", a.out]
 if a.lag_ref:
     argv += ["--lag_ref", ref_dir(a.lag_ref, "lag_ref")]
-if a.cold:
+if COLD_RUNS is not None:
+    argv += ["--cold", cold_rgb_roll]
+    REF_IN["cold"] = COLD_INPUTS
+elif a.cold:
     argv += ["--cold", ref_dir(a.cold, "cold")]
 
 
@@ -208,6 +255,8 @@ OUTJ["binding"] = {"device": DEVICE, "score_rgb": CODE["score_rgb"], "temporal_m
                    "wan_score": CODE["wan_score"], "weights": W_BEFORE,
                    "parity_ref_sha": hashlib.sha256(PREF_RAW).hexdigest() if PREF_RAW is not None else None,
                    "lag_ref_inputs": REF_IN.get("lag_ref"), "cold_inputs": REF_IN.get("cold")}
+if COLD_MAN_SHA is not None:
+    OUTJ["binding"]["cold_rgb_manifest_sha"] = COLD_MAN_SHA
 json.dump(OUTJ, open(a.out + ".tmp", "w")); os.replace(a.out + ".tmp", a.out)
 
 if a.parity_ref:  # A@20k replay: every per-run field equal to the signed metrics

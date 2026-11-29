@@ -82,7 +82,7 @@ def fixtures(root, model, vae):
     return args, sc, drive_list, meta, camera, R.WC.src_lowres(src), tok, spec, w
 
 
-def downstream(out, root, sc, original):
+def downstream(out, root, sc, original, *, cold_pair=False):
     """Execute the real RGB adapter and signed scorer scripts with CPU doubles for metric models."""
     import diffusers
     import huggingface_hub
@@ -111,7 +111,11 @@ def downstream(out, root, sc, original):
 
     lpips = ModuleType("lpips")
     lpips.__spec__ = importlib.machinery.ModuleSpec("lpips", loader=None)
-    lpips.LPIPS = lambda **_: MetricModel()
+    class PixelDistance(torch.nn.Module):
+        def forward(self, a, b):
+            return (a - b).square().mean()
+
+    lpips.LPIPS = lambda **_: PixelDistance()
     real_to, real_tensor = torch.Tensor.to, torch.tensor
 
     def on_cpu(tensor, *args, **kwargs):
@@ -122,8 +126,34 @@ def downstream(out, root, sc, original):
             kwargs["device"] = "cpu"
         return real_tensor(*args, **kwargs)
 
-    argv = ["scripts/score_rgb.py", "--rgb", str(out / "teacher"), "--rgb_manifest", str(out / "rgb_manifest.json"),
-            "--out", str(root / "metrics.json")]
+    metrics_path = root / ("cold_metrics.json" if cold_pair else "metrics.json")
+    if cold_pair:
+        out = root / "same-rgb"
+        ticks = torch.arange(170)
+        flags = torch.zeros(170, dtype=torch.bool)
+        restart = flags.clone()
+        restart[0] = True
+        record = {**original, "ticks": ticks, "src_ticks": ticks, "ok": ~flags, "hard": flags,
+                  "restart": restart, "rgb": original["rgb"][:1].repeat(170, 1, 1, 1)}
+        frames = torch.cat((ticks[:1].repeat(3), ticks, ticks[-1:].repeat(3)))
+        record["segments"] = [{"ticks": ticks.tolist(), "plane_ticks": frames.reshape(-1, 4).tolist(),
+                               "noise_seed": 7, "cache_appends_per_layer": [44, 44]}]
+        for name, window in (("ema", 4), ("ema_cold", 0)):
+            folder = out / name
+            folder.mkdir(parents=True)
+            path = folder / f"{sc}_s0.pt"
+            seg = {**record["segments"][0], "max_cached_planes": window}
+            torch.save({**record, "cache_planes": window, "segments": [seg]}, path)
+            write_json(folder / "manifest.json", {"runs": {str(path): {"sha256": R.WC.file_sha(path)}}})
+        key_root = Path(f"data/sim/keys_tpv10/{sc}")
+        for tick in (5, 150):
+            (key_root / f"t{tick:04d}.jpg").write_bytes((key_root / "t0000.jpg").read_bytes())
+        argv = ["scripts/score_rgb.py", "--rgb", str(out / "ema"), "--rgb_manifest", str(out / "ema/manifest.json"),
+                "--cold", str(out / "ema_cold"), "--cold_rgb_manifest", str(out / "ema_cold/manifest.json"),
+                "--out", str(metrics_path)]
+    else:
+        argv = ["scripts/score_rgb.py", "--rgb", str(out / "teacher"), "--rgb_manifest", str(out / "rgb_manifest.json"),
+                "--out", str(metrics_path)]
     with (patch.object(sys, "argv", argv), patch.dict(sys.modules, {"lpips": lpips}),
           patch.object(torch.Tensor, "to", on_cpu), patch.object(torch, "tensor", tensor_cpu),
           patch.object(torch.cuda, "get_device_name", return_value="CPU fixture"),
@@ -134,7 +164,13 @@ def downstream(out, root, sc, original):
           patch.object(optical_flow, "raft_small", return_value=MetricModel()),
           patch.object(diffusers.AutoencoderKL, "from_pretrained")):
         runpy.run_path("scripts/score_rgb.py", run_name="__main__")
-    scores = json.loads((root / "metrics.json").read_text())
+    scores = json.loads(metrics_path.read_text())
+    if cold_pair:
+        sc0 = scores["drives"][f"{sc}_s0"]
+        assert sc0["contiguous_170"] and sc0["early_lpips_gap"] == sc0["late_lpips_gap"] == 0.0
+        assert scores["binding"]["cold_rgb_manifest_sha"] == R.WC.file_sha(out / "ema_cold/manifest.json")
+        print("ok: signed scorer with matched Wan RGB gives zero early and late gap for identical images")
+        return
     for seed in (0, 1):
         rec = scores["drives"][f"{sc}_s{seed}"]
         assert (rec["ticks"], rec["accepted"], rec["placement_ticks"], rec["road_iou"]) == (32, 1, [0], 1.0)
@@ -177,6 +213,19 @@ def check(root):
         assert seg["cache_appends_per_layer"] == [8, 8] and seg["max_cached_planes"] == 4
         assert [s["noise_seed"] for s in original["segments"]] == [zlib.crc32(f"{sc}|0|{t}|0".encode()) for t in (0, 27, 33)]
         print("ok: paired weights, seeds, full ticks, first/tail plane, soft reject, hard break, gap and cache eviction")
+
+        cold_out = root / "cold"
+        R.main(args + ["--out", str(cold_out), "--ema_cold_only", "--seeds", "0"])
+        cold = torch.load(cold_out / "ema_cold" / f"{sc}_s0.pt", weights_only=True)
+        ema = records["ema"][0]
+        assert cold["cache_planes"] == 0 and cold["ckpt_sha256"] == ema["ckpt_sha256"]
+        assert all(torch.equal(cold[k], ema[k]) for k in ("ticks", "ok", "hard", "restart"))
+        for left, zero in zip(ema["segments"], cold["segments"], strict=True):
+            assert {**left, "max_cached_planes": 0} == zero
+        first_frames = ema["restart"] & ~ema["hard"]
+        assert torch.equal(cold["rgb"][first_frames], ema["rgb"][first_frames])
+        assert not torch.equal(cold["rgb"][~first_frames], ema["rgb"][~first_frames])
+        print("ok: zero-window EMA preserves segment alignment and first frame, with zero retained attention planes")
 
         key.parent.mkdir(parents=True)
         Image.new("RGB", (512, 288), (100, 130, 70)).save(key)
@@ -232,6 +281,7 @@ def check(root):
     assert not torch.equal(change[27:30], gap[27:30]) and torch.equal(change[30:], gap[30:])
     print("ok: camera perturbation before the tick gap clears at the gap")
     downstream(out, root, sc, original)
+    downstream(out, root, sc, records["ema"][0], cold_pair=True)
 
 
 if __name__ == "__main__":

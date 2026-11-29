@@ -39,6 +39,21 @@ The signed A@20k record has 109 ticks for scene-0043, 96 accepted per seed, and 
 
 For the existing six-dev-drive by two-seed read at the agreed exposure point, omit `--drive_list` and select the designated EMA milestone. Use the signed A@20k comparison and the existing A4 bars. Confirm the matched-cold input for the Wan A4 read before reporting a late-gap result. Decision and final drives are closed.
 
+## Attention-history control
+
+Use the same EMA checkpoint and renderer inputs as the ordinary four-plane result. Repeat the render command with `--ema_cold_only` and a fresh output path. This writes just the EMA arm with zero retained attention planes. Each clean commit advances the plane position. Each arm decodes a full generated segment with the same reset policy. The result measures the accumulated RGB effect of changing attention history.
+
+Set `WARM_HISTORY` to the ordinary render directory and `COLD_HISTORY` to the zero-window render directory.
+
+```bash
+.venv/bin/python scripts/score_rgb.py \
+  --rgb "$WARM_HISTORY/ema" --rgb_manifest "$WARM_HISTORY/rgb_manifest.json" \
+  --cold "$COLD_HISTORY/ema_cold" --cold_rgb_manifest "$COLD_HISTORY/rgb_manifest.json" \
+  --out "$COLD_HISTORY/ema_drift_metrics.json"
+```
+
+The scorer binds both RGB sources and checks that their checkpoint, condition manifest, precision, sampler, ticks, resets and noise match. The 200-tick scene-0468 is eligible for the late window on both seeds. This optical result is diagnostic. The full evaluation still needs the approved exposure, all dev drives and scorer parity for the current adapter.
+
 ## Local verification and outstanding checks
 
 `python scripts/wan_s2_rollout_test.py` uses tiny random-weight Wan transformer and VAE classes and synthetic camera records through the renderer CLI entry point. It checks first-plane alignment, tail padding, both seeds, hard and gap resets, soft rejects, cache eviction, answer-key independence and future-camera perturbation after eviction. It also runs the actual `score_rgb.py` and signed `temporal_metrics.py` reader on CPU with synthetic metric backends to check file binding, tick placement and byte-exact RGB handoff.

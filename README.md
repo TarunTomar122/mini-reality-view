@@ -43,6 +43,9 @@ With the same 30-step sampler on the first drive, the 10,000-update teacher impr
 
 The **12,000-update preview** is mixed. The centreline looks clearer in one scene. The right construction barriers disappear in another, and the close left car at the junction is still missing. [Matched preview frames](docs/figs/wan_s1_10k_12k.jpg) · [Watch the 12k preview](docs/videos/wan_s1_preview_u12000.mp4)
 
+After **50 distillation updates**, the four-step student still misses the close left car at frame 50 on both seeds. At frame 155 both runs show heavy image corruption. On that drive, car F1 went from **0.086 to 0.050** on the first seed and stayed at **0.000** on the second. Road overlap fell on both seeds. This is an early check on one drive. [Warm-up and 50-update student side by side](docs/figs/wan_s2_ema50_scene0468.jpg)
+
+
 
 
 

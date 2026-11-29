@@ -24,9 +24,10 @@ check); the nonzero student-gradient check is read at cycle 1 (after 5 critic Ad
 Writes --out (JSON: every check, losses, data provenance with the file hashes, code sha256 of every file involved) and prints ONE
 line "CPU_CYCLE PASS" or "CPU_CYCLE FAIL <failed checks>"; exit 0 / 1 (2 = could not run).
   python scripts/wan_s2_cpu_cycle.py --data standin --out /tmp/s2cycle.json                    # local logic test
+  python scripts/wan_s2_cpu_cycle.py --smoke --out /tmp/s2smoke.json                           # S2 TRAINER smoke (smoke())
   sbatch --cpus-per-task=4 --mem=24G -J wan-s2cpu -o logs2/%x-%j.out slurm/wan_s2_cpu_cycle.sh   # real data, cluster CPU job
 """
-import argparse, hashlib, json, os, platform, random, sys, tempfile, time
+import argparse, hashlib, json, math, os, platform, random, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 
@@ -168,6 +169,176 @@ def run_layout(layout, student, pool, spec, a, WK, DMD, log):
     return rec
 
 
+# ------------------------------------------------------------------------------------------------ --smoke: the S2 TRAINER on CPU
+def _same(x, y):
+    """bitwise equality of nested checkpoint parts (tensors by dtype + bytes, dicts / lists recursively)"""
+    if torch.is_tensor(x) or torch.is_tensor(y):
+        return torch.is_tensor(x) and torch.is_tensor(y) and x.dtype == y.dtype and x.shape == y.shape and torch.equal(x, y)
+    if isinstance(x, dict) and isinstance(y, dict):
+        return set(x) == set(y) and all(_same(x[k], y[k]) for k in x)
+    if isinstance(x, (list, tuple)) and isinstance(y, (list, tuple)):
+        return len(x) == len(y) and all(_same(u, v) for u, v in zip(x, y))
+    return x == y
+
+
+SMOKE_PARTS = ("student", "ema", "critic", "opt_warm", "opt_student", "opt_critic", "step", "ema_updates")
+
+
+def smoke(a):
+    """scripts/train_wan_s2.py end to end on CPU (tiny same-class Wan, stand-in data in the real file format, read through the
+    trainer's own hashed loader): 3 warm-start updates + 3 DMD updates (lead-in from DMD update 1, critic 5:1, EMA), then
+      (1) a straight run A; (1b) the same run on the staged data path (hash-on-copy stage folder) ends bit-identical to A;
+      (2) the same run stopped by SIGUSR1 after update 4 (DMD phase) -> its ckpt.pt equals A's ckpt_4.pt part by part, and the
+          --resume continuation ends bit-identical to A in student / EMA / critic / all optimizers / step;
+      (3) the same in phase 1 (stop after update 2, resume);
+      (4) negative controls: the step-4 checkpoint with ONE part perturbed (student, EMA, critic, student / critic optimizer,
+          step; the warm optimizer on the step-2 file) resumes to a final state that differs from A -> the comparison in (2)
+          really depends on every restored part;
+      (5) NaN injected in update 5 (DMD) and in update 2 (warm start): exit 5, WAN_S2_NONFINITE, no checkpoint written for that
+          update (ckpt.pt stays at the last good update);
+      (6) roles: after phase 1 the critic still equals the S1 trainables and the student moved; real score unchanged at the end;
+          the per-update log carries the loss terms, gradient norms, step time and memory fields.
+    Prints SMOKE PASS / SMOKE FAIL <checks>; exit 0 / 1."""
+    import shutil, subprocess
+    from mrv import wan_s2data as SD
+    t0 = time.time()
+    td = tempfile.mkdtemp(prefix="s2smoke_")
+    roots, lists, man = SD.make_standin(f"{td}/data", n_ticks=64, seed=a.seed)
+    m, _ = build_tiny(a.seed, 1, 4)
+    s1 = f"{td}/s1_tiny.pt"
+    S1W = m.trainable_state()
+    torch.save({"trainable": S1W, "step": 1234, "timing": False,
+                "cfg": {"tiny": True, "rank": 4, "tok_ticks": "last", "use_tokens": True, "shift": 2.0, "prompt_embed": "", "wan": "tiny",
+                        "seed": a.seed, "n_extra": 24}}, s1)
+    trainer = os.path.join(os.path.dirname(os.path.abspath(__file__)), "train_wan_s2.py")
+    base = [sys.executable, trainer, "--tiny", "1", "--device", "cpu", "--threads", "1", "--s1_ckpt", s1, "--manifest", man, "--lists", lists,
+            "--cache", roots["cache"], "--tokens", roots["tokens"], "--guides", roots["guides"], "--enc", roots["enc"], "--stage_dir", "none",
+            "--crop", "12,24,8,16", "--tok_patches", "48", "--warm_steps", "3", "--steps", "3", "--batch", "2", "--warm_batch", "2", "--micro", "1",
+            "--planes", "2", "--lead_max", "2", "--lead_from", "1", "--critic_steps", "5", "--save_every", "1", "--save_at", "1,2,3,4,5,6",
+            "--warmup", "2", "--lr", "1e-3", "--lr_critic", "1e-3", "--warm_lr", "1e-3", "--seed", str(a.seed)]
+    out = {"what": "S2 trainer CPU smoke (scripts/train_wan_s2.py): tiny Wan, stand-in data, 3 + 3 updates, resume, signal, NaN stop",
+           "dir": td, "runs": {}, "checks": {}}
+    ck = out["checks"]
+
+    def put(name, ok):
+        ck[name] = bool(ck.get(name, True) and ok)
+
+    def run(tag, out_dir, *extra):
+        r = subprocess.run(base + ["--out", out_dir] + list(extra), capture_output=True, text=True, timeout=900)
+        out["runs"][tag] = {"rc": r.returncode, "tail": (r.stdout + r.stderr)[-1500:]}
+        print(f"SMOKE run {tag}: rc {r.returncode}", flush=True)
+        return r
+
+    def load(p):
+        return torch.load(p, map_location="cpu", weights_only=False)
+
+    def parts_equal(x, y):
+        return {k: _same(x.get(k), y.get(k)) for k in SMOKE_PARTS}
+
+    try:
+        A = f"{td}/A"
+        r = run("A_straight", A)
+        put("A_runs_to_the_end", r.returncode == 0 and "WAN_S2_DONE update 6" in r.stdout)
+        put("A_numbered_checkpoints_1_to_6", all(os.path.exists(f"{A}/ckpt_{k}.pt") for k in range(1, 7)))
+        rows = [json.loads(l) for l in open(f"{A}/log.jsonl")]
+        upd = [x for x in rows if "phase" in x]
+        put("log_one_line_per_update", [x["step"] for x in upd] == list(range(6)))
+        put("log_warm_fields", all(all(k in x for k in ("warm_loss", "gn_student", "lr", "step_s", "data_s", "peak_alloc_gb")) for x in upd[:3]))
+        put("log_dmd_fields", all(all(k in x for k in ("dmd_loss", "critic_loss_mean", "critic_loss_last", "gn_student", "gn_critic_mean",
+                                                        "lead_in", "exits", "sigma", "step_s", "data_s", "peak_alloc_gb")) for x in upd[3:]))
+        put("losses_finite", all(math.isfinite(x.get("warm_loss", x.get("dmd_loss"))) for x in upd))
+        put("real_score_unchanged", rows[-1].get("real_score_unchanged") is True)
+        out["lead_in_drawn"] = [x.get("lead_in") for x in upd[3:]]
+        c3, c6 = load(f"{A}/ckpt_3.pt"), load(f"{A}/ckpt_6.pt")
+        put("critic_equals_S1_after_warm_start", _same(c3["critic"], S1W))
+        put("student_moved_in_warm_start", not _same(c3["student"], S1W))
+        put("no_EMA_during_warm_start", c3["ema"] is None)
+        put("EMA_is_the_scored_weights", c6["ema"] is not None and _same(c6["trainable"], c6["ema"]) and not _same(c6["ema"], c6["student"]))
+        put("EMA_updates_3", c6["ema_updates"] == 3)
+        put("critic_moved_in_DMD", not _same(c6["critic"], S1W))
+        put("ckpt_holds_S1_identity", c6["s1"]["sha256"] == hashlib.sha256(open(s1, "rb").read()).hexdigest() and c6["step"] == 6)
+
+        # (1b) the production data path: stage (hash while copying, mrv.wan_stage) into a stage folder, read from there
+        Sd = f"{td}/S"
+        r = run("S_staged", Sd, "--stage_dir", f"{td}/mrv_stage_1")
+        put("staged_run_ends_and_reports_staging", r.returncode == 0 and "stage-in:" in r.stdout and os.path.exists(f"{td}/mrv_stage_1/STAGED.json"))
+        eq = parts_equal(load(f"{Sd}/ckpt.pt"), c6)
+        out["S_staged_vs_A"] = eq
+        put("staged_data_path_equals_in_place_hashed_path", all(eq.values()))
+
+        # (2) signal stop in the DMD phase, then resume
+        B = f"{td}/B"
+        r = run("B_signal_after_4", B, "--signal_at", "4")
+        put("B_signal_stop_orderly", r.returncode == 0 and "WAN_S2_SIGNAL_STOP SIGUSR1 at update 4" in r.stdout)
+        b4 = load(f"{B}/ckpt.pt")
+        eq = parts_equal(b4, load(f"{A}/ckpt_4.pt"))
+        out["B_stop_vs_A4"] = eq
+        put("B_saved_state_equals_A_at_4", all(eq.values()) and b4["step"] == 4)
+        put("B_no_checkpoint_past_the_stop", not os.path.exists(f"{B}/ckpt_5.pt"))
+        shutil.copy(f"{B}/ckpt.pt", f"{td}/b4.pt")
+        r = run("B_resume", B, "--resume")
+        put("B_resume_runs_to_the_end", r.returncode == 0 and "RESUMED" in r.stdout and "WAN_S2_DONE update 6" in r.stdout)
+        eq = parts_equal(load(f"{B}/ckpt.pt"), c6)
+        out["B_final_vs_A"] = eq
+        put("resume_restores_student_ema_critic_opts_step (final == straight run)", all(eq.values()))
+        r = run("B_resume_without_flag_refused", B)
+        put("existing_run_without_resume_refused", r.returncode != 0 and "pass --resume" in (r.stdout + r.stderr))
+
+        # (3) signal stop in phase 1
+        Wd = f"{td}/W"
+        r = run("W_signal_after_2", Wd, "--signal_at", "2")
+        put("W_signal_stop_in_warm_start", r.returncode == 0 and "at update 2" in r.stdout and load(f"{Wd}/ckpt.pt")["step"] == 2)
+        shutil.copy(f"{Wd}/ckpt.pt", f"{td}/w2.pt")
+        r = run("W_resume", Wd, "--resume")
+        eq = parts_equal(load(f"{Wd}/ckpt.pt"), c6)
+        out["W_final_vs_A"] = eq
+        put("warm_start_resume_equals_straight_run", r.returncode == 0 and all(eq.values()))
+
+        # (4) negative controls: one perturbed part -> the resumed final differs from A
+        def first_tensor_bump(dct):
+            k0 = sorted(dct)[0]; dct[k0] = dct[k0] + 1e-2
+
+        def opt_bump(sd):
+            st = sd["state"][sorted(sd["state"])[0]]   # both moments: with the DMD betas (0.0, 0.999) exp_avg carries nothing over
+            st["exp_avg"] = st["exp_avg"] * 1.5 + 1e-3; st["exp_avg_sq"] = st["exp_avg_sq"] * 4.0 + 1e-6
+        ctrl = {"student": ("b4", lambda c: first_tensor_bump(c["student"])), "ema": ("b4", lambda c: first_tensor_bump(c["ema"])),
+                "critic": ("b4", lambda c: first_tensor_bump(c["critic"])), "opt_student": ("b4", lambda c: opt_bump(c["opt_student"])),
+                "opt_critic": ("b4", lambda c: opt_bump(c["opt_critic"])), "step": ("b4", lambda c: c.__setitem__("step", 3)),
+                "opt_warm": ("w2", lambda c: opt_bump(c["opt_warm"]))}
+        out["controls"] = {}
+        for part, (src, fn) in ctrl.items():
+            Cd = f"{td}/ctrl_{part}"; os.makedirs(Cd)
+            c = load(f"{td}/{src}.pt"); fn(c); torch.save(c, f"{Cd}/ckpt.pt")
+            r = run(f"control_{part}", Cd, "--resume")
+            eq = parts_equal(load(f"{Cd}/ckpt.pt"), c6)
+            out["controls"][part] = {"rc": r.returncode, "parts_equal_to_A": eq}
+            put(f"control_perturbed_{part}_changes_the_final_state", r.returncode == 0 and not all(eq.values()))
+
+        # (5) NaN stops
+        for tag, idx, last in (("dmd", 4, 4), ("warm", 1, 1)):
+            Nd = f"{td}/N_{tag}"
+            r = run(f"nan_{tag}", Nd, "--inject_nan", str(idx))
+            put(f"nan_in_{tag}_stops_exit5_with_message", r.returncode == 5 and "WAN_S2_NONFINITE" in r.stdout)
+            put(f"nan_in_{tag}_no_checkpoint_for_that_update", load(f"{Nd}/ckpt.pt")["step"] == last and not os.path.exists(f"{Nd}/ckpt_{idx + 1}.pt"))
+            put(f"nan_in_{tag}_logged", any("nonfinite" in json.loads(l) for l in open(f"{Nd}/log.jsonl")))
+        # test hooks refused outside --tiny
+        r = subprocess.run([sys.executable, trainer, "--s1_ckpt", s1, "--out", f"{td}/X", "--inject_nan", "1"], capture_output=True, text=True)
+        put("test_hooks_refused_without_tiny", r.returncode != 0 and "test hooks" in (r.stdout + r.stderr))
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {str(e)[:600]}"
+        ck["ran_without_error"] = False
+    out["ok"] = bool(ck) and all(ck.values())
+    out["failed_checks"] = [k for k, v in ck.items() if not v]
+    out["wall_s"] = round(time.time() - t0, 1)
+    out["code_sha16"] = {f: sha16(f) for f in ("scripts/train_wan_s2.py", "scripts/wan_s2_cpu_cycle.py", "mrv/wan_dmd.py", "mrv/wan_causal.py", "mrv/wan_s2data.py")}
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    json.dump(out, open(a.out + ".tmp", "w"), indent=1); os.replace(a.out + ".tmp", a.out)
+    print(("SMOKE PASS" if out["ok"] else f"SMOKE FAIL {out['failed_checks']}") + f" ({len(ck)} checks, {out['wall_s']} s) -> {a.out}", flush=True)
+    if out["ok"]:
+        shutil.rmtree(td, ignore_errors=True)
+    return 0 if out["ok"] else 1
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--data", default="real", choices=["real", "standin"])
@@ -190,7 +361,10 @@ def main(argv=None):
     p.add_argument("--lr", type=float, default=1e-3); p.add_argument("--lr_critic", type=float, default=1e-3)
     p.add_argument("--layouts", default="shared,separate"); p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--smoke", action="store_true", help="CPU smoke of the S2 TRAINER (scripts/train_wan_s2.py), see smoke()")
     a = p.parse_args(argv)
+    if a.smoke:
+        return smoke(a)
     if a.lead_in < 1:
         raise SystemExit("--lead_in must be >= 1 (Astra: own-history lead-in)")
     if a.threads:

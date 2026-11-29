@@ -133,15 +133,15 @@ def montage(views, fnt):
     return m
 
 
-def compose(cams, key, model, stamp, fnt, fnt_s):
-    """one strip: header (stamp + column labels) over [cameras | answer key | model]"""
+def compose(cams, key, model, stamp, fnt, fnt_s, label="model (Wan S1 preview)"):
+    """one strip: header (stamp + column labels) over [cameras | answer key | model]; label = the model column's caption"""
     W = 3 * VW + 2 * KW
     fr = Image.new("RGB", (W, HDR + KH), (0, 0, 0))
     fr.paste(cams, (0, HDR)); fr.paste(key if key is not None else grey(KW, KH, "answer key missing", fnt), (3 * VW, HDR))
     fr.paste(model, (3 * VW + KW, HDR))
     d = ImageDraw.Draw(fr)
     d.text((8, 3), stamp, fill=(255, 255, 255), font=fnt)
-    for x, lab in ((8, "real cameras (6 views)"), (3 * VW + 8, "answer key"), (3 * VW + KW + 8, "model (Wan S1 preview)")):
+    for x, lab in ((8, "real cameras (6 views)"), (3 * VW + 8, "answer key"), (3 * VW + KW + 8, label)):
         d.text((x, 24), lab, fill=(255, 220, 120), font=fnt_s)
     return fr
 

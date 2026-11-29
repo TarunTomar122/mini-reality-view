@@ -21,9 +21,9 @@ every frame on its own, with no memory, so cars can shift a little between frame
 | 4 | Real photos in, clean game-style chase view out (single-frame model "A") | **done: our best model** |
 | 5 | Smooth video with a one-frame memory on top of A | closed: smoother, but drift and car mistakes grew |
 | 6 | Live video by bolting small time layers onto the frozen image model | closed: see below |
-| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **overfit check passed · full S1 next** |
+| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **teacher and causal student training; first whole-drive rehearsal rendered** |
 
-**Now (28 Nov):** we stopped trying to turn an image model into a video model and switched to **Wan 2.1 (1.3B)**, an
+**Now (29 Nov):** we stopped trying to turn an image model into a video model and switched to **Wan 2.1 (1.3B)**, an
 open video model (Apache-2.0) that has already learned motion from millions of videos ([PLAN-video](council/PLAN-video.md)).
 Two overnight runs had added pixel-locked time layers to frozen model A: with shared noise it got 58% jumpier than A;
 with private noise it got smoother (15% fewer car jumps, 7% less wobble) but placed cars worse and left fake cars
@@ -31,19 +31,11 @@ lingering, so the agreed safety rule stopped it.
 
 Where the new **Wan 2.1 (1.3B)** pipeline stands right now:
 
-- **First checks (done):** Wan's video compressor keeps cars intact (round-trip car score 0.79–0.83 vs SD 1.5's 0.75);
-  camera-only depth beat adding LiDAR on the pre-registered bar; after staging data into RAM and turning off unnecessary
-  checkpointing, training runs at **2.7 s/update** (~21.7k updates fit in the 24 h budget, well above the 12k floor).
-- **Overfit wiring check (PASS):** trained 2,000 updates on 8 fixed clips. Loss dropped to **10.3%** of start (bar 25%)
-  and car placement hit **0.797** against the **0.807** compressor ceiling (0.004 with inputs switched off).
-- **Stop-and-resume check (FAILED, under investigation):** 8 + 8 training updates with a restart did not match 16 straight
-  updates within the strict per-number tolerance (some tiny adapter weights and optimiser moments differ by a few millionths).
-  Two straight runs already differ slightly at update 1, which points to ordinary GPU rounding rather than a resume bug, but
-  that is not yet proven. A first control job showed that two straight runs
-  with no restart already differ by as much as the restarted one did (so the strict tolerance is tighter than the GPU's own
-  run-to-run noise); its exact reload check crashed on a tooling error and is being re-run. Full Stage-1 training on the ~130
-  usable drives stays on hold until the reload question is settled.
-- **S2 / S3 (after S1):** make it causal (past-only KV cache) and fast (4 steps, then 2 steps + tiny decoder) for live use.
+- The video codec preserves much of the scene geometry. Reconstructing six unseen drives from their answer keys gives car F1 **0.792** and road IoU **0.920**. On eight training clips the teacher reached car F1 **0.797**, against a codec reference of **0.807**.
+- The teacher has trained past 10,000 updates. Its student starts from the teacher’s 4,000-update checkpoint and learns to draw the next part of the drive from camera inputs and its own earlier predictions.
+- **First continuous render on an unseen drive.** We ran the teacher and the warm-up student on the same 109 camera frames with two noise seeds. Both used the student’s four-step sampler and started with empty history. At frame 50 the student draws the red ego car and a road with both seeds. Both miss the cars ahead. The teacher produces fields of colour under this sampler. Its usual preview uses 30 sampling steps. Across the 22 scored placement frames per seed, car F1 was **0.000** for both models. Road IoU was **0.653 / 0.641** for the student and **0.057 / 0.044** for the teacher. This is one drive. [Watch all 109 frames](docs/videos/wan_s2_warm1000_scene0043.mp4).
+
+![The reference at tick 50 beside the teacher and warm-up student for two noise seeds](docs/figs/wan_s2_warm1000_tick50.png)
 
 ![First motion from Wan 2.1 1.3B on four memorised training clips after 2,000 updates: model render from the six cameras (left) vs game answer key (right), 10 fps](docs/figs/wan_s1_overfit_clips.gif)
 
@@ -51,8 +43,7 @@ Where the new **Wan 2.1 (1.3B)** pipeline stands right now:
 unseen drives). Model render from the six cameras (left) vs game answer key (right), 10 fps. [Full-size MP4](docs/videos/wan_s1_overfit_clips.mp4) · [Still grid](docs/figs/s1_overfit_gate.jpg)*
 
 To pass S1/S2 it has to beat A on the same signed checks on unseen drives: car accuracy at least as good as A's, and
-more than 9.4% smoother. It draws frames in groups of four, so the live view runs at 10 frames a second about half a
-second behind; the owner accepted that delay. A stays as the single-frame reference.
+more than 9.4% smoother. The target is 10 frames per second with a fixed delay for four-frame groups. End-to-end live speed still needs measurement. A stays as the single-frame reference.
 
 ## The problem
 

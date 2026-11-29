@@ -1,5 +1,11 @@
 [
  {
+  "when": "29 Nov, 14:30",
+  "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher’s usual preview uses 30 steps.",
+  "img": "figs/wan_s2_warm1000_tick50.png",
+  "video": "videos/wan_s2_warm1000_scene0043.mp4"
+ },
+ {
   "when": "29 Nov, 11:50",
   "text": "Training step 6,000 preview. On the construction-site drive, the faint left-hand row at step 4,000 is clearer at 6,000. The right-hand row is still missing. Crosswalks are visible on two drives. Cars are still hit and miss: one drive still gets an invented row of parked cars on the wrong side. A look, not a verdict. The live-video stage resumed with batched critic rollouts whose GPU speed is still unmeasured; the main run is at step 6,500.",
   "img": "figs/wan_s1_preview_u6000.jpg",

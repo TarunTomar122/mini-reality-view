@@ -1,5 +1,11 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-29 14:30 UTC — hourly council; first warm-end student whole-drive results
+- On scene-0043, teacher@4k and raw student@1k each had car F1 0.000 for both seeds. Road IoU was 0.057 / 0.044 for the teacher and 0.653 / 0.641 for the student. At tick 50 both student draws show an ego car and miss the traffic ahead; road shape changes with seed. Teacher draws collapse to colour fields under the four-step causal sampler. The native 30-step teacher is a different comparison.
+- Job 3758798 produced both scored arms. Verified four file hashes, identical ticks/resets/noise per seed, 109 frames, 96 accepted, 22 placement ticks per seed and scorer 764dd3ec95db. RGB generation (all four runs and setup) took 472.5 s on a 2080 Ti; peak allocated/reserved 6.46/8.03 GB. Full 10.9 s video and matched frame on the results page. No eligible late-drift score on a 109-frame drive.
+- Astra found first-frame corruption, before history accumulates. Submitted 3758806 to compare stock attention with the empty causal cache on identical teacher inputs at all four denoising times. Corrected future manifest provenance on s2-batched (19944cb) to record the loaded precision-specific base digest alongside the checkpoint digest. Native four-vs-30 check remains open. No change to pass bars; Neon unavailable during quota hold and Fable paused.
+- S1 reached 10,200 and 10k preview render 3758802 started. Distillation started after the scored warm checkpoint; the first five complete cycles took 148.7, 123.9, 127.0, 130.8 and 126.8 s (median 127.0 s). First five only; peak reserved 56.95 GB. Next student comparison is the numbered 1,250 EMA checkpoint.
+
 ## 2026-11-29 14:20 UTC — S1 saved 10k; first real S2 whole-drive comparison running
 - S1 job 3758273 wrote ckpt_10000.pt (loss 0.09518 at that update). Preview watcher 3758276 is active on its ten-minute interval. At the check it had not yet logged a 10k render submission.
 - S2 job 3758612 finished 1,000 warm updates and wrote ckpt_1000.pt. Submitted s2-warm-rehearse 3758798 and verified RUNNING on a 2080 Ti. It renders the pinned S1@4k and raw S2@1k on scene-0043 with seeds 0/1, then scores both through the signed RGB route. Real GPU outputs and scores are pending.

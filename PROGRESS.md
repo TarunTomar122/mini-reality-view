@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 04:51 UTC — reads inside both checkpoint files still stall
+- A bounded 1 MiB read at offset 256 MiB stalled on both pinned checkpoint files. Slurm shows no overnight project job. The matched replay remains blocked at checkpoint access.
+
 ## 2026-11-30 04:23 UTC — both full hashes stalled with a longer read
 - No overnight replay appears in Slurm. Parallel checksum reads for the immutable teacher and 1,000-update checkpoint both hit the 115-second timeout and required SIGKILL. Slurm shows damnii08 draining with `Kill task failed` for our already-cancelled one-CPU probe 3759982. Other 2080 Ti nodes report idle, so checkpoint access remains the immediate blocker. No new job was submitted.
 

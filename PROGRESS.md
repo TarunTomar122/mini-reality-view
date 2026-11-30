@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 00:51 UTC — guided five-plane retry renders the first drive
+- Retry 3759938 passed the teacher and guided checkpoint hashes, restored the frozen guide and rendered 0043 at both seeds. Loaded both 22-frame files and matched the ticks, guide and teacher pins against the original and guided controls. The guided checkpoint hash matches the one-plane 2,000-update run and both RGB payload digests match their records. Peak allocated memory was 4.54 GB. Scene 0468 is rendering.
+- At 0043 frame 75 on both seeds, the guided five-plane replay crowds cars onto the grass on the left and loses the crossing. Frame 100 seed 0 draws an approximate left car queue but still loses the crosswalk and the construction barrier. The signed accuracy comparison is pending. Matched sheets are under `pulled/wan_still_nov29_guided/guided_repeated5`.
+- The existing 2080 Ti job will score the full matched panel. Further training stays paused.
+
 ## 2026-11-30 00:24 UTC — five-plane scores verified, guided replay startup fixed
 - Original Wan five-plane job 3759806 completed in 1h00m58s. All four RGB file hashes match the scorer bindings. Scorer code, metric weights and 124 placement ticks match both still controls. Car F1 was 0.022 / 0.066 on 0043 and 0.259 / 0.244 on 0468. Mean F1 was 0.148, recall 0.200, unmatched detections 1.86 per placement frame and road IoU 0.688. Guided one-plane means were 0.196, 0.231, 1.91 and 0.744. Original video F1 was 0.224 and SD A@20k was 0.546.
 - At 0468 frame 100, five repeated planes recover the close sedan and place extra traffic ahead. This is one sample of the matched two-drive diagnostic. Across the scorer's frames the padded original remains below the guided still fork on F1 in three of four replays.

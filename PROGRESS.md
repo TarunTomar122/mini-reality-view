@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 03:52 UTC — first-byte reads recovered, full checkpoint read still stalls
+- No overnight replay appears in Slurm. Both pinned files returned a first byte, but a 48-second full checksum of the immutable teacher stalled. The guarded launcher stopped at that check before submission. A complete verified read is still required for the matched 1,000-update replay.
+
 ## 2026-11-30 03:21 UTC — original S1 checkpoint path also stalls
 - No `wan-guided-pad1k` job appears in the live queue. Both pinned replay checkpoint reads timed out. A bounded hash of the original S1 rolling checkpoint also stalled, so that path cannot supply a verified byte-identical teacher. No new submission or accuracy result.
 

@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 02:51 UTC — archived the matched drive comparison
+- Live Slurm still shows no overnight replay. Bounded reads of the immutable teacher and the 1,000-update checkpoint timed out again. No new GPU submission.
+- Assembled a local 16:9 comparison of 40 matched placement frames from 0468 seed 0 at 2 fps. It shows the game alongside original Wan video and the two guided still modes. Verified original and guided checkpoint pins, sampled ticks and source alignment. The five-plane stills often draw the nearby sedan, while the right barrier drops out at frames 50, 100 and 155. This is an inspection clip of independently sampled guided frames. It does not establish temporal consistency or change the signed results. File: `pulled/wan_still_nov29_guided/guided_repeated5/0468_s0_matched_placement_frames.mp4`.
+
 ## 2026-11-30 02:22 UTC — Slurm reconciled, pinned replay weights still inaccessible
 - Live and historical Slurm queries returned successfully with no `wan-guided-pad1k` submission. Separate bounded metadata reads succeeded for the project directories, renderer, prior signed result, calibration rays and 2,000-update file. The 1,000-update file and both paths to the immutable teacher still timed out. This narrows the blocker to the required checkpoint files. No new GPU job was submitted.
 

@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 03:21 UTC — original S1 checkpoint path also stalls
+- No `wan-guided-pad1k` job appears in the live queue. Both pinned replay checkpoint reads timed out. A bounded hash of the original S1 rolling checkpoint also stalled, so that path cannot supply a verified byte-identical teacher. No new submission or accuracy result.
+
 ## 2026-11-30 02:51 UTC — archived the matched drive comparison
 - Live Slurm still shows no overnight replay. Bounded reads of the immutable teacher and the 1,000-update checkpoint timed out again. No new GPU submission.
 - Assembled a local 16:9 comparison of 40 matched placement frames from 0468 seed 0 at 2 fps. It shows the game alongside original Wan video and the two guided still modes. Verified original and guided checkpoint pins, sampled ticks and source alignment. The five-plane stills often draw the nearby sedan, while the right barrier drops out at frames 50, 100 and 155. This is an inspection clip of independently sampled guided frames. It does not establish temporal consistency or change the signed results. File: `pulled/wan_still_nov29_guided/guided_repeated5/0468_s0_matched_placement_frames.mp4`.

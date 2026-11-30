@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 02:22 UTC — Slurm reconciled, pinned replay weights still inaccessible
+- Live and historical Slurm queries returned successfully with no `wan-guided-pad1k` submission. Separate bounded metadata reads succeeded for the project directories, renderer, prior signed result, calibration rays and 2,000-update file. The 1,000-update file and both paths to the immutable teacher still timed out. This narrows the blocker to the required checkpoint files. No new GPU job was submitted.
+
 ## 2026-11-30 01:54 UTC — cluster cannot read the pinned project files
 - Login and live Slurm queue queries work over the IPv4 gateway. No `wan-guided-pad1k` job appears in the live queue. Historical accounting did not return within the connection deadline. A bounded read of the 1,000-update checkpoint and prior signed result stalled on the login node.
 - A one-CPU Teaching probe on damnii08 also stalled. Cancelled 3759982 and verified it entered cleanup. Two short allocation attempts for other Teaching nodes returned busy without starting a probe. No new render or training submission. Recheck the project paths and reconcile the earlier submission before retrying.

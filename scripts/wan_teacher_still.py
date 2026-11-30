@@ -78,6 +78,9 @@ def main():
     prompt = read(cfg["prompt_embed"]) if cfg.get("prompt_embed") else None
     model = WC.build(cfg["wan"], rank=cfg["rank"], tok_ticks=cfg["tok_ticks"], dtype=torch.float16,
                      prompt=prompt, seed=cfg["seed"]).eval()
+    if rays is not None:
+        model.load_trainable(teacher["trainable"])
+        model.tf.patch_embedding.extra.requires_grad_(False)
     model.load_trainable(checkpoint["trainable"])
     vae = AutoencoderKLWan.from_pretrained(cfg["wan"], subfolder="vae", torch_dtype=torch.float32,
                                           local_files_only=True).cuda().eval()

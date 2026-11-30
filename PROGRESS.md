@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 05:22 UTC — direct checkpoint reads still fail
+- Live Slurm lists no Wan job. Direct 1 MiB reads at offset 256 MiB stalled on both pinned weights. The alternate ICF head is documented in the [cluster connection guide](https://computing.help.inf.ed.ac.uk/connecting-icf), but SSH host-key verification blocked access from both the local client and `mlp`. No replay submitted and no new scores.
+
 ## 2026-11-30 04:51 UTC — reads inside both checkpoint files still stall
 - A bounded 1 MiB read at offset 256 MiB stalled on both pinned checkpoint files. Slurm shows no overnight project job. The matched replay remains blocked at checkpoint access.
 

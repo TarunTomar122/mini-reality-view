@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-11-30 01:54 UTC — cluster cannot read the pinned project files
+- Login and live Slurm queue queries work over the IPv4 gateway. No `wan-guided-pad1k` job appears in the live queue. Historical accounting did not return within the connection deadline. A bounded read of the 1,000-update checkpoint and prior signed result stalled on the login node.
+- A one-CPU Teaching probe on damnii08 also stalled. Cancelled 3759982 and verified it entered cleanup. Two short allocation attempts for other Teaching nodes returned busy without starting a probe. No new render or training submission. Recheck the project paths and reconcile the earlier submission before retrying.
+
 ## 2026-11-30 01:26 UTC — guided five-plane replay improves F1, recall remains weak
 - Retry 3759938 completed in 45m08s. Verified all four RGB file hashes against the signed scorer, the same code and metric weights, the 124 placement frames, and the pinned checkpoints, guide, seeds and source ticks. F1 was 0.089 / 0.125 on 0043 and 0.331 / 0.432 on 0468. It improves F1 and road IoU on all four runs against original Wan in the same window.
 - Across the four runs, guided five-plane F1 / recall / unmatched cars per frame / road IoU were 0.244 / 0.194 / 1.30 / 0.755. Original five-plane means were 0.148 / 0.200 / 1.86 / 0.688. Unmatched detections fell on both 0468 seeds and rose on both 0043 seeds. Guided one-plane F1 was 0.196 and recall 0.231. A still leads at 0.546 F1 and 0.491 recall. These are independently generated frames on two dev drives.

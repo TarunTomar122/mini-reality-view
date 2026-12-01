@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 07:12 UTC — OWNER: there is no window; keep going. Six-view VACE training started in parallel with the splatting test
+- Owner: "there is no window!! keep going u have all the time". The 08:00 wrap-up in the overnight schedule is void: no jobs stop, nothing winds down.
+- Now running in parallel: (a) feed-forward splatting (DrivingForward-SF): Codex is fixing the camera to the answer-key camera and rebuilding the rasterizer for the 2080 Ti (A6000 job 3762936 kept queued as the fallback); (b) Wan2.1-VACE-1.3B trained on the six full-resolution camera streams (the passed input design): Codex builds the training mode with cached per-view latents and launches a long resumable fit (3,000+ updates, checkpoints every 100) on an H200 slice, with previews scored vs A@20k and the thumbnail pilot on the same frames.
+
 ## 2026-12-01 07:06 UTC — DrivingForward-SF installed; dev render and scorer queued
 - Login-node setup verified: recursive DrivingForward `5d0a2c7`, released nuScenes SF weights, separate Python 3.8.20 uv venv, PyTorch 1.12.0+cu113 and PyTorch3D 0.7.2. Compiled the pinned rasterizer `9c5c2028` for sm_86 with the existing CUDA 11.3.122 toolkit. PyTorch's GCC 10.0 cutoff rejected GCC 10.4 on the first build. The successful build used `TORCH_DONT_CHECK_COMPILER_ABI=1` and kept nvcc's own GCC-major check active. Both release state dicts loaded.
 - Teaching jobs `3762936` (A6000 render) and `3762946` (2080 Ti signed scorer, afterok on render). At 07:05 UTC the render was pending with an 18:14 UTC Slurm estimate. The node's 12 CPU slots were allocated. CAM_FRONT round trip, timings, car F1, edge recall, road IoU, ghosts and media are pending.

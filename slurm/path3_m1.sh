@@ -15,13 +15,35 @@ python="$PWD/.venv/bin/python"
 case "$1" in
   bev)
     scene="$2"
-    printf '%s\n' "$scene" > "$root/$scene.txt"
+    split=val
+    scenes_file="$root/$scene.txt"
+    boxes_out="$root/$scene-boxes.json"
+    extra=()
+    if [[ "${3:-}" == train ]]; then
+      split=train
+      exec 9>"$root/$scene.lock"
+      flock -n 9
+      assigned="$root/$scene.txt"
+      scenes_file="$TMPDIR/$scene-pending.txt"
+      "$python" scripts/path3_train_manifest.py check "$root" "$assigned" > "$scenes_file"
+      [[ -s "$scenes_file" ]] || exit 0
+      boxes_out="$root"
+      extra+=(--boxes_per_scene)
+      export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+    else
+      printf '%s\n' "$scene" > "$scenes_file"
+    fi
     source "$HOME/miniconda3/etc/profile.d/conda.sh"
     conda activate "$PWD/envs/bev"
     cd bev/BEVFormer
-    python ../../scripts/bev_extract.py --split val --scenes_file "$root/$scene.txt" \
+    python ../../scripts/bev_extract.py --split "$split" --scenes_file "$scenes_file" \
       --fixed_calib --zero_canbus --no_prev --no_feats --workers 2 --out "$root" \
-      --sweep_manifest "$root/stage1_manifest.json" --boxes_out "$root/$scene-boxes.json"
+      --sweep_manifest "$root/stage1_manifest.json" --boxes_out "$boxes_out" "${extra[@]}"
+    if [[ "$split" == train ]]; then
+      cd ../..
+      "$python" scripts/path3_train_manifest.py check "$root" "$assigned" > "$scenes_file"
+      [[ ! -s "$scenes_file" ]]
+    fi
     ;;
   control)
     "$python" scripts/path3_control.py --root "$root" --scene "$2" --boxes "$root/$2-boxes.json"

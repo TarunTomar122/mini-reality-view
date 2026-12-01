@@ -12,6 +12,7 @@ as in BEVFormer's own test. After each frame we take its BEV embedding (200 x 20
 row 0 is the left edge (+16.4 m), rows go to the right; column 0 is 8 m behind the car, columns go forward.
 """
 import argparse, importlib, json, os, sys
+from time import monotonic
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -26,6 +27,7 @@ p.add_argument("--out", default="../../data/bev")
 p.add_argument("--limit_scenes", type=int, default=0)
 p.add_argument("--scenes_file", default="", help="only these scenes (one name per line)")
 p.add_argument("--boxes_out", default="", help="also save detected 3D boxes per sample token to this JSON (lidar frame)")
+p.add_argument("--boxes_per_scene", action="store_true", help="with sweep manifests, use --boxes_out as a directory and save each finished scene")
 p.add_argument("--no_feats", action="store_true", help="do not save BEV feature caches (boxes only)")
 p.add_argument("--zero_canbus", action="store_true", help="P2 (PLAN-carmap): zero the can_bus ego-motion input (no non-camera motion)")
 p.add_argument("--no_prev", action="store_true", help="P2: no previous BEV grid (video_test_mode off)")
@@ -38,6 +40,8 @@ if a.fixed_calib:
     a.zero_canbus = True  # the dataset rebuilds can_bus from the ego pose in get_data_info; only the run-time zeroing works
 if a.sweep_manifest and not (a.fixed_calib and a.no_feats and a.boxes_out and not a.eval):
     p.error("--sweep_manifest requires --fixed_calib --no_feats --boxes_out and excludes --eval")
+if a.boxes_per_scene and not (a.sweep_manifest and a.no_prev):
+    p.error("--boxes_per_scene requires single-frame sweep inference (--sweep_manifest --no_prev)")
 
 sys.path.insert(0, os.getcwd())
 from mmcv import Config
@@ -65,7 +69,10 @@ names = sorted({scene_name[i["scene_token"]] for i in ds.data_infos})
 si, sn = map(int, a.shard.split("/"))
 keep = set(names[si::sn][: a.limit_scenes or None]) if not a.eval else set(names[: a.limit_scenes or None])
 if a.scenes_file:  # the shard split applies to the listed scenes
-    keep = set(sorted(set(open(a.scenes_file).read().split()) & set(names))[si::sn])
+    requested = set(open(a.scenes_file).read().split())
+    if a.boxes_per_scene and requested - set(names):
+        raise ValueError(f"Drives absent from the {a.split} detector dataset: {sorted(requested - set(names))}")
+    keep = set(sorted(requested & set(names))[si::sn])
 # keep BEVFormer's own (time-sorted) order; drop scenes of other shards and scenes already done
 os.makedirs(a.out, exist_ok=True)
 done = {n for n in keep if os.path.exists(f"{a.out}/{n}.pt")} if not (a.eval or a.sweep_manifest) else set()
@@ -134,7 +141,16 @@ def bev_to_grid(bev, info):
     return F.avg_pool2d(out, 2)[0].half().cpu()
 
 
+def save_boxes(path, boxes):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(boxes, fh)
+    os.replace(tmp, path)
+    print("BOXES", len(boxes), "frames ->", path, flush=True)
+
+
 results, buf, boxes = [], {}, {}
+scene_started = monotonic()
 with torch.no_grad():
     for i, data in enumerate(loader):
         info = ds.data_infos[i]
@@ -154,6 +170,14 @@ with torch.no_grad():
                                     "lidar2ego_t": list(info["lidar2ego_translation"]), "lidar2ego_r": list(info["lidar2ego_rotation"])}
             if a.sweep_manifest:
                 boxes[info["token"]].update(tick=info["tick"], t_us=info["timestamp"], sample_token=info["sample_token"])
+            if a.boxes_per_scene and (
+                i + 1 == len(ds.data_infos) or ds.data_infos[i + 1]["scene_token"] != info["scene_token"]
+            ):
+                scene = scene_name[info["scene_token"]]
+                save_boxes(os.path.join(a.boxes_out, f"{scene}-boxes.json"), boxes)
+                print(f"DRIVE {scene} {len(boxes)} ticks in {monotonic() - scene_started:.1f} s", flush=True)
+                boxes.clear()
+                scene_started = monotonic()
         if a.no_feats:
             if (i + 1) % 25 == 0:
                 print("boxes", i + 1, "/", len(ds.data_infos), flush=True)
@@ -168,12 +192,8 @@ with torch.no_grad():
                         "x_range": (X0, X1), "y_range": (Y1, Y0)}, f"{a.out}/{sc}.pt")
             del buf[sc]
             print(sc, len(b["sample_tokens"]), "frames", i + 1, "/", len(ds.data_infos), flush=True)
-if a.boxes_out:
-    tmp = f"{a.boxes_out}.{os.getpid()}.tmp"
-    with open(tmp, "w") as fh:
-        json.dump(boxes, fh)
-    os.replace(tmp, a.boxes_out)
-    print("BOXES", len(boxes), "frames ->", a.boxes_out, flush=True)
+if a.boxes_out and not a.boxes_per_scene:
+    save_boxes(a.boxes_out, boxes)
 if a.eval:
     print("EVAL", ds.evaluate(results, jsonfile_prefix="../../tmp/bev_eval"), flush=True)
 print("BEV_EXTRACT_DONE")

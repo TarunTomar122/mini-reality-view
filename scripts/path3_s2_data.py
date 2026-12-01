@@ -207,7 +207,7 @@ def render(scenes):
         write_json(out / f"{scene}-stats.json", {"tracks": tracks, "keyframes": len(key_rows), "bins": result})
         print("AUGMENTED", scene, json.dumps(result), flush=True)
         paint_controls(argparse.Namespace(scene=scene, root=TRAIN, boxes=augmented, threshold=.3,
-                                          road=TRAIN / "road", controls=TRAIN / "controls"))
+                                          road=TRAIN / "road", controls=TRAIN / "controls-grounded"))
 
 
 if __name__ == "__main__":

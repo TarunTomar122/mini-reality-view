@@ -32,7 +32,7 @@ TARGETS = (
     r"(?:blocks|vace_blocks)\.\d+\.(?:attn[12]\.(?:to_[qkv]|to_out\.0)|ffn\.net\.(?:0\.proj|2))"
     r"|vace_blocks\.\d+\.proj_(?:in|out)"
 )
-FORMAT = {"conditioning": "path3-grounded-track-reactive-v1", "revision": REVISION,
+FORMAT = {"conditioning": "path3-grounded-track-reactive-v2", "revision": REVISION,
           "vae_revision": vace.BASE_REVISION, "size": SIZE, "frames": FRAMES,
           "dtype": str(DTYPE), "target_modules": TARGETS}
 SCORE_RGB_SHA = "a99309e3d39ae08f9bc8d567a3c318974f9b4bfd14638e2ccfeea52b714a6d7f"
@@ -65,7 +65,7 @@ def control_clip(root, scene, first):
 
 
 def cache_path(scene, first):
-    return RUN / "cache" / scene / f"t{first:04d}.pt"
+    return RUN / "cache-grounded" / scene / f"t{first:04d}.pt"
 
 
 def encode_control(vae, clip, zero):
@@ -74,7 +74,7 @@ def encode_control(vae, clip, zero):
 
 @torch.inference_mode()
 def prove_condition(scene, first):
-    root = TRAIN / "controls"
+    root = TRAIN / "controls-grounded"
     vae = vace.load_codec(DEVICE, DTYPE, disable_mmap=True)
     zero = vace.zero_latent(vae, DEVICE, SIZE)
     source = control_clip(root, scene, first)
@@ -90,21 +90,21 @@ def prove_condition(scene, first):
     proof = {"format": FORMAT, "scene": scene, "starts": [first, first + FRAMES], "shape": list(a.shape),
              "reactive_channels_changed": "16:32", "byte_identical_channels": ["0:16", "32:96"],
              "reactive_max_abs_delta": (a[:, 16:32].float() - b[:, 16:32].float()).abs().max().item()}
-    write_json(RUN / "conditioning-proof.json", proof)
+    write_json(RUN / "conditioning-proof-grounded.json", proof)
     print("REACTIVE_PROOF", json.dumps(proof), flush=True)
 
 
 @torch.inference_mode()
 def cache(scenes):
-    assert read(RUN / "conditioning-proof.json")["format"] == json.loads(json.dumps(FORMAT))
+    assert read(RUN / "conditioning-proof-grounded.json")["format"] == json.loads(json.dumps(FORMAT))
     vae = vace.load_codec(DEVICE, DTYPE, disable_mmap=True)
     zero = vace.zero_latent(vae, DEVICE, SIZE)
     for index, (scene, first) in enumerate((s, t) for s, t in windows() if s in scenes):
-        assert (TRAIN / "controls" / scene / "ready").is_file()
+        assert (TRAIN / "controls-grounded" / scene / "ready").is_file()
         path = cache_path(scene, first)
         if path.is_file():
             continue
-        source = control_clip(TRAIN / "controls", scene, first)
+        source = control_clip(TRAIN / "controls-grounded", scene, first)
         keys = vace.load_keys(TRAIN, scene, first, SIZE)
         x0 = vace.wan_encode(vae, vace.as_video(keys, DEVICE)).to(DTYPE)
         condition = encode_control(vae, source, zero)
@@ -114,7 +114,7 @@ def cache(scenes):
         if index % 50 == 0:
             print(f"CACHE {index} {scene} {first}", flush=True)
     for scene in scenes:
-        (RUN / "cache" / scene / "ready").touch()
+        (RUN / "cache-grounded" / scene / "ready").touch()
 
 
 def model_and_adapter():
@@ -143,8 +143,8 @@ def fit():
                          "augmentation_sha256": sha256(TRAIN / "augmentation-summary.json")}
     clips = [cache_path(scene, first) for scene, first in windows()]
     assert len(clips) == 3208 and all(p.is_file() for p in clips)
-    assert (RUN / "val" / "phase-gate.json").is_file() and read(RUN / "val" / "phase-gate.json")["pass"]
-    assert read(RUN / "conditioning-proof.json")["format"] == json.loads(json.dumps(FORMAT))
+    assert (RUN / "val-grounded" / "phase-gate.json").is_file() and read(RUN / "val-grounded" / "phase-gate.json")["pass"]
+    assert read(RUN / "conditioning-proof-grounded.json")["format"] == json.loads(json.dumps(FORMAT))
     FIT.mkdir(exist_ok=True)
     checkpoints = sorted(FIT.glob("checkpoint-*.pt"))
     rng = random.Random(0)
@@ -266,7 +266,7 @@ def rollout(step, part):
     assert len(read(M1 / "stage1_manifest.json")[scene]) == length
     assert source_count >= length
     settings = argparse.Namespace(revision=REVISION, seed=0, sample_steps=24, sixview=False)
-    controls = RUN / "val" / "controls"
+    controls = RUN / "val-grounded" / "controls"
     full = []
     for first in render_starts(length):
         clip = control_clip(controls, source, first)
@@ -375,7 +375,7 @@ def panels_and_receipt(step, part):
                     tick = row["tick"]
                     stem = f"t{tick:04d}"
                     cells = (montage(Path("data/nuscenes_full"), row["files"]),
-                             open_rgb(RUN / "val" / "controls" / scene / f"{stem}.png"),
+                             open_rgb(RUN / "val-grounded" / "controls" / scene / f"{stem}.png"),
                              open_rgb(M1 / "keys" / scene / f"{stem}.jpg"), Image.fromarray(image))
                     panel = sheet(cells, scene, tick, True,
                                   ("6 Real Cameras", "Stage-1 3D Chase Control", "MetaDrive Ground Truth Key", "Stage-2 VACE"),

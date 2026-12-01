@@ -10,9 +10,9 @@ cd "$HOME/mini-reality-view"
 repo="$PWD"
 root="$repo/runs/path3_s2"
 m1="$repo/runs/path3_m1"
-scripts="$root/code/scripts"
+scripts="$root/code-grounded/scripts"
 python="$repo/.venv/bin/python"
-export PYTHONPATH="$root/code:$repo:$repo/scripts" HF_HOME="$repo/hf" HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
+export PYTHONPATH="$root/code-grounded:$repo:$repo/scripts" HF_HOME="$repo/hf" HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
 export TMPDIR="$root/tmp" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 mkdir -p "$TMPDIR"
 mode="$1"
@@ -20,12 +20,12 @@ shift
 case "$mode" in
   val)
     scene="$1"
-    "$python" "$scripts/path3_control.py" --root "$root/val" --scene "$scene" \
-      --boxes "$m1/$scene-boxes.json" --controls "$root/val/controls"
-    "$python" "$scripts/path3_judge.py" --root "$root/val" --scene "$scene"
+    "$python" "$scripts/path3_control.py" --root "$root/val-grounded" --scene "$scene" \
+      --boxes "$m1/$scene-boxes.json" --controls "$root/val-grounded/controls"
+    "$python" "$scripts/path3_judge.py" --root "$root/val-grounded" --scene "$scene"
     ;;
   judge)
-    "$python" "$scripts/path3_judge.py" --root "$root/val" --scene "$1"
+    "$python" "$scripts/path3_judge.py" --root "$root/val-grounded" --scene "$1"
     ;;
   road)
     "$python" "$scripts/path3_control.py" --root "$root/train" --scenes "$1" --road "$root/train/road"
@@ -36,7 +36,7 @@ case "$mode" in
     "$python" "$scripts/path3_s2_data.py" "${args[@]}"
     ;;
   oracle)
-    "$python" "$scripts/path3_oracle.py" "$root/val"
+    "$python" "$scripts/path3_oracle.py" "$root/val-grounded"
     ;;
   prove|cache|merge|panels)
     "$python" "$scripts/path3_s2_fit.py" "$mode" "$@"

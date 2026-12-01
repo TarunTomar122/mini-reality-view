@@ -93,8 +93,6 @@ def object_layers(frame, threshold=.3):
     for box, _, label in detections(frame, threshold):
         corners, _, _ = carmap.box_corners_ego(
             box, frame["lidar2ego_r"], frame["lidar2ego_t"], conv=frame.get("yaw_conv", "mmdet3d"))
-        if np.linalg.norm(corners[:, :2].mean(0)) > 30:
-            continue
         corners[:4, 2] = 0.0
         corners[4:, 2] = box[5]
         carmap.paint_box(depth, ids, corners, len(labels), crop=0, shade_faces=True)

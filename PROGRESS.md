@@ -1,5 +1,20 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 07:46 UTC — DrivingForward-SF matched TPV evaluation complete
+- Teaching jobs `3762951` (render and media, 24m 21s) and `3762954` (score, 6m 39s) completed on 2080 Ti. Signed scorer `764dd3ec95db` verified identical sets of 796 accepted frames and 173 placement ticks with A@20k seed 0 across the five drives.
+- Mean across drives, FF-GS / A@20k. Car F1 0.210 / 0.442, edge recall 0.135 / 0.416, road IoU 0.631 / 0.849, ghosts per accepted tick 3.652 / 2.162. FF-GS leads car F1 on scene-0285. The inspected panels show missing near-field coverage around the ego car.
+- Median GPU inference plus rasterization was 0.2525 s/frame across all accepted frames, excluding JPEG loading and preprocessing. CAM_FRONT round trip was 30.09 dB PSNR with 2.38e−7 maximum absolute error versus upstream.
+
+| Drive | Accepted / placement | Car F1 | Edge recall | Road IoU | Ghosts/tick | FF-GS s/frame |
+|---|---:|---:|---:|---:|---:|---:|
+| scene-0043 | 96 / 22 | 0.161 / 0.271 | 0.107 / 0.141 | 0.777 / 0.880 | 4.510 / 2.229 | 0.2284 |
+| scene-0234 | 179 / 37 | 0.254 / 0.421 | 0.187 / 0.409 | 0.631 / 0.821 | 3.626 / 2.307 | 0.2527 |
+| scene-0285 | 173 / 38 | 0.332 / 0.241 | 0.241 / 0.286 | 0.642 / 0.848 | 3.150 / 2.289 | 0.2529 |
+| scene-0396 | 164 / 36 | 0.290 / 0.454 | 0.134 / 0.411 | 0.635 / 0.855 | 4.195 / 3.537 | 0.2529 |
+| scene-0468 | 184 / 40 | 0.011 / 0.822 | 0.007 / 0.831 | 0.470 / 0.839 | 2.777 / 0.446 | 0.2308 |
+
+- Cluster artifacts in `runs/ffgs/render-3762951/` include the camera overlay, CAM_FRONT round trip, `timing.json`, `score.json`, `matched_summary.json`, and 15 labelled stills and five 3-second MP4s in `panels/`. All five MP4s decoded locally at 1024×578 and 10 fps.
+
 ## 2026-12-01 07:42 UTC — Six-view VACE checkpoint 100 scored and checkpoint 500 saved
 - Fit `3762955` saved update 500 and began the next matched dev preview. Updates 101–500 averaged 0.856 s/update excluding checkpoint and preview work. Peak CUDA reserved memory through update 500 was 7.37 GiB.
 - Scoring retry `3762997` finished with signed scorer `764dd3ec95db`. The initial scorer job `3762996` stopped on the original 0468 pilot's missing camera-source field. The fix used the original matched file's scene and method with its verified checkpoint digest.
@@ -16,7 +31,7 @@
 - Target 3,000 updates. Atomic saves every 100 and on USR1 at the next completed update. Resubmit `slurm/vace_sixview_fit.sh` to resume. Fit previews are scheduled for updates 100, 500 and 3,000. `slurm/vace_sixview_eval.sh 100` runs the signed matched scorer and creates the two 2×2 comparisons. GPU update speed and scores pending.
 
 ## 2026-12-01 07:18 UTC — DrivingForward-SF matches the answer-key camera and runs on 2080 Ti
-- TPV is the default: eye (−7.5, 0, 2.4) m in ego axes, pitch −8°, yaw/roll 0°, 60° horizontal FOV, 512×288, crop the top 32 rows to 512×256. The scorer ego hull projects within 5.68e−14 px of the judge projection and encloses the drawn ego car on scene-0285 tick 100. See `runs/ffgs/render-3762951/camera_check_scene-0285_t0100.png`. The original low drone is available through `--chase low`.
+- The default TPV uses eye (−7.5, 0, 2.4) m in ego axes, pitch −8°, yaw/roll 0°, 60° horizontal FOV, 512×288, crop the top 32 rows to 512×256. The scorer ego hull projects within 5.68e−14 px of the judge projection and encloses the drawn ego car on scene-0285 tick 100. See `runs/ffgs/render-3762951/camera_check_scene-0285_t0100.png`. The original low drone is available through `--chase low`.
 - Rebuilt the rasterizer in the DrivingForward venv with CUDA 11.3 and `TORCH_CUDA_ARCH_LIST="7.5;8.6"`. Verified both cubins with cuobjdump. Teaching render `3762951` started on a 2080 Ti on opencast. CAM_FRONT round trip passed at 30.09 dB PSNR and 2.38e−7 maximum absolute error against upstream. First TPV frame passed with 2.72 GiB peak allocated. Canceled A6000 fallback `3762936` and its scorer `3762946` after that frame, then chained 2080 Ti scorer `3762954` with afterok.
 - Matched scores, per-drive timings and panels are pending under `runs/ffgs/render-3762951/`.
 

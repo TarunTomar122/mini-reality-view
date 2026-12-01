@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 07:48 UTC — Six-view VACE checkpoint 500 shows roads and misses cars
+- Signed score job `3762999` completed for update 500. On 0468 (16 accepted), car F1 / recall / road IoU / ghosts per accepted tick were **0.000 / 0.000 / 0.420 / 0.000**. On 0043 (13 accepted), **0.000 / 0.000 / 0.775 / 0.000**. Pilot and A@20k scores reproduce the update-100 comparison on the identical ticks.
+- The tick-30 previews now show road and grass geometry on both scenes. They miss the surrounding traffic and the chase car has become a red block or strip. Labelled stills and both 17-frame MP4s are in `runs/vace_sixview/eval/step-00500/`.
+- Fit `3762955` passed update 760 at 0.935 s/update cumulative measured optimizer speed and 7.37 GiB peak CUDA reserved memory. Final score job `3763000` is chained to the fit with `afterok` for update 3,000.
+
 ## 2026-12-01 07:46 UTC — DrivingForward-SF matched TPV evaluation complete
 - Teaching jobs `3762951` (render and media, 24m 21s) and `3762954` (score, 6m 39s) completed on 2080 Ti. Signed scorer `764dd3ec95db` verified identical sets of 796 accepted frames and 173 placement ticks with A@20k seed 0 across the five drives.
 - Mean across drives, FF-GS / A@20k. Car F1 0.210 / 0.442, edge recall 0.135 / 0.416, road IoU 0.631 / 0.849, ghosts per accepted tick 3.652 / 2.162. FF-GS leads car F1 on scene-0285. The inspected panels show missing near-field coverage around the ego car.

@@ -20,6 +20,10 @@ case "${1:-render}" in
         ext/DrivingForward/.venv/bin/python scripts/ffgs_chase.py --out "$out"
         .venv/bin/python scripts/ffgs_chase.py --out "$out" --panels
         ;;
+    alpha)
+        out="runs/ffgs/alpha-$SLURM_JOB_ID"
+        ext/DrivingForward/.venv/bin/python scripts/ffgs_chase.py --out "$out" --alpha
+        ;;
     score)
         out=${2:?render directory required}
         .venv/bin/python scripts/score_rgb.py --rgb "$out/rgb" --out "$out/score.json"
@@ -55,7 +59,7 @@ print(json.dumps(summary, indent=2))
 PY
         ;;
     *)
-        echo "Expected render or score" >&2
+        echo "Expected render, alpha or score" >&2
         exit 2
         ;;
 esac

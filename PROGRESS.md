@@ -1,5 +1,19 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 08:17 UTC — Difix leaves the FF-GS foreground gaps
+
+- Teaching jobs `3763008` (opacity, 18m 37s) and `3763011` (Difix, signed scoring and stills, 18m 05s) completed on 2080 Ti. The extra raster pass accumulates opacity with white splats over black. The signed scorer `764dd3ec95db` matched 796 accepted frames and 173 placement ticks from all five drives against raw FF-GS and A@20k seed 0.
+- Pixels with accumulated opacity below 0.10 covered 40.8% of the evaluated images. Of those pixels, 99.3% were near white (all channels at least 245) in the raw renders and 96.6% stayed near white after Difix. The three inspected stills still have blank foregrounds. Scene-0285 improved from 0.332 to 0.359 car F1 and from 0.642 to 0.755 road IoU.
+
+| Arm | Car F1 | Edge recall | Road IoU | Ghosts / accepted tick | Median GPU s/frame |
+|---|---:|---:|---:|---:|---:|
+| FF-GS raw | 0.210 | 0.135 | 0.631 | 3.652 | 0.253 render |
+| FF-GS + Difix | 0.211 | 0.142 | 0.648 | 3.351 | +0.164 repair |
+| A@20k | 0.442 | 0.416 | 0.849 | 2.162 | 1.626, prior 2080 Ti benchmark |
+
+- Difix ran offline at step 199 with seed 0. The reference-trained checkpoint was absent from the cache. The initial opacity-masked SD 1.5 job `3763012` stopped before inference because offline snapshot lookup required optional files. The retry uses the verified cached model index and waits for the account queue to have fewer than 16 lines.
+- Difix stills `scene-0285_t0095.png`, `scene-0468_t0100.png`, and `scene-0396_t0090.png` are in cluster `runs/ffgs/difix-3763008/difix/panels/` and local `pulled/ffgs/difix/difix/panels/`. The cluster arm directory also holds `score.json`, `timing.json`, and `matched_summary.json`.
+
 ## 2026-12-01 08:09 UTC — tick: six-view fit at update 2,200 (loss 0.076); Difix / inpaint fill of the splatting holes running
 - mrv-vace-sixview-fit 3762955: update 2,200, loss 0.0759, 0.891 s / update, 7.37 GiB peak; checkpoint 2200 saved; the update-3,000 score (3763000) is chained. Looked at the update-500 still (scene-0468 t30, pulled/vace_sixview/500/scene-0468/t0030.png): road and grass layout drawn, no traffic, the chase car a red block. Early; no verdict.
 - Splatting hole-fill (Codex): mrv-ffgs-alpha 3763008 (coverage masks) and mrv-ffgs-difix 3763011 running; mrv-ffgs-inpaint 3763012 chained.

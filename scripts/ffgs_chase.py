@@ -161,6 +161,15 @@ class SingleFrame:
         return self.render_gaussians(fx, fy, h, w, view, projection, center,
                                      xyz, None, rotation, scale, opacity, sh, BG)
 
+    def coverage(self, fields, target, wh):
+        fx, fy, view, projection, center = target
+        w, h = wh
+        xyz, rotation, scale, opacity, _ = fields
+        # White splats on black accumulate exactly the rasterizer's opacity weights.
+        white = torch.ones_like(xyz)
+        return self.render_gaussians(fx, fy, h, w, view, projection, center,
+                                     xyz, white, rotation, scale, opacity, None, [0.0, 0.0, 0.0])[0]
+
     def roundtrip(self, inputs, fields, outputs, path):
         k = inputs["K", 0][0, 0].cpu().numpy()
         extr = inputs["extrinsics_inv"][0, 0]
@@ -185,7 +194,7 @@ class SingleFrame:
         print(f"ROUNDTRIP_OK upstream_max_error={max_error:.7g} psnr={psnr:.2f} {path}", flush=True)
         return {"psnr_db": float(psnr), "upstream_max_abs_error": max_error}
 
-    def chase_frame(self, inputs):
+    def chase_frame(self, inputs, coverage=False):
         torch.cuda.synchronize()
         start = time.perf_counter()
         fields, _ = self.predict(inputs)
@@ -194,7 +203,12 @@ class SingleFrame:
         frame = self.render(fields, self.chase, CHASE_WH)[:, CROP_TOP:, :]
         torch.cuda.synchronize()
         rendered = time.perf_counter()
-        return u8(frame), (inferred - start, rendered - start)
+        alpha = None
+        if coverage:
+            alpha = self.coverage(fields, self.chase, CHASE_WH)[CROP_TOP:]
+            assert torch.isfinite(alpha).all() and 0 <= alpha.min() <= alpha.max() <= 1.00001
+            alpha = alpha.half().cpu()
+        return u8(frame), (inferred - start, rendered - start), alpha
 
 
 def u8(tensor):
@@ -267,7 +281,10 @@ def infer(a):
         fields, outputs = model.predict(inputs)
         model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
         rgb_image(u8(model.render(fields, model.chase, CHASE_WH)[:, CROP_TOP:])).save(a.out / "chase.png")
-        _, (forward, chase) = model.chase_frame(inputs)
+        if a.alpha:
+            alpha = model.coverage(fields, model.chase, CHASE_WH)[CROP_TOP:]
+            Image.fromarray(u8(alpha).numpy()).save(a.out / "alpha.png")
+        _, (forward, chase), _ = model.chase_frame(inputs)
         print(f"TIMING forward_s={forward:.4f} with_raster_s={chase:.4f}", flush=True)
         return
 
@@ -296,6 +313,8 @@ def infer(a):
         assert ref.get("src_ticks", ref["ticks"]).tolist() == ticks
         index = SceneIndex(nusc, scene)
         frames = torch.zeros(len(ticks), 3, KH - CROP_TOP, KW, dtype=torch.uint8)
+        if a.alpha:
+            ref["alpha"] = torch.zeros(len(ticks), KH - CROP_TOP, KW, dtype=torch.float16)
         elapsed = {}
         placements = []
         print(f"RENDER {scene} accepted={int(accepted.sum())}/{len(ticks)}", flush=True)
@@ -308,7 +327,9 @@ def infer(a):
             if tick % 5 == 0:
                 placements.append(tick)
             inputs = batch(tick_geometry(index, manifest[scene][tick]))
-            image, elapsed[tick] = model.chase_frame(inputs)
+            image, elapsed[tick], alpha = model.chase_frame(inputs, a.alpha)
+            if a.alpha:
+                ref["alpha"][i] = alpha
             if scene == DRIVES[0] and len(elapsed) == 1:
                 peak_gib = torch.cuda.max_memory_allocated() / 2**30
                 print(f"CHASE_OK {scene} tick={tick} peak_allocated_gib={peak_gib:.2f}", flush=True)
@@ -393,6 +414,7 @@ def main():
     p.add_argument("--scene")
     p.add_argument("--tick", type=int)
     p.add_argument("--panels", action="store_true")
+    p.add_argument("--alpha", action="store_true", help="Save accumulated opacity with the RGB")
     p.add_argument("--chase", choices=("tpv", "low"), default="tpv")
     p.add_argument("--camera-check", action="store_true", help="Save the TPV ego-hull overlay without running inference")
     a = p.parse_args()

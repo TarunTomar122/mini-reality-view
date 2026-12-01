@@ -1,5 +1,16 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 09:09 UTC — looked at the aligned-control update-500 stills: placement follows the guide on sim input
+- 0043 t30 (pulled/vace_aligned/previews/step-00500/aligned/panels/scene-0043/t0030.png): lead car, left barriers + cones, the two people and the cyclist on the right all sit where the key has them; far truck left. 0468 t30: the farther silver car and the crosswalk in place; the nearer silver car only half drawn (the guide shows only its far half; it sits under the uncovered foreground); right barriers present. A clear change from the token model (no traffic placed). Sim-input previews only; the scores (incl. the wrong-scene control and real DrivingForward transfer) come at 3,000 (chained 3763172 / 3763173). Published on the live page.
+
+## 2026-12-01 09:08 UTC — Update-500 aligned previews place visible traffic
+- Fit `3763171` saved checkpoint 700 at 0.392 s/update, 7.12 GiB peak reserved. At update 500 and tick 30, 0468 shows the farther silver car and crosswalk in the guide's positions, with a partial nearer silver car and the red ego car in the uncovered foreground. 0043 shows the lead car, roadside barriers and people in the guide's positions.
+- Early stills are under `pulled/vace_aligned/previews/`. Placement scores and the wrong-scene comparison will use checkpoint 3,000.
+
+## 2026-12-01 09:04 UTC — Aligned control export complete and VACE fit at update 240
+- Sim export `3763168` finished in 18m 13s. It wrote six synchronized metric RGB-D streams and a 512×288 projected guide for 776 training ticks across eight scenes and all 34 held-out ticks. Fit `3763171` verified the pretrained shards, cached the original 88 windows in order, and saved checkpoint 200. Through update 240 it averaged 0.439 s/update with 7.12 GiB peak reserved. The two update-100 previews rendered.
+- Full-resolution DrivingForward export `3763170` finished in 18m 31s. Cropping the new 512×288 RGB to the scorer region reproduces the existing FF-GS RGB exactly on all 796 accepted frames and 173 placement ticks. The uncropped opacity at ≥0.10 covers 59.5%–68.7% across the five drives.
+
 ## 2026-12-01 09:01 UTC — Masked SD 1.5 fills FF-GS gaps and invents lane markings
 
 - Teaching job `3763146` completed on a 2080 Ti in 33m 32s, including inference, scoring and media. The signed scorer `764dd3ec95db` matched all four arms on 796 accepted frames and 173 placement ticks across five drives. Raw RGB and the opacity rerender were byte-identical on the accepted frames.

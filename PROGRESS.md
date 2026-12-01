@@ -2605,3 +2605,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - Code written: mrv/nusc.py, mrv/model.py (45M DiT), scripts/stage1_look.py, make_targets.py, encode.py, train.py; slurm/setup_env.sh, py.sbatch.
 - Cluster ~/mini-reality-view: nuScenes-mini downloading/unpacking to data/nuscenes; .venv installing (logs/setup_env.log).
 - Next: stage 1 look (runs/stage1), stage 2 targets on mini (data/targets_lidar), stage 3 encode (GPU), stage 4 train (test scenes scene-0553, scene-1077), stage 5 --prev.
+
+- **01 Dec 14:31 UTC** Sim data check sped up: the single-core rerun (3763813) was on track for ~5 h, so a parallel version (`scripts/vace_aligned_verify_parallel.py`, 8 cores, same checks, same output files) runs as 3763882, at 19/144 drives after 2.5 min. Mixed fit 3763558 now starts when EITHER check finishes OK.

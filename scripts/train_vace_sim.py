@@ -2,15 +2,17 @@
 
 import argparse
 from contextlib import nullcontext
+from datetime import timedelta
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import random
 import shutil
 import signal
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanVACETransformer3DModel
@@ -19,8 +21,10 @@ import numpy as np
 from peft import LoraConfig
 from PIL import Image, ImageDraw
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.parallel import DistributedDataParallel
 
 from mrv.guide import CAMS, CROP
 from mrv.vace_windows import FRAMES, scene_windows
@@ -41,6 +45,10 @@ SIXVIEW_FORMAT = "sim-sixview-v1"
 def request_stop(*_):
     global STOP
     STOP = True
+
+
+def stop_requested(args):
+    return STOP or (args.stop_file is not None and args.stop_file.is_file())
 
 
 def open_rgb(path, size):
@@ -97,9 +105,15 @@ def predict(model, latent, timestep, context, text):
 
 
 def atomic_save(state, path):
-    staged = path.with_suffix(".partial")
-    torch.save(state, staged)
-    staged.replace(path)
+    # Cache helpers and the fit can encode the same missing window.
+    payload = NamedTemporaryFile(dir=path.parent, suffix=".partial", delete=False)
+    staged = Path(payload.name)
+    try:
+        with payload:
+            torch.save(state, payload)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def save_checkpoint(path, parameters, optimizer, step, identity, rng, generator):
@@ -168,7 +182,7 @@ def render(model, vae, source, keys, context, text, real_rows, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["train", "render", "self-test"])
+    parser.add_argument("mode", choices=["train", "render", "mix-preview", "self-test"])
     parser.add_argument("--data", type=Path, default=Path("data/sim_vace_nov30"))
     parser.add_argument("--train-archive", type=Path, help="Stage a verified training export on the compute node")
     parser.add_argument("--out", type=Path)
@@ -190,6 +204,8 @@ def main():
                                 help="Hash the pinned transformer in place before loading")
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--preview-after-fit", type=Path, help="Render a native-game dev preview in the fit job")
+    parser.add_argument("--skip-previews", action="store_true", help="Save checkpoints without running fit previews")
+    parser.add_argument("--ddp", action="store_true", help="Run mixed training under single-node torchrun")
     parser.add_argument("--save_every", type=int, default=100)
     parser.add_argument("--scene", default="scene-0468")
     parser.add_argument("--first", type=int, default=22)
@@ -236,8 +252,19 @@ def main():
         parser.error("--aligned-windows requires aligned training with no staged archive")
     if bool(args.real_train) != bool(args.init_checkpoint):
         parser.error("Mixed training requires --real-train and --init-checkpoint together")
-    if args.real_train and (not args.aligned_windows or not args.preview_after_fit or not args.preview_steps):
-        parser.error("Mixed training requires verified aligned windows and scheduled previews")
+    if args.real_train and (not args.aligned_windows or
+                            (not args.skip_previews and (not args.preview_after_fit or not args.preview_steps))):
+        parser.error("Mixed training requires verified aligned windows and either scheduled previews or --skip-previews")
+    if args.mode == "mix-preview" and (not args.aligned_sim or not args.checkpoint):
+        parser.error("mix-preview requires --aligned-sim and --checkpoint")
+    if args.skip_previews and args.mode != "train":
+        parser.error("--skip-previews is only valid for training")
+    if args.ddp and (args.mode != "train" or not args.real_train or not args.skip_previews or
+                     int(os.environ.get("LOCAL_WORLD_SIZE", 1)) < 2 or
+                     os.environ.get("LOCAL_WORLD_SIZE") != os.environ.get("WORLD_SIZE")):
+        parser.error("--ddp requires single-node torchrun with mixed training and --skip-previews")
+    stop_file = os.environ.get("MRV_VACE_STOP_FILE") if args.ddp else None
+    args.stop_file = Path(stop_file) if stop_file else None
     signal.signal(signal.SIGUSR1, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     args.dev_data = args.data
@@ -309,9 +336,12 @@ def encode_training(args, windows, identity, vae, dtype, device, sim_targets=Non
         from vace_aligned import encode_context, sim_inputs, train_real_inputs
     condition_shape = (1, 96, 5, 36, 64) if args.aligned_sim else (13_440, 80)
     for index, (scene, first) in enumerate(windows, 1):
-        if STOP:
+        if stop_requested(args):
             break
         path = cache / f"{scene}-{first:04d}.pt"
+        if args.ddp and path.is_file():
+            cached.append(path)
+            continue
         if path.is_file():
             pair = torch.load(path, map_location="cpu", weights_only=True)
         else:
@@ -321,7 +351,10 @@ def encode_training(args, windows, identity, vae, dtype, device, sim_targets=Non
                 keys = load_keys(args.data, scene, first, args.size)
                 target = wan_encode(vae, as_video(keys, device)).cpu().to(dtype)
             else:
-                target = sim_targets[index - 1][0]
+                sim_pair = sim_targets[index - 1]
+                if args.ddp:
+                    sim_pair = torch.load(sim_pair, map_location="cpu", weights_only=True, mmap=True)
+                target = sim_pair[0]
             ticks = range(first, first + FRAMES)
             if sim_targets is not None:
                 condition = encode_context(vae, *train_real_inputs(args.real_train, scene, ticks)).cpu().to(dtype)
@@ -336,10 +369,20 @@ def encode_training(args, windows, identity, vae, dtype, device, sim_targets=Non
                 print(f"Camera/target cache {index}/{len(windows)}", flush=True)
         if pair[0].shape != (1, 16, 5, 36, 64) or pair[1].shape != condition_shape:
             raise ValueError(f"Invalid camera/target cache: {path}")
-        cached.append(pair)
+        cached.append(path if args.ddp else pair)
     print(f"Camera/target cache {len(cached)}/{len(windows)} ({encoded} encoded, {len(cached)-encoded} reused)",
           flush=True)
     return cached
+
+
+def build_training_cache(args, windows, identity, vae, dtype, device):
+    cached = encode_training(args, windows, identity, vae, dtype, device)
+    real_cached = None
+    if args.real_train and not stop_requested(args):
+        real_cached = encode_training(args, windows, identity, vae, dtype, device, sim_targets=cached)
+        if not stop_requested(args) and len(real_cached) != len(cached):
+            raise ValueError("Expected one real control window per sim window")
+    return cached, real_cached
 
 
 def cached_transformer_files(revision):
@@ -474,7 +517,29 @@ def render_development(args, model, vae, zero, text, dev, projection=None, nusc=
 
 
 def run(args):
-    device = torch.device("cuda")
+    if not args.ddp:
+        run_on_device(args, torch.device("cuda"), rank=0)
+        return
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    # Other ranks wait while rank zero finishes any missing latent cache entries.
+    dist.init_process_group("nccl", timeout=timedelta(hours=6))
+    try:
+        run_on_device(args, device, dist.get_rank())
+    finally:
+        dist.destroy_process_group()
+
+
+def run_on_device(args, device, rank):
+    stop_signal = torch.zeros((), device=device, dtype=torch.int32) if args.ddp else None
+
+    def training_stopped():
+        if stop_signal is None:
+            return STOP
+        stop_signal.fill_(stop_requested(args))
+        dist.all_reduce(stop_signal, op=dist.ReduceOp.MAX)
+        return bool(stop_signal.item())
+
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
     size = (512, 288)
     args.size = size
@@ -534,17 +599,15 @@ def run(args):
         identity["windows_sha256"] = hashlib.sha256(json.dumps(window_identity).encode()).hexdigest()
         if checkpoint and checkpoint["identity"] != identity:
             raise ValueError("Checkpoint data or model identity changed")
-        (args.out / "windows.json").write_text(json.dumps({"identity": identity, "windows": windows}, indent=2))
-        cached = encode_training(args, windows, identity, vae, dtype, device)
-        real_cached = None
-        if args.real_train and not STOP:
-            real_cached = encode_training(args, windows, identity, vae, dtype, device, sim_targets=cached)
-            if not STOP and len(real_cached) != len(cached):
-                raise ValueError("Expected one real control window per sim window")
-        if STOP:
+        if rank == 0:
+            (args.out / "windows.json").write_text(json.dumps({"identity": identity, "windows": windows}, indent=2))
+            cached, real_cached = build_training_cache(args, windows, identity, vae, dtype, device)
+        if training_stopped():
             return
+        if rank:
+            cached, real_cached = build_training_cache(args, windows, identity, vae, dtype, device)
         print(f"Encoded {len(cached)} synchronized training windows", flush=True)
-        if not args.real_train:
+        if not args.real_train or args.skip_previews:
             del vae
         torch.cuda.empty_cache()
 
@@ -558,7 +621,7 @@ def run(args):
     projection = SixViewContext().to(device) if args.sixview else None
     if projection is not None:
         parameters.update({f"camera_projection.{name}": p for name, p in projection.named_parameters()})
-    if args.mode == "train":
+    if args.mode in ("train", "mix-preview"):
         for p in parameters.values():
             p.data = p.data.float()
     if checkpoint or init:
@@ -578,6 +641,19 @@ def run(args):
         raise ValueError("Unexpected VACE context channel count")
     # Keep text constant so the camera video's contribution is measurable.
     text = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
+    if args.mode == "mix-preview":
+        if "real_windows_sha256" not in checkpoint["identity"]:
+            raise ValueError("Expected a mixed fit checkpoint")
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            mix_preview(args, checkpoint["step"], model, vae, text, partitions["dev"],
+                        args.out, args.checkpoint_sha256)
+        except torch.cuda.OutOfMemoryError:
+            print("MIX_PREVIEW_CUDA_OOM", flush=True)
+            raise
+        finally:
+            print(f"Eval peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GiB", flush=True)
+        return
     if args.mode == "render":
         if args.aligned_sim:
             render_aligned(args, model, vae, text, partitions["dev"])
@@ -592,6 +668,10 @@ def run(args):
 
     model.train()
     model.enable_gradient_checkpointing()
+    if args.ddp:
+        model = DistributedDataParallel(model, device_ids=[device.index])
+        if rank == 0:
+            print(f"DDP training on {dist.get_world_size()} GPUs", flush=True)
     optimizer = torch.optim.AdamW(parameters.values(), lr=1e-4)
     rng = random.Random(args.seed)
     generator = torch.Generator(device=device).manual_seed(args.seed)
@@ -604,25 +684,33 @@ def run(args):
     complete = saved = start_step
     blank = blank_context(size, text) if projection is not None else None
     update_seconds = 0.0
-    if args.real_train and start_step in args.preview_steps:
-        mix_preview(args, start_step, model, vae, text, partitions["dev"])
+    if args.real_train and not args.skip_previews and start_step in args.preview_steps:
+        mix_fit_preview(args, start_step, model, vae, text, partitions["dev"])
         model.train()
     torch.cuda.reset_peak_memory_stats()
     for step in range(start_step + 1, args.steps + 1):
-        if STOP:
+        if training_stopped():
             break
         started = perf_counter()
         optimizer.zero_grad(set_to_none=True)
+        # Rank zero keeps the checkpoint RNG stream. Other ranks derive theirs from rank and update.
+        if rank:
+            rng.seed(f"{args.seed}:{step}:{rank}")
+            generator.manual_seed(rng.getrandbits(63))
         domains = (cached, real_cached) if args.real_train else (cached,)
         loss = torch.zeros((), device=device)
-        for domain in domains:
-            x0, condition = (tensor.to(device) for tensor in rng.choice(domain))
+        for index, domain in enumerate(domains):
+            pair = rng.choice(domain)
+            if args.ddp:
+                pair = torch.load(pair, map_location="cpu", weights_only=True, mmap=True)
+            x0, condition = (tensor.to(device) for tensor in pair)
             context = blank if projection is not None else condition
             conditioned_text = projection(text, condition) if projection is not None else text
             sigma = sigma_shift(torch.rand(1, device=device, generator=generator), 3.0)
             noise = torch.randn(x0.shape, device=device, generator=generator)
             latent = torch.lerp(x0.float(), noise, sigma.view(1, 1, 1, 1, 1))
-            with attention_context(args.sixview):
+            sync = model.no_sync() if args.ddp and index == 0 else nullcontext()
+            with sync, attention_context(args.sixview):
                 prediction = predict(model, latent, sigma * 1000, context, conditioned_text)
                 example_loss = F.mse_loss(prediction, noise - x0.float()) / len(domains)
                 example_loss.backward()
@@ -634,7 +722,11 @@ def run(args):
             torch.cuda.synchronize()
         update_seconds += perf_counter() - started
         complete = step
-        if step == start_step + 1 or step % 20 == 0:
+        report = step == start_step + 1 or step % 20 == 0
+        if report and args.ddp:
+            dist.all_reduce(loss)
+            loss /= dist.get_world_size()
+        if report and rank == 0:
             extra = ""
             if projection is not None:
                 projection_grad = projection.projection.weight.grad.norm().item()
@@ -645,34 +737,40 @@ def run(args):
                 extra += (f"  {update_seconds / (step - start_step):.3f} s/update  "
                           f"peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GiB")
             print(f"step {step}  loss {loss.item():.5f}  grad {norm.item():.5f}" + extra, flush=True)
-        if step % args.save_every == 0:
+        if rank == 0 and step % args.save_every == 0:
             save_checkpoint(args.out / f"checkpoint-{step:05d}.pt", parameters, optimizer, step, identity, rng, generator)
             print(f"saved checkpoint {step}", flush=True)
             saved = step
-        if args.real_train and not STOP and step in args.preview_steps:
+        if args.real_train and not args.skip_previews and not STOP and step in args.preview_steps:
             optimizer.zero_grad(set_to_none=True)
-            mix_preview(args, step, model, vae, text, partitions["dev"])
+            mix_fit_preview(args, step, model, vae, text, partitions["dev"])
             model.train()
-        elif args.preview_after_fit and not STOP and step in args.preview_steps and step != args.steps:
+        elif not args.skip_previews and args.preview_after_fit and not STOP and step in args.preview_steps and step != args.steps:
             optimizer.zero_grad(set_to_none=True)
             preview_fit(args, step, model, text, partitions["dev"], projection)
             model.train()
-    if complete != saved:
+    if rank == 0 and complete != saved:
         save_checkpoint(args.out / f"checkpoint-{complete:05d}.pt", parameters, optimizer, complete, identity, rng, generator)
         print(f"saved checkpoint {complete}", flush=True)
-    if args.preview_after_fit and not args.real_train and not STOP and complete == args.steps:
+    if not args.skip_previews and args.preview_after_fit and not args.real_train and not STOP and complete == args.steps:
         optimizer.zero_grad(set_to_none=True)
         del optimizer, checkpoint
         preview_fit(args, complete, model, text, partitions["dev"], projection)
+    if args.ddp:
+        dist.barrier()
 
 
-def mix_preview(args, step, model, vae, text, dev):
-    from vace_aligned_score import matched, read, real_summary, sim_summary
-
+def mix_fit_preview(args, step, model, vae, text, dev):
     checkpoint = args.out / f"checkpoint-{step:05d}.pt"
     with checkpoint.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    root = args.preview_after_fit / f"step-{step:05d}"
+    mix_preview(args, step, model, vae, text, dev, args.preview_after_fit, digest)
+
+
+def mix_preview(args, step, model, vae, text, dev, preview_dir, digest):
+    from vace_aligned_score import matched, read, real_summary, sim_summary
+
+    root = preview_dir / f"step-{step:05d}"
     ffgs = Path("runs/vace_aligned/ffgs")
     baseline_dir = Path("runs/vace_aligned/real-eval")
     for arm, override in (("real", {"ffgs_control": ffgs, "stills_only": True}),
@@ -771,7 +869,7 @@ def self_test():
         save_checkpoint(path, parameters, optimizer, 1, {"conditioning": SIXVIEW_FORMAT},
                         random.Random(0), torch.Generator().manual_seed(0))
         checkpoint = torch.load(path, weights_only=True)
-        assert checkpoint["step"] == 1 and not path.with_suffix(".partial").exists()
+        assert checkpoint["step"] == 1 and not list(Path(temporary).glob("*.partial"))
         for name, tensor in (checkpoint["lora"] | checkpoint["camera_projection"]).items():
             torch.testing.assert_close(tensor, parameters[name])
         assert len(checkpoint["optimizer"]["state"]) == len(optimizer.state)

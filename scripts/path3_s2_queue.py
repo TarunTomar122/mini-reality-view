@@ -250,14 +250,18 @@ def poll(scenes):
     fit_step = 8000 if 2000 in finished else 2000
     if cached == names and gate and gate["pass"]:
         if not (RUN / "fit" / f"checkpoint-{fit_step:05d}.sha256.json").is_file():
-            job("fit", f"{fit_step:05d}", (fit_step,), gpu=FULL)
+            # Orchestrator 1 Dec 23:35: never idle behind another user's h200 job. Take the full h200 if free,
+            # else an RTX A6000 only if one is actually free; otherwise wait for whichever frees first.
+            gpu = FULL if resources[FULL] > 0 else AMPERE if resources[AMPERE] > 0 else None
+            if gpu:
+                job("fit", f"{fit_step:05d}", (fit_step,), gpu=gpu)
     elif control and not (RUN / "conditioning-proof-sealed.json").is_file():
         gpu = next((g for g in (AMPERE, MIG, FULL) if resources[g] > 0), None)
         if gpu:
             job("prove", args=(min(control), 5), gpu=gpu)
     batches("augment", (boxes & road) - control, 5, ("cpu",), 3)
     if (RUN / "conditioning-proof-sealed.json").is_file():
-        batches("cache", control - cached, 8, (AMPERE, MIG, FULL), 4)
+        batches("cache", control - cached, 8, (AMPERE, MIG, FULL), 6)
     batches("road", names - road, 5, (TURING, AMPERE, MIG), 10, priority=boxes)
     if gate and not gate["pass"] and cached == names:
         raise RuntimeError(f"Validation phase gate failed: {gate['pooled_drop_by_phase']}")

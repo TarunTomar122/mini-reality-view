@@ -77,9 +77,13 @@ def evaluate(args):
         sixview, _ = read_rollout(rollout_path)
         pilot_path = PILOT_INPUTS[scene]
         pilot, pilot_rgb_sha = read_rollout(pilot_path)
+        pilot_scene = pilot.get("camera_scene")
+        if pilot_scene is None and pilot["method"] == "vace-game":
+            # The original matched render predates the explicit camera-source field.
+            pilot_scene = pilot_path.stem.removesuffix("_s0")
         if (sixview["method"], sixview["camera_scene"], sixview["checkpoint_sha256"]) != (
             "vace-sixview", scene, sixview_sha
-        ) or (pilot["camera_scene"], pilot["checkpoint_sha256"]) != (scene, pilot_sha):
+        ) or (pilot_scene, pilot["checkpoint_sha256"]) != (scene, pilot_sha):
             raise ValueError(f"{scene}: unexpected camera source or checkpoint")
         for arm in (pilot, sixview):
             if arm["ticks"].tolist() != TICKS or arm["rgb"].dtype != torch.uint8 or (
@@ -92,6 +96,7 @@ def evaluate(args):
 
         # The swap used 0043 camera pixels and the same seed. Only its scoring metadata belonged to 0468.
         aligned_pilot = pilot | {
+            "camera_scene": scene,
             "ok": sixview["ok"], "hard": sixview["hard"], "restart": sixview["restart"],
             "source_sha256": pilot_rgb_sha, "source_path": str(pilot_path), "method": "vace-thumbnail-pilot",
         }

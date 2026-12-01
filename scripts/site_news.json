@@ -1,5 +1,13 @@
 [
  {
+  "when": "1 Dec, 09:30",
+  "text": "Started the big data export for the next, much longer training run: all 144 training drives from the simulator, about 28,000 moments, each with six camera pictures plus their depth, the projected chase-view picture and the game answer. It runs as 12 parallel jobs of about an hour each and gives about 3,200 training clips, 36 times more than the 88 used so far.",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "1 Dec, 09:08",
   "text": "Breakthrough on simulator input. VACE now gets the six cameras projected into the chase view (top right; black = nothing seen) instead of six separate pictures. After only 500 training steps it puts the lead car, the barriers, the cones, the people and the cyclist where the answer drawing has them. Earlier versions put no cars in the right place at all. These are simulator cameras; the real-camera test (with the splatting render as the projected picture) runs at step 3,000.",
   "img": "figs/vace_aligned_u500_0043.jpg",

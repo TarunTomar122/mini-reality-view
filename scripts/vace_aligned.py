@@ -217,7 +217,8 @@ def render_real(args, vae, sample, atomic_save, stopped):
     stills_only = getattr(args, "stills_only", False)
     for scene in DRIVES:
         path = rgb_dir / f"{scene}_s0.pt"
-        if path.exists() and scene in timing:
+        video = args.out / "panels" / f"{scene}.mp4"
+        if path.exists() and scene in timing and (stills_only or video.exists()):
             previous = torch.load(path, map_location="cpu", weights_only=True)
             if previous["checkpoint_sha256"] != args.checkpoint_sha256:
                 raise ValueError(f"{scene}: existing output belongs to another checkpoint")

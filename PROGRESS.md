@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 08:09 UTC — tick: six-view fit at update 2,200 (loss 0.076); Difix / inpaint fill of the splatting holes running
+- mrv-vace-sixview-fit 3762955: update 2,200, loss 0.0759, 0.891 s / update, 7.37 GiB peak; checkpoint 2200 saved; the update-3,000 score (3763000) is chained. Looked at the update-500 still (scene-0468 t30, pulled/vace_sixview/500/scene-0468/t0030.png): road and grass layout drawn, no traffic, the chase car a red block. Early; no verdict.
+- Splatting hole-fill (Codex): mrv-ffgs-alpha 3763008 (coverage masks) and mrv-ffgs-difix 3763011 running; mrv-ffgs-inpaint 3763012 chained.
+
 ## 2026-12-01 07:48 UTC — Six-view VACE checkpoint 500 shows roads and misses cars
 - Signed score job `3762999` completed for update 500. On 0468 (16 accepted), car F1 / recall / road IoU / ghosts per accepted tick were **0.000 / 0.000 / 0.420 / 0.000**. On 0043 (13 accepted), **0.000 / 0.000 / 0.775 / 0.000**. Pilot and A@20k scores reproduce the update-100 comparison on the identical ticks.
 - The tick-30 previews now show road and grass geometry on both scenes. They miss the surrounding traffic and the chase car has become a red block or strip. Labelled stills and both 17-frame MP4s are in `runs/vace_sixview/eval/step-00500/`.

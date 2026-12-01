@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 12:56 UTC — tick: real FF-GS train renders 7 / 12 shards done, 5 running; sim verify at 95 / 144 scenes; mixed fit queued
+- mrv-ffgs-train-00..06 COMPLETED (52-60 min each); 07-11 running (~45 min in). mrv-vace-aligned-big-verify 3763239 is progressing, not stuck: 95 / 144 scenes verified (log updated 12:56, ~196-201 ticks each). mrv-vace-mix-fit 3763558 held until both finish.
+
 ## 2026-12-01 11:22 UTC — Mixed VACE fit queued behind verified train controls
 - Teaching H200 3g job `3763558` is held until all 12 real shards finish and the existing sim verify job `3763239` publishes `windows.json`. The fit saves every 500 updates and resumes from the latest atomic checkpoint after interruption. It scores the first five-drive real and two-drive sim-swap previews at mixed update 2,000.
 - At 11:28 UTC, seven active shards had written 3,754 atomic controls (3.877 GB). Across 2,143 rows shared with the original temporal manifest, timestamps, all six filenames, and exposure offsets matched exactly. The native 96-channel packing, float32 opacity threshold, and tiny VACE checkpoint tests passed.

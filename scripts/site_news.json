@@ -1,5 +1,13 @@
 [
  {
+  "when": "1 Dec, 20:56",
+  "text": "New direction (Path 3). The splatting input leaves a big blind spot right around our car and smears walls into ghost people, which kept the video model at about 0.22 car placement. Stopped that run at step 16,566. Now building a clean chase-view input instead: a camera-only 3D detector finds every car, person and cone in the 6 real cameras and draws them as crisp 3D shapes, and only the real road surface (with its crosswalks and lane lines) is painted underneath, so buildings can't smear in. First test is on 5 drives none of our models has ever seen; the video model then learns to turn that clean input into the game view.",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "1 Dec, 20:03",
   "text": "Real cameras in, game view out, and now with the cars. Car placement on the 5 real test drives climbed from 0.10 at step 2,000 to 0.22-0.24 at steps 8,000-12,000: better than splatting alone (0.21) and the previous model (0.23), though still behind our best (0.44, which only works on game input). In this drive (step 12,000) the real car right beside us is drawn in the right spot as a game car, with the crosswalk ahead. On game input it still follows its input (0.67 / 0.92 vs 0.00 when swapped). Still messy: smudgy extra objects at the roadside. Training finishes 20,000 steps around 21:00 UTC.",
   "img": "figs/vace_mix_u12000_0468.jpg",

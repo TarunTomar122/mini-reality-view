@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Training VACE on a 50/50 mix of game input and REAL-camera splatting input, always with the game picture as the answer. It now draws the game world from real cameras and puts cars in: car placement on real drives went 0.10 -> 0.22-0.24 by step 12,000 (to beat: our best 0.44). Training ends at 20,000 steps around 21:00 UTC, with scores every 2,000 steps.",
- "img": "figs/vace_mix_u12000_0468.jpg",
+ "text": "Path 3: camera-only 3D detection (cars, people, cones as clean 3D shapes) + the real road surface painted on the ground -> a clean chase-view input with no blind spot near our car. Testing it on 5 unseen drives against our best model; then training the video model to turn it into the smooth game view.",
  "tags": [
   "video",
-  "splat"
- ]
+  "other"
+ ],
+ "img": "figs/vace_mix_u12000_0468.jpg"
 }

@@ -1,5 +1,12 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 06:16 UTC — cross-score: the thumbnail-input VACE pilot does not follow the cameras for cars; six-camera input check submitted
+- mrv-vace1130-cross-score2 3762894 (2080 Ti, 5m22s, scorer 764dd3ec95db, 12 shared accepted ticks, placement ticks 25 / 30 / 35). Same checkpoint 500, seed 0; "matched" = rendered from 0468's cameras, "swapped" = from 0043's cameras; each scored against both game references:
+  - vs 0468 reference: matched car F1 0.000 / recall 0.000 / road IoU 0.589 / 0.50 ghosts per tick; swapped car F1 0.182 / recall 0.038 / road IoU 0.530 / 1.17 ghosts.
+  - vs 0043 reference: matched car F1 0.000 / road IoU 0.822 / 0.50 ghosts; swapped (its own cameras) car F1 0.000 / road IoU 0.754 / 1.25 ghosts.
+  Reading: cars score ~0 whichever cameras are fed, and the render from 0468's cameras matches 0043's road better than the render from 0043's own cameras, so the pilot's road is largely a generic prior, not read from the 170x96 thumbnails. This closes the thumbnail pilot.
+- Six full-quality camera input (Codex 0b784a9; design council/vace-sixview-input.md): each 448x252 sim view VAE-encoded on its own (4 replicated rows -> 448x256), camera ID + calibration + timestamps per view, 13,440 camera tokens appended to VACE's cross-attention states via a learned 80->4096 projection; chase output stays 512x288. One-clip input check (no training) submitted: mrv-vace1130-sixview-input 3762897 (h200_1g) -> runs/vace_nov30/sixview-input-3762897 (size / PSNR report + lossless sheets at ticks 25 / 30 / 35).
+
 ## 2026-12-01 06:10 UTC — cross-score retried off a broken GPU node; six full-quality camera input path started
 - Cross-score 3762875 (2080 Ti) failed on damnii10 with "CUDA unknown error" at torch.cuda.get_device_name after writing the four cross-score input files (shared accepted ticks 22, 25, 27, 30-38). Resubmitted only the scoring step as mrv-vace1130-cross-score2 3762894 with --exclude=damnii10,damnii11 (14 account jobs before submit).
 - Started the owner's requirement (six views at full quality, each its own stream): Codex gpt-6.2-sol (high) builder designs the VACE input (council/vace-sixview-input.md) and builds a ONE-CLIP input check with no training: scene-0468 ticks 22-38, six 448x252 sim views, sizes entering the VAE recorded, VAE round-trip stills at ticks 25 / 30 / 35 for all six cameras, per-view PSNR. Training only after the stills show near cars, pedestrians and crosswalks intact.

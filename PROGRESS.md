@@ -2,7 +2,7 @@
 
 ## 2026-12-01 11:22 UTC — Mixed VACE fit queued behind verified train controls
 - Teaching H200 3g job `3763558` is held until all 12 real shards finish and the existing sim verify job `3763239` publishes `windows.json`. The fit saves every 500 updates and resumes from the latest atomic checkpoint after interruption. It scores the first five-drive real and two-drive sim-swap previews at mixed update 2,000.
-- Four render shards have each finished their first scene, totaling 774 uncropped RGB/opacity pairs across those completed scenes. Other active shards are past model load.
+- At 11:28 UTC, seven active shards had written 3,754 atomic controls (3.877 GB). Across 2,143 rows shared with the original temporal manifest, timestamps, all six filenames, and exposure offsets matched exactly. The native 96-channel packing, float32 opacity threshold, and tiny VACE checkpoint tests passed.
 
 ## 2026-12-01 11:17 UTC — Real DrivingForward training export started
 - Teaching RTX 2080 Ti jobs `3763535`–`3763546` cover the frozen 144 train scenes and 28,329 dense game keys under `runs/vace_aligned/big/train/keys`. The first seven started. The controller releases the other five as account slots open.

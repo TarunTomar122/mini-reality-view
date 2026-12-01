@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 08:55 UTC — Held-out RGB-D controls pass the TPV geometry check
+- In the two tick-30 stills, the z-buffer aligns visible traffic and road markings with the archived 512×288 game keys. Coverage is 46.3% on 0043 and 47.0% on 0468. The large foreground region, including most of the nearer silver car on 0468, has no projected sample. On the two ticks, replayed versus archived game key RGB differs by 0.058 and 0.046 mean absolute levels out of 255.
+- The native packer passed the CPU channel-order and coverage test. DrivingForward job `3763170` got 30.09 dB on the source-camera round trip and finished 0285. Sim export `3763168` had finished four of the eight training drives at the last verified cluster check. The VPN disconnected during export and the fit and evaluation jobs had already been submitted with Slurm dependencies.
+
 ## 2026-12-01 08:43 UTC — TPV-aligned VACE export and fit chain submitted
 - Teaching jobs `3763168` (six-camera metric depth export), `3763170` (full-frame DrivingForward RGB and opacity), `3763171` (H200 3g fit after sim export), `3763172` (sim aligned vs wrong-scene scoring), and `3763173` (real transfer after fit and opacity). The sim job exported both held-out clips. Training export and FF-GS rerender are underway.
 - The fit reuses the original eight-scene archive for the exact 88 targets and window ordering. A z-buffer projects six synchronized RGB-D streams into the 512×288 TPV grid. The native VACE encoder packs masked RGB and 64 mask channels. Checkpoints save every 100 updates with the optimizer and both random number generators.

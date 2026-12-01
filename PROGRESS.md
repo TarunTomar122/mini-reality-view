@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 07:19 UTC — Six-view VACE fit started on the H200
+- Teaching job `3762955` is running on saxa with one H200 3g (71 GB) slice. The guarded submission saw 12 lines in `squeue -u $USER`, including the header, and no duplicate fit. Log: `logs/mrv-vace-sixview-fit-3762955.out`.
+- Six 448×252 camera streams reach their own frozen Wan VAE encodes. The trainer caches 13,440 camera tokens and a 512×288 chase latent per window from the eight archived training scenes. It trains the 80→4096 projection plus the pilot's rank-16 VACE LoRA. CPU checks passed for native input tokens, gradients on both trainable components, and checkpoint serialization.
+- Target 3,000 updates. Atomic saves every 100 and on USR1 at the next completed update. Resubmit `slurm/vace_sixview_fit.sh` to resume. Fit previews are scheduled for updates 100, 500 and 3,000. `slurm/vace_sixview_eval.sh 100` runs the signed matched scorer and creates the two 2×2 comparisons. GPU update speed and scores pending.
+
 ## 2026-12-01 07:18 UTC — DrivingForward-SF matches the answer-key camera and runs on 2080 Ti
 - TPV is the default: eye (−7.5, 0, 2.4) m in ego axes, pitch −8°, yaw/roll 0°, 60° horizontal FOV, 512×288, crop the top 32 rows to 512×256. The scorer ego hull projects within 5.68e−14 px of the judge projection and encloses the drawn ego car on scene-0285 tick 100. See `runs/ffgs/render-3762951/camera_check_scene-0285_t0100.png`. The original low drone is available through `--chase low`.
 - Rebuilt the rasterizer in the DrivingForward venv with CUDA 11.3 and `TORCH_CUDA_ARCH_LIST="7.5;8.6"`. Verified both cubins with cuobjdump. Teaching render `3762951` started on a 2080 Ti on opencast. CAM_FRONT round trip passed at 30.09 dB PSNR and 2.38e−7 maximum absolute error against upstream. First TPV frame passed with 2.72 GiB peak allocated. Canceled A6000 fallback `3762936` and its scorer `3762946` after that frame, then chained 2080 Ti scorer `3762954` with afterok.

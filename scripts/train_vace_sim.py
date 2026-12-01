@@ -1,0 +1,589 @@
+"""Fit a VACE context LoRA on synchronized six-camera simulator clips."""
+
+import argparse
+from contextlib import nullcontext
+import hashlib
+import io
+import json
+from pathlib import Path
+import random
+import shutil
+import signal
+import subprocess
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanVACETransformer3DModel
+from huggingface_hub import hf_hub_download
+import numpy as np
+from peft import LoraConfig
+from PIL import Image, ImageDraw
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from mrv.guide import CAMS, CROP
+from mrv.wan_cond import sigma_shift, wan_decode, wan_encode
+from vace_sixview_input import SixViewContext, encode_sim_tokens
+
+
+BASE = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+VACE = "Wan-AI/Wan2.1-VACE-1.3B-diffusers"
+BASE_REVISION = "0fad780a534b6463e45facd96134c9f345acfa5b"
+FRAMES = 17
+TARGET_MODULES = (
+    r"vace_blocks\.\d+\.(attn[12]\.(to_q|to_k|to_v|to_out\.0)|ffn\.net\.(0\.proj|2)|proj_out)"
+)
+STOP = False
+SIXVIEW_FORMAT = "sim-sixview-v1"
+
+
+def request_stop(*_):
+    global STOP
+    STOP = True
+
+
+def open_rgb(path, size):
+    with Image.open(path) as image:
+        return image.convert("RGB").resize(size, Image.Resampling.LANCZOS)
+
+
+def load_keys(root, scene, first, size):
+    return np.stack([
+        np.asarray(open_rgb(root / "keys" / scene / f"t{tick:04d}.jpg", size))
+        for tick in range(first, first + FRAMES)
+    ])
+
+
+def load_window(root, scene, first, size, real_rows=None, converted=None, camera_scene=None):
+    camera_dir = root / "cams" / (camera_scene or scene)
+    width, height = size
+    tile_width = width // 3
+    tile_height = round(tile_width * 9 / 16)
+    vertical_pad = (height - tile_height * 2) // 2
+    grids = []
+    for tick in range(first, first + FRAMES):
+        stem = f"t{tick:04d}"
+        grid = Image.new("RGB", size)
+        if converted is not None:
+            paths = [converted / f"{stem}_{name}.png" for name in CAMS]
+        elif real_rows is not None:
+            paths = [Path("data/nuscenes_full") / name for name in real_rows[tick]["files"]]
+        else:
+            paths = [camera_dir / f"{stem}_{name}.jpg" for name in CAMS]
+        for view, path in enumerate(paths):
+            tile = open_rgb(path, (tile_width, tile_height))
+            grid.paste(tile, (view % 3 * tile_width, vertical_pad + view // 3 * tile_height))
+        grids.append(np.asarray(grid))
+    return np.stack(grids), load_keys(root, scene, first, size)
+
+
+def scene_windows(root, allowed):
+    windows = []
+    for scene in sorted(allowed):
+        scene_root = root / "keys" / scene
+        if not (scene_root / "DONE").is_file():
+            continue
+        ticks = json.loads((scene_root / "ticks.json").read_text())["ticks"]
+        length = len(ticks)
+        if sorted(map(int, ticks)) != list(range(length)):
+            raise ValueError(f"{scene}: noncontiguous tick manifest")
+        windows.extend((scene, start) for start in range(5, length - FRAMES + 1, 8))
+    return windows
+
+
+def as_video(images, device):
+    return torch.from_numpy(images).to(device).permute(3, 0, 1, 2)[None].float().div_(127.5).sub_(1)
+
+
+def encode_source(vae, source, zero, device):
+    source_latent = wan_encode(vae, as_video(source, device))
+    # VACE source-video conditioning, with all pixels marked editable.
+    mask_latent = torch.ones_like(source_latent[:, :1]).expand(-1, 64, -1, -1, -1)
+    return torch.cat((zero, source_latent, mask_latent), dim=1)
+
+
+def predict(model, latent, timestep, context, text):
+    return model(
+        hidden_states=latent.to(context.dtype), timestep=timestep,
+        encoder_hidden_states=text, control_hidden_states=context, return_dict=False
+    )[0].float()
+
+
+def atomic_save(state, path):
+    staged = path.with_suffix(".partial")
+    torch.save(state, staged)
+    staged.replace(path)
+
+
+def save_checkpoint(path, parameters, optimizer, step, identity, rng, generator):
+    state = {
+        "step": step, "identity": identity, "optimizer": optimizer.state_dict(),
+        "rng": rng.getstate(), "generator": generator.get_state(),
+        "lora": {name: p.detach().cpu() for name, p in parameters.items() if not name.startswith("camera_projection.")},
+    }
+    if identity.get("conditioning") == SIXVIEW_FORMAT:
+        state["camera_projection"] = {
+            name: p.detach().cpu() for name, p in parameters.items() if name.startswith("camera_projection.")
+        }
+    atomic_save(state, path)
+
+
+@torch.no_grad()
+def render(model, vae, source, keys, context, text, real_rows, args):
+    device = context.device
+    scheduler = UniPCMultistepScheduler.from_pretrained(
+        VACE, subfolder="scheduler", revision=args.revision, local_files_only=True
+    )
+    scheduler.set_timesteps(args.sample_steps, device=device)
+    generator = torch.Generator(device=device).manual_seed(args.seed)
+    shape = (1, 16, context.shape[2], context.shape[3], context.shape[4])
+    latent = torch.randn(shape, device=device, generator=generator)
+    with attention_context(args.sixview):
+        for t in scheduler.timesteps:
+            velocity = predict(model, latent, t[None], context, text)
+            latent = scheduler.step(velocity, t, latent, return_dict=False)[0]
+    rgb = wan_decode(vae, latent)[0].permute(1, 2, 3, 0)
+    rgb = (rgb.add(1).mul(127.5)).round().byte().cpu().numpy()
+    args.out.mkdir(parents=True, exist_ok=True)
+    ticks = list(range(args.first, args.first + FRAMES))
+    ok = [real_rows[tick]["ok"] for tick in ticks]
+    atomic_save({
+        "rgb": torch.from_numpy(rgb[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
+        "ticks": torch.tensor(ticks), "ok": torch.tensor(ok), "hard": torch.zeros(FRAMES, dtype=torch.bool),
+        "restart": torch.arange(FRAMES).eq(0),
+        "method": "vace-sixview" if args.sixview else f"vace-{args.input}",
+        "camera_scene": args.camera_scene,
+        "revision": args.revision, "checkpoint_sha256": args.checkpoint_sha256,
+        "sample_steps": args.sample_steps, "precision": str(context.dtype),
+    }, args.out / f"{args.scene}_s{args.seed}.pt")
+    source_label = {"game": "Six game cameras", "real": "Six real cameras",
+                    "converted": "Six learned game-style views",
+                    "game-swapped": f"Six game cameras from {args.camera_scene}"}[args.input]
+    stills = args.out / (f"{args.scene}-frames-s{args.seed}" if args.sixview else f"frames-s{args.seed}")
+    stills.mkdir(exist_ok=True)
+    for index, (generated, target, grid) in enumerate(zip(rgb, keys, source, strict=True)):
+        stem = f"t{args.first + index:04d}"
+        Image.fromarray(generated).save(stills / f"{stem}.png")
+        width, height = args.size
+        sheet = Image.new("RGB", (width * 3, height + 24), "#151c23")
+        draw = ImageDraw.Draw(sheet)
+        for col, (label, pixels) in enumerate(zip(
+            (source_label, "VACE chase", "Game reference"), (grid, generated, target), strict=True
+        )):
+            draw.text((col * width + 8, 5), label, fill="white")
+            sheet.paste(Image.fromarray(pixels), (col * width, 24))
+        sheet.save(stills / f"{stem}_compare.jpg", quality=94)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["train", "render", "self-test"])
+    parser.add_argument("--data", type=Path, default=Path("data/sim_vace_nov30"))
+    parser.add_argument("--train-archive", type=Path, help="Stage a verified training export on the compute node")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--revision", help="Immutable VACE snapshot revision")
+    parser.add_argument("--sixview", action="store_true", help="Condition on six native-resolution sim streams")
+    parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--stage-transformer", action="store_true",
+                        help="Copy and verify the pinned transformer on compute-node tmpfs before loading")
+    parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--preview-after-fit", type=Path, help="Render a native-game dev preview in the fit job")
+    parser.add_argument("--save_every", type=int, default=100)
+    parser.add_argument("--scene", default="scene-0468")
+    parser.add_argument("--first", type=int, default=22)
+    parser.add_argument("--input", choices=["game", "real", "converted", "matched"], default="game")
+    parser.add_argument("--converted", type=Path)
+    parser.add_argument("--swap-scene", help="Render matched and wrong-scene game cameras with the same noise")
+    parser.add_argument("--sample_steps", type=int, default=24)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seeds", type=int, nargs="+", help="Render multiple seeds with one GPU model load")
+    args = parser.parse_args()
+    if args.mode == "self-test":
+        self_test()
+        return
+    if args.out is None or not args.revision:
+        parser.error("train and render require --out and --revision")
+    if args.sixview and (args.input != "game" or args.swap_scene):
+        parser.error("--sixview uses native game cameras from the requested scene")
+    if args.sixview and args.mode == "render" and not args.checkpoint:
+        parser.error("--sixview render requires a trained checkpoint")
+    if args.preview_steps and (not args.preview_after_fit or args.save_every <= 0 or any(
+        step <= 0 or step % args.save_every or step > args.steps for step in args.preview_steps
+    )):
+        parser.error("--preview-steps requires --preview-after-fit and saved checkpoint steps")
+    if args.swap_scene and (args.mode != "render" or args.input != "game" or not args.checkpoint):
+        parser.error("--swap-scene requires a checkpoint and game render mode")
+    if (args.converted is not None) != (args.input in ("converted", "matched")):
+        parser.error("--converted is required with --input converted or matched")
+    if args.mode == "train" and (args.input != "game" or args.save_every <= 0 or args.seeds):
+        parser.error("training requires game inputs, a positive checkpoint interval, and a single seed")
+    if args.mode == "train" and not args.checkpoint and any(args.out.glob("checkpoint-*.pt")):
+        parser.error("training output already has checkpoints; pass --checkpoint or choose a new directory")
+    if args.train_archive and args.mode != "train":
+        parser.error("--train-archive is only for the training split")
+    if args.preview_after_fit and args.mode != "train":
+        parser.error("--preview-after-fit is only valid for training")
+    signal.signal(signal.SIGUSR1, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    args.dev_data = args.data
+    args.archive_sha256 = None
+    if args.train_archive:
+        if args.sixview:
+            with args.train_archive.open("rb") as payload:
+                args.archive_sha256 = hashlib.file_digest(payload, "sha256").hexdigest()
+        with TemporaryDirectory(prefix="mrv-vace-", dir="/dev/shm") as scratch:
+            subprocess.run(["tar", "-xf", str(args.train_archive), "-C", scratch], check=True)
+            args.data = Path(scratch)
+            print("Staged the training images on the compute node", flush=True)
+            if not STOP:
+                run(args)
+    else:
+        run(args)
+
+
+def attention_context(sixview):
+    # A dense 2,880 × 13,441 attention matrix per head is too large for the fit.
+    if sixview:
+        return sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
+    return nullcontext()
+
+
+def load_codec(device, dtype):
+    return AutoencoderKLWan.from_pretrained(
+        BASE, subfolder="vae", revision=BASE_REVISION, torch_dtype=dtype, local_files_only=True
+    ).to(device).eval()
+
+
+def zero_latent(vae, device, size):
+    return wan_encode(vae, torch.zeros((1, 3, FRAMES, size[1], size[0]), device=device))
+
+
+def load_nusc():
+    from nuscenes.nuscenes import NuScenes
+    return NuScenes("v1.0-trainval", "data/nuscenes_full", verbose=False)
+
+
+def blank_context(size, text):
+    width, height = size
+    return text.new_zeros(1, 96, (FRAMES + 3) // 4, height // 8, width // 8)
+
+
+def encode_training(args, windows, identity, vae, dtype, device):
+    if not args.sixview:
+        zero = zero_latent(vae, device, args.size)
+        cached = []
+        for scene, first in windows:
+            if STOP:
+                break
+            source, keys = load_window(args.data, scene, first, args.size)
+            pair = (wan_encode(vae, as_video(keys, device)), encode_source(vae, source, zero, device))
+            cached.append(tuple(t.cpu().to(dtype) for t in pair))
+        return cached
+
+    cache_id = hashlib.sha256(json.dumps([identity, str(dtype)], sort_keys=True).encode()).hexdigest()
+    cache = args.out / "cache" / cache_id
+    cache.mkdir(parents=True, exist_ok=True)
+    nusc = None
+    cached = []
+    encoded = 0
+    for index, (scene, first) in enumerate(windows, 1):
+        if STOP:
+            break
+        path = cache / f"{scene}-{first:04d}.pt"
+        if path.is_file():
+            pair = torch.load(path, map_location="cpu", weights_only=True)
+        else:
+            if nusc is None:
+                nusc = load_nusc()
+            keys = load_keys(args.data, scene, first, args.size)
+            target = wan_encode(vae, as_video(keys, device)).cpu().to(dtype)
+            tokens = encode_sim_tokens(vae, args.data, nusc, scene, range(first, first + FRAMES)).to(dtype)
+            pair = (target, tokens)
+            atomic_save(pair, path)
+            encoded += 1
+            if encoded == 1 or index % 10 == 0:
+                print(f"Camera/target cache {index}/{len(windows)}", flush=True)
+        if pair[0].shape != (1, 16, 5, 36, 64) or pair[1].shape != (13_440, 80):
+            raise ValueError(f"Invalid camera/target cache: {path}")
+        cached.append(pair)
+    print(f"Camera/target cache {len(cached)}/{len(windows)} ({encoded} encoded, {len(cached)-encoded} reused)",
+          flush=True)
+    return cached
+
+
+def cached_transformer_files(revision):
+    index = Path(hf_hub_download(
+        VACE, filename="transformer/diffusion_pytorch_model.safetensors.index.json",
+        revision=revision, local_files_only=True,
+    ))
+    weight_map = json.loads(index.read_text())["weight_map"]
+    files = [index, index.with_name("config.json")]
+    files.extend(index.with_name(name) for name in sorted(set(weight_map.values())))
+    for path in files:
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing VACE snapshot file: {path}")
+    return files
+
+
+def load_transformer(revision, dtype, files=None):
+    if files is None:
+        return WanVACETransformer3DModel.from_pretrained(
+            VACE, subfolder="transformer", revision=revision, torch_dtype=dtype, local_files_only=True
+        )
+    with TemporaryDirectory(prefix="mrv-vace-transformer-", dir="/dev/shm") as temporary:
+        target = Path(temporary)
+        if sum(path.stat().st_size for path in files) > shutil.disk_usage(target).free:
+            raise RuntimeError("Insufficient compute-node tmpfs for the VACE transformer")
+        for path in files:
+            print(f"Staging transformer file {path.name} ({path.stat().st_size:,} bytes)", flush=True)
+            local = target / path.name
+            subprocess.run(["timeout", "-k", "15s", "12m", "cp", "-L", str(path), str(local)], check=True)
+            if path.suffix == ".safetensors":
+                with local.open("rb") as payload:
+                    if hashlib.file_digest(payload, "sha256").hexdigest() != path.resolve().name:
+                        raise RuntimeError(f"VACE shard digest mismatch: {path.name}")
+        print(f"Loading verified node-local VACE transformer at revision {revision}", flush=True)
+        return WanVACETransformer3DModel.from_pretrained(target, torch_dtype=dtype, local_files_only=True)
+
+
+@torch.no_grad()
+def render_development(args, model, vae, zero, text, dev, projection=None, nusc=None):
+    if args.scene not in dev:
+        raise ValueError("This renderer reads only the development split")
+    if args.swap_scene and (args.swap_scene not in dev or args.swap_scene == args.scene):
+        raise ValueError("Choose a different development scene for the swapped cameras")
+    rows = json.loads(Path("data/temporal_manifest.json").read_text())[args.scene]
+    real_rows = {row["tick"]: row for row in rows}
+    model.eval()
+    sources = ("game", "converted", "real") if args.input == "matched" else (args.input,)
+    if args.swap_scene:
+        sources = ("game", "game-swapped")
+    for variant in sources:
+        camera_scene = args.swap_scene if variant == "game-swapped" else args.scene
+        source, keys = load_window(
+            args.dev_data, args.scene, args.first, args.size,
+            real_rows=real_rows if variant == "real" else None,
+            converted=args.converted if variant == "converted" else None,
+            camera_scene=camera_scene,
+        )
+        if projection is None:
+            context = encode_source(vae, source, zero, text.device).to(text.dtype)
+            conditioned_text = text
+        else:
+            ticks = range(args.first, args.first + FRAMES)
+            tokens = encode_sim_tokens(vae, args.dev_data, nusc, args.scene, ticks)
+            context = blank_context(args.size, text)
+            conditioned_text = projection(text, tokens.to(text.dtype))
+        for seed in args.seeds or [args.seed]:
+            if STOP:
+                return
+            out = args.out / variant if len(sources) > 1 else args.out
+            settings = argparse.Namespace(**{
+                **vars(args), "input": variant, "seed": seed, "out": out, "camera_scene": camera_scene,
+            })
+            render(model, vae, source, keys, context, conditioned_text, real_rows, settings)
+            print(f"Rendered {args.scene} {variant} seed {seed}", flush=True)
+
+
+def run(args):
+    device = torch.device("cuda")
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+    size = (512, 288)
+    args.size = size
+    args.out.mkdir(parents=True, exist_ok=True)
+    partitions = json.loads(Path("data/temporal_lists.json").read_text())
+    identity = {"revision": args.revision, "base": BASE_REVISION, "size": size, "frames": FRAMES}
+    if args.sixview:
+        identity["conditioning"] = SIXVIEW_FORMAT
+    checkpoint = None
+    args.checkpoint_sha256 = None
+    if args.checkpoint:
+        with io.BytesIO(args.checkpoint.read_bytes()) as payload:
+            args.checkpoint_sha256 = hashlib.sha256(payload.getbuffer()).hexdigest()
+            checkpoint = torch.load(payload, map_location="cpu", weights_only=True)
+    transformer_files = cached_transformer_files(args.revision) if args.stage_transformer else None
+    print(f"Loading Wan VAE for {args.mode}", flush=True)
+    vae = load_codec(device, dtype)
+    if args.mode == "train":
+        windows = scene_windows(args.data, partitions["train"])
+        if len({scene for scene, _ in windows}) < 2:
+            raise ValueError("Need synchronized windows from at least two training scenes")
+        window_identity = windows
+        if args.sixview:
+            window_identity = (windows, args.archive_sha256, [
+                (scene, (args.data / "keys" / scene / "ticks.json").read_text())
+                for scene in sorted({scene for scene, _ in windows})
+            ])
+        identity["windows_sha256"] = hashlib.sha256(json.dumps(window_identity).encode()).hexdigest()
+        if checkpoint and checkpoint["identity"] != identity:
+            raise ValueError("Checkpoint data or model identity changed")
+        (args.out / "windows.json").write_text(json.dumps({"identity": identity, "windows": windows}, indent=2))
+        cached = encode_training(args, windows, identity, vae, dtype, device)
+        if STOP:
+            return
+        print(f"Encoded {len(cached)} synchronized training windows", flush=True)
+        del vae
+        torch.cuda.empty_cache()
+
+    torch.manual_seed(args.seed)
+    model = load_transformer(args.revision, dtype, transformer_files).to(device)
+    model.requires_grad_(False)
+    model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=TARGET_MODULES))
+    parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    if not parameters:
+        raise RuntimeError("VACE context LoRA matched no modules")
+    projection = SixViewContext().to(device) if args.sixview else None
+    if projection is not None:
+        parameters.update({f"camera_projection.{name}": p for name, p in projection.named_parameters()})
+    if args.mode == "train":
+        for p in parameters.values():
+            p.data = p.data.float()
+    if checkpoint:
+        expected = checkpoint["identity"]
+        if any(expected.get(key) != identity.get(key) for key in ("revision", "base", "size", "frames", "conditioning")):
+            raise ValueError("Checkpoint model identity changed")
+        weights = checkpoint["lora"] | checkpoint.get("camera_projection", {})
+        if set(weights) != set(parameters):
+            raise ValueError("Checkpoint trainable parameters differ")
+        with torch.no_grad():
+            for name, p in parameters.items():
+                p.copy_(weights[name])
+    if model.config.vace_in_channels != 96:
+        raise ValueError("Unexpected VACE context channel count")
+    # Keep text constant so the camera video's contribution is measurable.
+    text = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
+    if args.mode == "render":
+        if projection is not None:
+            nusc = load_nusc()
+            for scene in (args.scene,) if args.scene != "both" else ("scene-0468", "scene-0043"):
+                settings = argparse.Namespace(**(vars(args) | {"scene": scene}))
+                render_development(settings, model, vae, None, text, partitions["dev"], projection, nusc)
+        else:
+            render_development(args, model, vae, zero_latent(vae, device, size), text, partitions["dev"])
+        return
+
+    model.train()
+    model.enable_gradient_checkpointing()
+    optimizer = torch.optim.AdamW(parameters.values(), lr=1e-4)
+    rng = random.Random(args.seed)
+    generator = torch.Generator(device=device).manual_seed(args.seed)
+    start_step = 0
+    if checkpoint:
+        start_step = checkpoint["step"]
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        rng.setstate(checkpoint["rng"])
+        generator.set_state(checkpoint["generator"])
+    complete = saved = start_step
+    blank = blank_context(size, text) if projection is not None else None
+    update_seconds = 0.0
+    torch.cuda.reset_peak_memory_stats()
+    for step in range(start_step + 1, args.steps + 1):
+        if STOP:
+            break
+        started = perf_counter()
+        x0, condition = (tensor.to(device) for tensor in rng.choice(cached))
+        context = blank if projection is not None else condition
+        conditioned_text = projection(text, condition) if projection is not None else text
+        sigma = sigma_shift(torch.rand(1, device=device, generator=generator), 3.0)
+        noise = torch.randn(x0.shape, device=device, generator=generator)
+        latent = torch.lerp(x0.float(), noise, sigma.view(1, 1, 1, 1, 1))
+        optimizer.zero_grad(set_to_none=True)
+        with attention_context(args.sixview):
+            prediction = predict(model, latent, sigma * 1000, context, conditioned_text)
+            loss = F.mse_loss(prediction, noise - x0.float())
+            loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(parameters.values(), 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        if projection is not None:
+            torch.cuda.synchronize()
+        update_seconds += perf_counter() - started
+        complete = step
+        if step == start_step + 1 or step % 20 == 0:
+            extra = ""
+            if projection is not None:
+                projection_grad = projection.projection.weight.grad.norm().item()
+                if not projection_grad:
+                    raise RuntimeError("Camera projection received a zero weight gradient")
+                extra = (f"  camera grad {projection_grad:.5f}  "
+                         f"{update_seconds / (step - start_step):.3f} s/update  "
+                         f"peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GiB")
+            print(f"step {step}  loss {loss.item():.5f}  grad {norm.item():.5f}" + extra, flush=True)
+        if step % args.save_every == 0:
+            save_checkpoint(args.out / f"checkpoint-{step:05d}.pt", parameters, optimizer, step, identity, rng, generator)
+            print(f"saved checkpoint {step}", flush=True)
+            saved = step
+        if args.preview_after_fit and not STOP and step in args.preview_steps and step != args.steps:
+            optimizer.zero_grad(set_to_none=True)
+            del prediction, loss, conditioned_text
+            preview_fit(args, step, model, text, partitions["dev"], projection)
+            model.train()
+    if complete != saved:
+        save_checkpoint(args.out / f"checkpoint-{complete:05d}.pt", parameters, optimizer, complete, identity, rng, generator)
+        print(f"saved checkpoint {complete}", flush=True)
+    if args.preview_after_fit and not STOP and complete == args.steps:
+        optimizer.zero_grad(set_to_none=True)
+        del optimizer, checkpoint
+        preview_fit(args, complete, model, text, partitions["dev"], projection)
+
+
+def preview_fit(args, step, model, text, dev, projection):
+    scenes = ("scene-0468", "scene-0043") if projection is not None else (args.scene,)
+    out = args.preview_after_fit / f"step-{step:05d}" if projection is not None else args.preview_after_fit
+    if all((out / f"{scene}_s{args.seed}.pt").is_file() for scene in scenes):
+        return
+    torch.cuda.empty_cache()
+    checkpoint_path = args.out / f"checkpoint-{step:05d}.pt"
+    with checkpoint_path.open("rb") as payload:
+        digest = hashlib.file_digest(payload, "sha256").hexdigest()
+    vae = load_codec(text.device, text.dtype)
+    nusc = load_nusc() if projection is not None else None
+    zero = None if projection is not None else zero_latent(vae, text.device, args.size)
+    for scene in scenes:
+        if STOP:
+            break
+        settings = argparse.Namespace(**(vars(args) | {
+            "scene": scene, "out": out, "checkpoint_sha256": digest,
+        }))
+        render_development(settings, model, vae, zero, text, dev, projection, nusc)
+
+
+def self_test():
+    torch.set_num_threads(1)
+    torch.manual_seed(0)
+    model = WanVACETransformer3DModel(
+        num_layers=1, vace_layers=[0], num_attention_heads=2, attention_head_dim=32,
+        text_dim=4096, freq_dim=32, ffn_dim=128, vace_in_channels=96,
+    )
+    model.requires_grad_(False)
+    model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=TARGET_MODULES))
+    model.enable_gradient_checkpointing()
+    projection = SixViewContext()
+    lora = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    parameters = lora | {f"camera_projection.{name}": p for name, p in projection.named_parameters()}
+    optimizer = torch.optim.AdamW(parameters.values(), lr=1e-4)
+    text = torch.zeros(1, 1, 4096)
+    tokens = torch.randn(6 * 5 * 2, 80)
+    latent = torch.randn(1, 16, 5, 4, 4)
+    context = blank_context((32, 32), text)
+    conditioned = projection(text, tokens)
+    prediction = predict(model, latent, torch.tensor([300]), context, conditioned)
+    prediction.square().mean().backward()
+    assert projection.projection.weight.grad.abs().sum() > 0
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in lora.values())
+    optimizer.step()
+    with TemporaryDirectory() as temporary:
+        path = Path(temporary) / "checkpoint.pt"
+        save_checkpoint(path, parameters, optimizer, 1, {"conditioning": SIXVIEW_FORMAT},
+                        random.Random(0), torch.Generator().manual_seed(0))
+        checkpoint = torch.load(path, weights_only=True)
+        assert checkpoint["step"] == 1 and not path.with_suffix(".partial").exists()
+        for name, tensor in (checkpoint["lora"] | checkpoint["camera_projection"]).items():
+            torch.testing.assert_close(tensor, parameters[name])
+        assert len(checkpoint["optimizer"]["state"]) == len(optimizer.state)
+    print("Tiny VACE forward/backward and atomic camera projection + LoRA checkpoint passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -30,4 +30,21 @@ H200 3g (71 GB) is the native real inference candidate. Actual peak and fit on e
 The check writes a camera-keyed token bundle, a size/PSNR report and lossless sheets at ticks 25, 30 and 35.
 Use the sheets to check visible cars, pedestrians and crosswalks at the original pixel scale before fitting.
 
+## Fit and evaluation
+
+From the cluster mirror, run `sbatch slurm/vace_sixview_fit.sh` after checking the account job cap.
+The fit uses the dense export's train-only archive and the frozen split. It stores the 80-feature
+camera patches and chase latents by training window under `runs/vace_sixview/fit/cache/`.
+The VACE block LoRA uses the pilot's rank and targets. The camera projection and LoRA share
+the flow-matching objective. Both are saved with the optimizer and sampler states.
+Resubmit the same launcher to resume from the latest complete checkpoint.
+
+The fit renders updates 100, 500 and 3,000 with seed 0 on 0468 and 0043, ticks 22–38.
+Run `sbatch slurm/vace_sixview_eval.sh 100` after the named checkpoint exists.
+The evaluation job uses both fit previews when available, or renders the checkpoint.
+It verifies the matched A@20k acceptance masks, scores all three methods with `score_rgb.py`,
+and writes per-scene stills, MP4s and `summary.json` under `runs/vace_sixview/eval/step-00100/`.
+The 0043 pilot comparison uses the original swap render's 0043 camera RGB and applies 0043's
+scoring metadata.
+
 [Diffusers VACE pipeline](https://github.com/huggingface/diffusers/blob/main/src/diffusers/pipelines/wan/pipeline_wan_vace.py) · [VACE transformer](https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_wan_vace.py) · [1.3B config](https://huggingface.co/Wan-AI/Wan2.1-VACE-1.3B-diffusers/blob/main/transformer/config.json) · [nuScenes sensor specs](https://arxiv.org/pdf/1903.11027)

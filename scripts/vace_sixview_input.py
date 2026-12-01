@@ -35,19 +35,18 @@ class SixViewContext(nn.Module):
     def forward(self, prompt, views):
         if prompt.ndim != 3 or prompt.shape[0] != 1 or prompt.shape[2] != TEXT_DIM:
             raise ValueError("Expected one prompt with shape [1, sequence, 4096]")
-        tokens = torch.cat([views[camera]["tokens"] for camera in CAMS])
-        camera_context = self.projection(tokens.to(self.projection.weight))
+        camera_context = self.projection(views.to(self.projection.weight))
         return torch.cat((prompt, camera_context[None].to(prompt)), dim=1)
 
 
-def sim_metadata(root, nusc):
-    key_dir = root / "keys" / SCENE
+def sim_metadata(root, nusc, scene=SCENE, ticks=TICKS):
+    key_dir = root / "keys" / scene
     manifest = json.loads((key_dir / "ticks.json").read_text())["ticks"]
     first_sample = nusc.get("sample", manifest["0"])
-    if nusc.get("scene", first_sample["scene_token"])["name"] != SCENE:
+    if nusc.get("scene", first_sample["scene_token"])["name"] != scene:
         raise ValueError("The export's initial sample belongs to a different scene")
     frames = []
-    for tick in TICKS:
+    for tick in ticks:
         sample_token = manifest[str(tick)]
         if not (key_dir / f"t{tick:04d}.jpg").is_file() or bool(sample_token) != (tick % 5 == 0):
             raise ValueError(f"Invalid matched export at tick {tick}")
@@ -68,7 +67,7 @@ def sim_metadata(root, nusc):
             "calibrated_sensor_token": token,
             "intrinsic_px": intrinsic.tolist(),
             "camera_to_ego": camera_to_ego.tolist(),
-            "frames": [dict(frame, source=f"cams/{SCENE}/t{frame['tick']:04d}_{camera}.jpg") for frame in frames],
+            "frames": [dict(frame, source=f"cams/{scene}/t{frame['tick']:04d}_{camera}.jpg") for frame in frames],
         }
     return views
 
@@ -104,12 +103,41 @@ def patch_tokens(latent, metadata):
     return features.flatten(0, 1)
 
 
+def encode_view(vae, root, view):
+    parameter = next(vae.parameters())
+    width, height = view["source_wh"]
+    padded_w, padded_h = (width + 15) // 16 * 16, (height + 15) // 16 * 16
+    pictures = []
+    for frame in view["frames"]:
+        path = root / frame["source"]
+        with Image.open(path) as source:
+            if source.size != (width, height):
+                raise ValueError(f"{path} is {source.size}, expected {(width, height)}")
+            pictures.append(np.asarray(source.convert("RGB")))
+    original = torch.from_numpy(np.stack(pictures))
+    # Keep native pixel coordinates and intrinsics fixed.
+    video = original.permute(3, 0, 1, 2)[None].to(device=parameter.device, dtype=torch.float32)
+    video = F.pad(video.div_(127.5).sub_(1), (0, padded_w - width, 0, padded_h - height, 0, 0),
+                  mode="replicate").to(parameter.dtype)
+    latent = wan_encode(vae, video)
+    expected = (1, 16, (len(pictures) + 3) // 4, padded_h // 8, padded_w // 8)
+    if latent.shape != expected:
+        raise ValueError(f"{view['camera_id']} latent shape {tuple(latent.shape)}, expected {expected}")
+    return original, video.shape, latent
+
+
+def encode_sim_tokens(vae, root, nusc, scene, ticks):
+    metadata = sim_metadata(root, nusc, scene, ticks)
+    return torch.cat([
+        patch_tokens(encode_view(vae, root, view)[2][0].cpu(), view) for view in metadata.values()
+    ])
+
+
 @torch.no_grad()
 def check_clip(vae, root, out, metadata):
     out.mkdir(parents=True)
     parameter = next(vae.parameters())
     width, height = SIM_WH
-    padded_w, padded_h = (width + 15) // 16 * 16, (height + 15) // 16 * 16
     sheets = {tick: Image.new("RGB", (2 * width, 30 + len(CAMS) * (height + 27)), "#151c23")
               for tick in STILL_TICKS}
     for tick, sheet in sheets.items():
@@ -117,26 +145,11 @@ def check_clip(vae, root, out, metadata):
 
     views = {}
     for row, (camera, view) in enumerate(metadata.items()):
-        pictures = []
-        for frame in view["frames"]:
-            path = root / frame["source"]
-            with Image.open(path) as source:
-                if source.size != (width, height):
-                    raise ValueError(f"{path} is {source.size}, expected {(width, height)}")
-                pictures.append(np.asarray(source.convert("RGB")))
-        original = torch.from_numpy(np.stack(pictures))
-        # Pad on the bottom/right so native pixel coordinates and intrinsics stay fixed.
-        video = original.permute(3, 0, 1, 2)[None].to(device=parameter.device, dtype=torch.float32)
-        video = F.pad(video.div_(127.5).sub_(1), (0, padded_w - width, 0, padded_h - height, 0, 0),
-                      mode="replicate").to(parameter.dtype)
-        view["vae_input_bcfhw"] = list(video.shape)
-        print(f"{camera} {width}x{height} -> {tuple(video.shape)}", flush=True)
-        latent = wan_encode(vae, video)
-        expected = (1, 16, (len(TICKS) + 3) // 4, padded_h // 8, padded_w // 8)
-        if latent.shape != expected:
-            raise ValueError(f"{camera} latent shape {tuple(latent.shape)}, expected {expected}")
+        original, video_shape, latent = encode_view(vae, root, view)
+        view["vae_input_bcfhw"] = list(video_shape)
+        print(f"{camera} {width}x{height} -> {tuple(video_shape)}", flush=True)
         decoded = wan_decode(vae, latent)
-        if decoded.shape != video.shape or not torch.isfinite(decoded).all():
+        if decoded.shape != video_shape or not torch.isfinite(decoded).all():
             raise ValueError(f"{camera} invalid decoded shape or pixels")
         reconstructed = decoded[0, :, :, :height, :width].permute(1, 2, 3, 0)
         reconstructed = reconstructed.add(1).mul(127.5).round().byte().cpu()
@@ -231,8 +244,11 @@ def self_test():
             with Image.open(out / f"t{tick:04d}_sixview.png") as sheet:
                 assert sheet.width == 896 and sheet.height == 1704
         prompt = torch.ones(1, 1, TEXT_DIM)
+        tokens = encode_sim_tokens(FakeVae(), root, SimpleNamespace(get=lambda table, token: tables[table][token]),
+                                   SCENE, TICKS)
+        assert torch.equal(tokens, torch.cat([bundle["views"][camera]["tokens"] for camera in CAMS]))
         with torch.no_grad():
-            result = SixViewContext()(prompt, bundle["views"])
+            result = SixViewContext()(prompt, tokens)
         assert result.shape == (1, 13_441, TEXT_DIM) and torch.equal(result[:, :1], prompt)
     print("Six-view input self-test passed")
 

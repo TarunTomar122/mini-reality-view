@@ -1,6 +1,6 @@
 {
  "title": "Currently trying",
- "text": "Teaching the VACE video model to turn REAL camera input into the game view. On simulator input it already places cars from its input (car score 0.73 / 0.44 vs 0.00 when the input is swapped). On real cameras it scored only 0.23, because it copies the real-looking splatting render instead of converting it. Now: rendering the 3D splatting view for all 144 real training drives and training VACE on those, paired with their game answer drawings, mixed with the simulator data, for 20,000+ steps. Bars: splatting alone 0.21, our best model A@20k 0.44.",
+ "text": "Training VACE on a 50/50 mix of game input and REAL-camera splatting input, always with the game picture as the answer, so it learns to turn real cameras into the clean game view instead of copying real pixels. Data prep is nearly done; training starts next. First previews and scores at 2,000 steps (on a separate GPU, so training never pauses). To beat: splatting alone 0.21, last model on real 0.23, best ever 0.44.",
  "img": "figs/vace_aligned_real_0285.jpg",
  "tags": [
   "video",

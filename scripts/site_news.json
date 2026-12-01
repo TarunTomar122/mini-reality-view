@@ -1,5 +1,30 @@
 [
  {
+  "when": "1 Dec, 15:50",
+  "text": "Training at full force. The one-off data prep (turning every clip into the video model's own format) was on track for about 4 hours on one GPU, so it is now split across 5 GPUs and finishing in about an hour. Previews and scores no longer pause training: every 2,000 steps a separate job on a spare GPU renders the 5 real test drives and scores them. Multi-GPU training is ready too, waiting for free CPUs on the 48 GB machine.",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
+  "when": "1 Dec, 15:05",
+  "text": "New training started: VACE learns to turn REAL camera input into the game view. Every example's answer is the game picture of that moment. Half the inputs are game cameras projected into the chase view, half are the 3D splatting render from the REAL cameras (like this picture). Copying the real pixels now scores badly, so it has to read where the cars and road are and redraw them in game style. 3,208 clips from 144 drives, 20,000 steps, scored every 2,000 on 5 real drives it never sees. To beat: splatting alone 0.21, last model on real input 0.23, best ever 0.44.",
+  "img": "figs/ffgs_0285_t0095.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
+  "when": "1 Dec, 14:58",
+  "text": "Training data for the new run checked and ready: 144 drives, 28,329 frames, 3,208 training clips, each with its game picture and its real-camera splatting render. The first check ran out of time just before the end, and the rerun was going to take about 5 hours, so the check was rewritten to run on 8 cores: done in 25 minutes.",
+  "tags": [
+   "other",
+   "splat"
+  ]
+ },
+ {
   "when": "1 Dec, 11:11",
   "text": "Real-camera test of the new VACE (its input is the 3D splatting render from the real cameras). Car placement 0.23 (out of 1) on 5 real drives: a little better than splatting alone (0.21) with fewer invented cars (2.5 vs 3.7 per frame), but still well below our best model A@20k (0.44). The pictures show why: it copies the real-looking parts of its input almost unchanged and only fills the hole with game road and our red car. In training (simulator) its input already looked like the game, so it never learned to turn real pictures into the game look. Fix starting now: also train it on real splatting renders paired with their game answer drawings, for much longer, with all 144 training drives.",
   "img": "figs/vace_aligned_real_0285.jpg",
@@ -84,7 +109,7 @@
  },
  {
   "when": "29 Nov, 16:50",
-  "text": "On the same 200-frame drive and 50-update student, switching off attention history reduces late image breakup on both seeds. Image distance to the reference falls by 0.220 and 0.195 in frames 150\u2013169. Traffic placement still has errors.",
+  "text": "On the same 200-frame drive and 50-update student, switching off attention history reduces late image breakup on both seeds. Image distance to the reference falls by 0.220 and 0.195 in frames 150–169. Traffic placement still has errors.",
   "img": "figs/wan_s2_ema50_attention_history.jpg",
   "tags": [
    "video"
@@ -125,7 +150,7 @@
  },
  {
   "when": "29 Nov, 15:20",
-  "text": "On a second unseen drive, the warm-up student scored 0.086 and 0.000 for car placement over two seeds. Model A scored 0.822 and 0.810 on the same drive. The 4,000-update teacher at its usual 30 rendering steps also placed few cars on the first drive. We\u2019re checking the newer teacher with the same inputs.",
+  "text": "On a second unseen drive, the warm-up student scored 0.086 and 0.000 for car placement over two seeds. Model A scored 0.822 and 0.810 on the same drive. The 4,000-update teacher at its usual 30 rendering steps also placed few cars on the first drive. We’re checking the newer teacher with the same inputs.",
   "img": "figs/wan_s2_traffic_diagnostics.jpg",
   "tags": [
    "video"
@@ -142,7 +167,7 @@
  },
  {
   "when": "29 Nov, 14:30",
-  "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher\u2019s usual preview uses 30 steps.",
+  "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher’s usual preview uses 30 steps.",
   "img": "figs/wan_s2_warm1000_tick50.png",
   "video": "videos/wan_s2_warm1000_scene0043.mp4",
   "tags": [

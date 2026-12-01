@@ -1,5 +1,17 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 08:29 UTC — Six-view VACE completed 3,000 updates with zero traffic placement F1
+- Teaching fit `3762955` exited 0 on the H200 3g slice. All 30 checkpoints are present. The final checkpoint is `runs/vace_sixview/fit/checkpoint-03000.pt`. Mean optimizer speed was 0.882 s/update and peak CUDA reserved memory was 7.37 GiB.
+- Signed evaluation `3763000` completed. The table uses matched seed-0 clips for ticks 22–38, placement ticks 25/30/35 and the same accepted frames in every arm. Metric order is car F1 / tracked-car recall / road IoU / ghosts per accepted tick.
+
+| Scene | Six-view 3,000 | Thumbnail pilot 500 | A@20k |
+| --- | --- | --- | --- |
+| scene-0468 (16 accepted) | 0.000 / 0.000 / 0.447 / 0.000 | 0.000 / 0.000 / 0.586 / 0.375 | 0.923 / 0.938 / 0.883 / 0.250 |
+| scene-0043 (13 accepted) | 0.000 / 0.000 / 0.780 / 1.385 | 0.000 / 0.000 / 0.754 / 1.231 | 0.545 / 0.000 / 0.927 / 1.000 |
+
+- The final previews recover a recognizable red ego car and game-style terrain. At tick 30, 0468 misses the nearby silver cars and crosswalk. 0043 misses the cars ahead and adds clutter along the shoulders. Traffic placement F1 and recall stayed zero on both development clips at updates 100, 500 and 3,000.
+- Each scored checkpoint has labelled 2×2 stills at ticks 25/30/35 and one 17-frame MP4 per scene under `runs/vace_sixview/eval/step-{00100,00500,03000}/`. Verified identical scorer code and metric weights across all nine score files.
+
 ## 2026-12-01 08:17 UTC — Difix leaves the FF-GS foreground gaps
 
 - Teaching jobs `3763008` (opacity, 18m 37s) and `3763011` (Difix, signed scoring and stills, 18m 05s) completed on 2080 Ti. The extra raster pass accumulates opacity with white splats over black. The signed scorer `764dd3ec95db` matched 796 accepted frames and 173 placement ticks from all five drives against raw FF-GS and A@20k seed 0.

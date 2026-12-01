@@ -1,5 +1,12 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 09:22 UTC — Aligned VACE dense training export queued
+- Frozen S1 split: 144 train, 6 dev, 30 decision, and 24 final. All 144 train scenes are present in `data/scn_8k`. The export plans 28,329 stride-1 ticks with six RGB-D cameras, TPV RGB and coverage, and the game key.
+- Teaching RTX 2080 Ti shards `3763227`–`3763238` each plan 2,357–2,362 ticks. Verification is `3763239`. The account had 16 jobs before submission. The controller releases held shards as slots open and retries unfinished shards on landonia25.
+- Pilot `3763168` took 18m 13s for 776 train and 34 dev aligned ticks, or 1.35 s per tick including setup and verification. Budget 53–56 minutes per shard at the pilot rate, plus queue and verification time.
+- Export root `runs/vace_aligned/big/` holds `train_scenes.txt`, the shard plan and job ledger, and `train/`. Verification publishes `tick_counts.json` and `windows.json` after decoding every file. Expect 3,208 contiguous 17-tick windows with start 5 and stride 8. The shared window function reproduced all 88 baseline windows in order.
+- For the next fit, pass `--aligned-sim runs/vace_aligned/big --aligned-windows runs/vace_aligned/big/windows.json`. The existing fit and evaluations retain their original inputs and outputs.
+
 ## 2026-12-01 09:13 UTC — owner: the output target stays the GAME view
 - Owner: there is no real-looking chase-view answer key, so we work with the game view. Pipeline: real cameras -> DrivingForward splatting chase render (real-looking, hole behind the ego) -> VACE with the aligned control + coverage mask -> game-style chase video (fills the hole, converts the look, smooth over time). If the sim -> real switch hurts the aligned VACE, next is Astra's (d): train on real DrivingForward controls paired with their game keys.
 

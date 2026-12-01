@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from mrv.guide import CAMS, CROP
+from mrv.vace_windows import FRAMES, scene_windows
 from mrv.wan_cond import sigma_shift, wan_decode, wan_encode
 from vace_sixview_input import SixViewContext, encode_sim_tokens
 
@@ -30,7 +31,6 @@ from vace_sixview_input import SixViewContext, encode_sim_tokens
 BASE = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
 VACE = "Wan-AI/Wan2.1-VACE-1.3B-diffusers"
 BASE_REVISION = "0fad780a534b6463e45facd96134c9f345acfa5b"
-FRAMES = 17
 TARGET_MODULES = (
     r"vace_blocks\.\d+\.(attn[12]\.(to_q|to_k|to_v|to_out\.0)|ffn\.net\.(0\.proj|2)|proj_out)"
 )
@@ -76,20 +76,6 @@ def load_window(root, scene, first, size, real_rows=None, converted=None, camera
             grid.paste(tile, (view % 3 * tile_width, vertical_pad + view // 3 * tile_height))
         grids.append(np.asarray(grid))
     return np.stack(grids), load_keys(root, scene, first, size)
-
-
-def scene_windows(root, allowed):
-    windows = []
-    for scene in sorted(allowed):
-        scene_root = root / "keys" / scene
-        if not (scene_root / "DONE").is_file():
-            continue
-        ticks = json.loads((scene_root / "ticks.json").read_text())["ticks"]
-        length = len(ticks)
-        if sorted(map(int, ticks)) != list(range(length)):
-            raise ValueError(f"{scene}: noncontiguous tick manifest")
-        windows.extend((scene, start) for start in range(5, length - FRAMES + 1, 8))
-    return windows
 
 
 def as_video(images, device):
@@ -190,6 +176,7 @@ def main():
     conditioning = parser.add_mutually_exclusive_group()
     conditioning.add_argument("--sixview", action="store_true", help="Condition on six native-resolution sim streams")
     conditioning.add_argument("--aligned-sim", type=Path, help="Sim export with TPV-aligned RGB and coverage")
+    parser.add_argument("--aligned-windows", type=Path, help="Verified dense aligned training windows")
     parser.add_argument("--ffgs-control", type=Path, help="Render the five dev drives with full FF-GS TPV controls")
     parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
@@ -240,9 +227,13 @@ def main():
         parser.error("--train-archive is only for the training split")
     if args.preview_after_fit and args.mode != "train":
         parser.error("--preview-after-fit is only valid for training")
+    if args.aligned_windows and (not args.aligned_sim or args.mode != "train" or args.train_archive):
+        parser.error("--aligned-windows requires aligned training with no staged archive")
     signal.signal(signal.SIGUSR1, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     args.dev_data = args.data
+    if args.aligned_windows:
+        args.data = args.aligned_sim / "train"
     args.archive_sha256 = None
     if args.train_archive:
         if args.sixview or args.aligned_sim:
@@ -386,7 +377,7 @@ def render_aligned(args, model, vae, text, dev):
         raise ValueError("Aligned sim evaluation requires both fixed development scenes")
     if args.first != 22 or args.seed != 0:
         raise ValueError("Aligned sim comparison uses ticks 22–38, seed 0")
-    root = args.aligned_sim / "dev"
+    root = Path("runs/vace_aligned/sim/dev") if args.aligned_windows else args.aligned_sim / "dev"
     ticks = list(range(args.first, args.first + FRAMES))
     manifest = json.loads(Path("data/temporal_manifest.json").read_text())
     for index, scene in enumerate(SCENES):
@@ -489,7 +480,14 @@ def run(args):
                 (scene, (args.data / "keys" / scene / "ticks.json").read_text())
                 for scene in sorted({scene for scene, _ in windows})
             ])
-        if args.aligned_sim:
+        if args.aligned_windows:
+            export = json.loads(args.aligned_windows.read_text())
+            if export["frames"] != FRAMES or export["windows"] != [list(window) for window in windows]:
+                raise ValueError("Verified windows do not match the dense train export")
+            if set(dict(windows)) & set().union(*(partitions[key] for key in ("dev", "decision", "final"))):
+                raise ValueError("Held-out scenes in the dense train export")
+            window_identity = (windows, export["dataset_sha256"])
+        elif args.aligned_sim:
             baseline = json.loads(Path("runs/vace_sixview/fit/windows.json").read_text())["windows"]
             if baseline != [list(window) for window in windows] or len(windows) != 88:
                 raise ValueError("Aligned fit must use the six-view fit's exact windows and ordering")

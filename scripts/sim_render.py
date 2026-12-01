@@ -31,6 +31,7 @@ p.add_argument("--dense", action="store_true",
                help="temporal data (council/PLAN-temporal.md): a key at EVERY 10 Hz sim tick of the whole drive, keys only, "
                     "saved as t<tick>.jpg plus ticks.json (keyframe k = tick 5k, with its sample token)")
 p.add_argument("--aligned_ticks", help="Export rig RGB/depth and TPV controls for the ticks in this JSON manifest")
+p.add_argument("--resume_aligned", action="store_true", help="Resume a full dense RGB-D export using atomic keys")
 p.add_argument("--lit", action="store_true", help="keyframe mode: render each key twice and keep the second (same lighting and shadows as --dense)")
 p.add_argument("--only_file", default="", help="file with scene names (one per line): render just these")
 p.add_argument("--keys_name", default="keys", help="sub-folder for the answer keys (e.g. keys_tpv)")
@@ -40,6 +41,9 @@ a = p.parse_args()
 if a.aligned_ticks and (not a.dense or a.view != "tpv" or a.keys_only):
     p.error("--aligned_ticks requires --dense with --view tpv and rig cameras enabled")
 aligned_ticks = json.load(open(a.aligned_ticks)) if a.aligned_ticks else {}
+if a.resume_aligned and (not aligned_ticks or any(ticks != list(range(len(ticks))) or not ticks
+                                                   for ticks in aligned_ticks.values())):
+    p.error("--resume_aligned requires nonempty contiguous --aligned_ticks starting at zero")
 if a.aligned_ticks:
     from sim_zbuffer import ChaseBuffer, attach_depth, metric_depth
 VIEW = {"drone": dict(pos=[0, -9.0, 4.5], pitch=-math.degrees(math.atan2(4.0, 24.0)), hide_ego=True),
@@ -65,6 +69,14 @@ def cam_pose(cs):
     return list(pos), list(t.getHpr()), hf, vf, shift
 
 
+class FullReplayEnv(ScenarioEnv):
+    def done_function(self, vehicle_id):
+        # Navigation can report arrival at 95% of the route. The export
+        # stops at the recorded replay length, independently of reward/done.
+        _, info = super().done_function(vehicle_id)
+        return False, info
+
+
 # pick scenarios: official train scenes only, deterministic spread over the list, then shard
 import glob, pickle
 summ = None
@@ -73,7 +85,8 @@ for f in glob.glob(f"{a.sdir}/**/dataset_summary.pkl", recursive=True):
         summ = f
 summ = summ or glob.glob(f"{a.sdir}/dataset_summary.pkl")[0]
 names = list(pickle.load(open(summ, "rb")).keys())
-env = ScenarioEnv(dict(data_directory=a.sdir, num_scenarios=len(names), agent_policy=ReplayEgoCarPolicy,
+env_class = FullReplayEnv if a.resume_aligned else ScenarioEnv
+env = env_class(dict(data_directory=a.sdir, num_scenarios=len(names), agent_policy=ReplayEgoCarPolicy,
                        reactive_traffic=False, use_render=False, image_observation=True, norm_pixel=False,
                        sensors={"rgb": (RGBCamera, W, H), "drone": (RGBCamera, DW, DH)},
                        vehicle_config=dict(image_source="rgb", show_navi_mark=False, show_dest_mark=False,
@@ -111,6 +124,8 @@ for idx, sc_name in chosen:
         toks.append(t); t = nusc.get("sample", t)["next"]
     s0 = nusc.get("sample", toks[0])
     poses = {c: cam_pose(nusc.get("calibrated_sensor", nusc.get("sample_data", s0["data"][c])["calibrated_sensor_token"])) for c in CAMS}
+    if a.resume_aligned:
+        faulthandler.dump_traceback_later(300, exit=True)
     env.reset(seed=idx)
     os.makedirs(kd, exist_ok=True); open(f"{kd}/STARTED", "w").close()
     # per-scene watchdog in C (works even if MetaDrive hangs inside native code holding the GIL): dump the stack and
@@ -129,6 +144,8 @@ for idx, sc_name in chosen:
             intrinsic = np.diag([W / 1600, H / 900, 1]) @ cs["camera_intrinsic"]
             rays[name] = chase.camera_rays(intrinsic, pos, hpr, (H, W))
         requested = set(aligned_ticks[sc_name])
+        if a.resume_aligned and len(requested) != env.engine.data_manager.current_scenario_length:
+            raise ValueError(f"{sc_name}: planned ticks differ from loaded replay length")
         control_dir = f"{a.out}/control/{sc_name}"
         os.makedirs(control_dir, exist_ok=True)
     od_c, od_k = f"{a.out}/cams/{sc_name}", f"{a.out}/{a.keys_name}/{sc_name}"
@@ -140,7 +157,10 @@ for idx, sc_name in chosen:
         if a.aligned_ticks:
             last = min(last, max(requested))
         while cur <= last and not done:
-            if a.aligned_ticks and cur in requested:
+            key = f"{od_k}/t{cur:04d}.jpg"
+            # The atomic key is published after all seven camera outputs.
+            committed = a.resume_aligned and os.path.isfile(key)
+            if a.aligned_ticks and cur in requested and not committed:
                 views = []
                 for name, (pos, hpr, hf, vf, shift) in poses.items():
                     cam.lens.setFov(hf, vf)
@@ -156,12 +176,18 @@ for idx, sc_name in chosen:
                 if not rgba[..., 3].any():
                     raise ValueError(f"{sc_name} tick {cur}: empty projected coverage")
                 Image.fromarray(rgba).save(f"{control_dir}/t{cur:04d}.png")
-            for ch in hid:
-                ch.hide()
-            im = drone.perceive(to_float=False, new_parent_node=env.agent.origin, position=VIEW["pos"], hpr=[0, VIEW["pitch"], 0])
-            for ch in hid:
-                ch.show()
-            Image.fromarray(np.ascontiguousarray(im[..., ::-1])).save(f"{od_k}/t{cur:04d}.jpg", quality=95)
+            if not committed:
+                for ch in hid:
+                    ch.hide()
+                im = drone.perceive(to_float=False, new_parent_node=env.agent.origin, position=VIEW["pos"], hpr=[0, VIEW["pitch"], 0])
+                for ch in hid:
+                    ch.show()
+                image = Image.fromarray(np.ascontiguousarray(im[..., ::-1]))
+                if a.resume_aligned:
+                    image.save(key + ".partial", format="JPEG", quality=95)
+                    os.replace(key + ".partial", key)
+                else:
+                    image.save(key, quality=95)
             ticks[cur] = toks[cur // 5] if cur % 5 == 0 else None
             n_pairs += 1
             if cur == last:

@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 11:22 UTC — Mixed VACE fit queued behind verified train controls
+- Teaching H200 3g job `3763558` is held until all 12 real shards finish and the existing sim verify job `3763239` publishes `windows.json`. The fit saves every 500 updates and resumes from the latest atomic checkpoint after interruption. It scores the first five-drive real and two-drive sim-swap previews at mixed update 2,000.
+- Four render shards have each finished their first scene, totaling 774 uncropped RGB/opacity pairs across those completed scenes. Other active shards are past model load.
+
 ## 2026-12-01 11:17 UTC — Real DrivingForward training export started
 - Teaching RTX 2080 Ti jobs `3763535`–`3763546` cover the frozen 144 train scenes and 28,329 dense game keys under `runs/vace_aligned/big/train/keys`. The first seven started. The controller releases the other five as account slots open.
 - Tick `5k` takes nuScenes sample `k`'s timestamp. Intermediate ticks interpolate adjacent sample timestamps. For each of the six cameras, select its closest sample or sweep in the same scene, preferring the earlier exposure on a tie. DrivingForward uses the camera's recorded exposure pose in the interpolated yaw-only key ego frame, as in dev. Keep every dense train tick, including repeated rigs and offsets flagged by dev selection, and record files and offsets in each `rig.json`.

@@ -2629,3 +2629,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - **01 Dec 18:48 UTC** Step-2000 scores (mixed fit). Real 5 drives mean: car F1 0.096, recall 0.067, road IoU 0.675, ghosts 1.77 (vs aligned-sim 0.233 / 0.128 / 0.625 / 2.52; FF-GS raw 0.210; A@20k 0.442). Per drive car F1: 0043 0.056, 0234 0.122, 0285 0.108, 0396 0.194, 0468 0.000. Sim swap still holds: 0.615 / 0.706 with the right control, 0.000 / 0.000 swapped. Reading: it now draws the game look from real input (road up, ghosts down) but mostly leaves cars out; early, informs only. Second builder (Codex) speeding evals: cached FF-GS controls, per-drive parallel jobs, longer 4-panel videos.
 
 - **01 Dec 18:50 UTC** Added full-drive 10 fps four-panel MP4s from saved mixed RGB, including older scored checkpoints. Video encoding runs on CPU. The watcher queues a GPU request when all eligible CPU slots are busy.
+
+- **01 Dec 18:53 UTC** Preview parts now read the pinned model files sequentially. Cold mmap reads on the shared model store were still slowing down parallel startup.

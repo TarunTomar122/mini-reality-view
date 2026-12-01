@@ -299,9 +299,10 @@ def attention_context(sixview):
     return nullcontext()
 
 
-def load_codec(device, dtype):
+def load_codec(device, dtype, *, disable_mmap=False):
     return AutoencoderKLWan.from_pretrained(
-        BASE, subfolder="vae", revision=BASE_REVISION, torch_dtype=dtype, local_files_only=True
+        BASE, subfolder="vae", revision=BASE_REVISION, torch_dtype=dtype, local_files_only=True,
+        disable_mmap=disable_mmap,
     ).to(device).eval()
 
 
@@ -413,10 +414,11 @@ def verify_shard(path, cached_path):
                 raise RuntimeError(f"VACE shard digest mismatch: {path.name}")
 
 
-def load_transformer(revision, dtype, files=None, *, stage=True):
+def load_transformer(revision, dtype, files=None, *, stage=True, disable_mmap=False):
     if files is None:
         return WanVACETransformer3DModel.from_pretrained(
-            VACE, subfolder="transformer", revision=revision, torch_dtype=dtype, local_files_only=True
+            VACE, subfolder="transformer", revision=revision, torch_dtype=dtype, local_files_only=True,
+            disable_mmap=disable_mmap,
         )
     if not stage:
         for path in files:
@@ -572,8 +574,11 @@ def run_on_device(args, device, rank):
             init = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
         del payload
     transformer_files = cached_transformer_files(args.revision) if args.stage_transformer or args.verify_transformer else None
+    # The shared model store is much slower at the random reads caused by mmap.
+    sequential_load = bool(args.preview_part)
+    load_started = perf_counter()
     print(f"Loading Wan VAE for {args.mode}", flush=True)
-    vae = load_codec(device, dtype)
+    vae = load_codec(device, dtype, disable_mmap=sequential_load)
     if args.mode == "train":
         windows = scene_windows(args.data, partitions["train"])
         if len({scene for scene, _ in windows}) < 2:
@@ -619,7 +624,10 @@ def run_on_device(args, device, rank):
         torch.cuda.empty_cache()
 
     torch.manual_seed(args.seed)
-    model = load_transformer(args.revision, dtype, transformer_files, stage=args.stage_transformer).to(device)
+    model = load_transformer(args.revision, dtype, transformer_files, stage=args.stage_transformer,
+                             disable_mmap=sequential_load).to(device)
+    if sequential_load:
+        print(f"MIX_PREVIEW_MODELS_LOADED {perf_counter() - load_started:.1f}s", flush=True)
     model.requires_grad_(False)
     model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=TARGET_MODULES))
     parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}

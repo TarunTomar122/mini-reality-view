@@ -1,5 +1,15 @@
 [
  {
+  "when": "1 Dec, 21:20",
+  "text": "Path 3, first milestone done on 5 drives no model has seen. The new clean chase-view input (top right) is built only from the 6 real cameras: a 3D detector draws every car (blue), person and cone as a crisp box, our car in red, and the real road surface with its crosswalks and lane lines is painted underneath, with no walls or ghosts smeared in and no blind spot beside us. It finds about 4 in 5 cars, and it stays steady between video frames. Next, once it is checked: teach the video model to turn this input into the smooth game view. Best model to beat on these drives: 0.46.",
+  "img": "figs/path3_m1_0098.jpg",
+  "video": "videos/path3_m1_0925.mp4",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "1 Dec, 20:56",
   "text": "New direction (Path 3). The splatting input leaves a big blind spot right around our car and smears walls into ghost people, which kept the video model at about 0.22 car placement. Stopped that run at step 16,566. Now building a clean chase-view input instead: a camera-only 3D detector finds every car, person and cone in the 6 real cameras and draws them as crisp 3D shapes, and only the real road surface (with its crosswalks and lane lines) is painted underneath, so buildings can't smear in. First test is on 5 drives none of our models has ever seen; the video model then learns to turn that clean input into the game view.",
   "tags": [

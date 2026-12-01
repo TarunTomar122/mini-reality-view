@@ -1,5 +1,12 @@
 [
  {
+  "when": "1 Dec, 16:54",
+  "text": "The new training is running: first 200 steps done, and it uses only 5.5 GB of GPU memory. On the 48 GB card it takes 2.2 seconds per step, about 12 hours for 20,000 steps, so it moves to a full H200 (roughly 4-5 times faster) as soon as the other project on our account finishes its current job there. It continues from its last save, so nothing is lost.",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "1 Dec, 15:50",
   "text": "Training at full force. The one-off data prep (turning every clip into the video model's own format) was on track for about 4 hours on one GPU, so it is now split across 5 GPUs and finishing in about an hour. Previews and scores no longer pause training: every 2,000 steps a separate job on a spare GPU renders the 5 real test drives and scores them. Multi-GPU training is ready too, waiting for free CPUs on the 48 GB machine.",
   "tags": [

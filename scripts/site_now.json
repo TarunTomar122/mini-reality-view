@@ -1,0 +1,9 @@
+{
+ "title": "Currently trying",
+ "text": "A video model (Wan VACE) that is handed the six cameras already projected into the chase view, the same idea as 3D splatting, with a hole where no camera sees. On simulator drives it put cars, cones, people and a cyclist in the right places after only 500 training steps; earlier versions placed no cars at all. Now: finishing its 3,000-step run, then the real test, where the splatting render from the real cameras is the input. The bars to beat: splatting alone 0.21 and our best model A@20k 0.44 (car placement, out of 1). In parallel we are exporting 100+ more simulator drives for a much longer run.",
+ "img": "figs/vace_aligned_u500_0043.jpg",
+ "tags": [
+  "video",
+  "splat"
+ ]
+}

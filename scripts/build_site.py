@@ -1,74 +1,174 @@
-"""Build the live project page (docs/index.html, served by GitHub Pages from /docs).
+"""Build the live project page: docs/index.html (GitHub Pages serves /docs).
 
-Everything the page shows is baked into the HTML, so it also works opened straight from disk:
-  - training curves from pulled/site/tpvE*.jsonl (copies of runs/tpvE*/log.jsonl)
-  - scores from pulled/site/scores/*.json (copies of runs/judge/tpv*_m2f.json), if any
-  - preview sheets pulled/prev<step>_<scene>.jpg -> docs/site/img/ (resized)
-  - the short news list in scripts/site_news.json
+Owner, 1 Dec: the page is ONLY the news, newest first, paginated back to day 1, with a "Currently trying" card on top
+and filters by approach (image model / video model / splatting / other). Pictures and videos wherever they make sense.
+Inputs:
+  scripts/site_news.json  list of {when, text, tags[], img?, video?}   (img / video paths are relative to docs/)
+  scripts/site_now.json   {title, text, img?, tags[]}                   (the "Currently trying" card)
 usage: python3 scripts/build_site.py
 """
-import glob, json, os, re, subprocess, time
+import html, json, os, re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 P = lambda *a: os.path.join(ROOT, *a)
-STEPS_TOTAL = 10000
-RUNS = [("E1", "our model", "all drives"),
-        ("E2", "plain Stable Diffusion", "all drives"),
-        ("E3", "our model", "¼ of the drives")]
-DRIVES = [("scene-0915", "Busy junction", "rain, a left turn at a crossing, 26 vehicles around"),
-          ("scene-0563", "Moving traffic", "queue at a traffic light, 10 of 20 vehicles moving"),
-          ("scene-0632", "Quiet street", "industrial, 2 vehicles")]
+MON = {"Nov": 11, "Dec": 12, "Jan": 1}
+TAGS = [("all", "Everything"), ("image", "Image model"), ("video", "Video model"), ("splat", "Splatting"), ("other", "Other")]
 
-curves = {}
-for r, _, _ in RUNS:
-    rows = [json.loads(l) for l in open(P("pulled", "site", f"tpv{r}.jsonl"))] if os.path.exists(P("pulled", "site", f"tpv{r}.jsonl")) else []
-    curves[r] = [[d["step"], round(d["loss"], 4)] for d in rows]
 
-scores = {}
-for f in glob.glob(P("pulled", "site", "scores", "*.json")):
-    s = json.load(open(f))["summary"]
-    scores[os.path.basename(f)[:-5]] = {k: s[k] for k in ("f1", "road_iou", "lpips", "frames") if k in s}
+def key(w):
+    m = re.match(r"\s*(\d+)\s+(\w{3}),?\s*(\d+):(\d+)", w)
+    return (MON.get(m.group(2), 0), int(m.group(1)), int(m.group(3)), int(m.group(4))) if m else (0, 0, 0, 0)
 
-os.makedirs(P("docs", "site", "img"), exist_ok=True)
-pics = {}
-for f in sorted(glob.glob(P("pulled", "prev*_scene-*.jpg"))):
-    m = re.match(r"prev(\d+)_(scene-\d+)\.jpg", os.path.basename(f))
-    if not m:
-        continue
-    step, sc = int(m.group(1)), m.group(2)
-    dst = P("docs", "site", "img", f"step{step}_{sc}.jpg")
-    if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(f):
-        subprocess.run(["sips", "-Z", "1800", "-s", "formatOptions", "80", f, "--out", dst], capture_output=True)
-    pics.setdefault(step, {})[sc] = f"site/img/step{step}_{sc}.jpg"
-
-# hero: front camera | game answer | E1's drawing, for the moving-traffic drive at the latest preview step
-hero = None
-if pics:
-    from PIL import Image, ImageDraw
-    st = max(pics); sc, k = "scene-0563", "010"
-    cam = glob.glob(P("pulled", "prev_cams", f"{sc}_{k}_*_CAM_FRONT.jpg"))
-    key = glob.glob(P("pulled", "prev_cams", f"{sc}_{k}_*_key.png"))
-    ren = glob.glob(P("pulled", "preview", f"tpvE1_{st}", sc, f"{k}_*_s0.png"))
-    if cam and key and ren:
-        h = 300; out = []
-        for src, name, crop in ((cam[0], "cam", None), (key[0], "key", (0, 32, 512, 288)), (ren[0], "e1", None)):
-            im = Image.open(src).convert("RGB")
-            im = im.crop(crop) if crop else im
-            if name == "cam":  # same 2:1 shape as the other two panels
-                w, hh = im.size; nh = w // 2; im = im.crop((0, (hh - nh) // 2, w, (hh - nh) // 2 + nh))
-            im.resize((h * 2, h)).save(P("docs", "site", "img", f"hero_{name}.jpg"), quality=85)
-            out.append(f"site/img/hero_{name}.jpg")
-        hero = {"cam": out[0], "key": out[1], "e1": out[2], "step": st}
 
 news = json.load(open(P("scripts", "site_news.json")))
-long_ = json.load(open(P("scripts", "site_long.json")))
-long_["step"] = {}
-for arm in ("A", "C"):
-    f = P("pulled", "site", f"long{arm}.jsonl")
-    rows = [json.loads(l) for l in open(f)] if os.path.exists(f) else []
-    long_["step"][arm] = max([d["step"] for d in rows], default=long_["start"])
-data = {"updated": time.strftime("%d %b %Y, %H:%M"), "total": STEPS_TOTAL, "runs": RUNS, "drives": DRIVES,
-        "curves": curves, "scores": scores, "hero": hero, "pics": {str(k): v for k, v in sorted(pics.items())}, "news": news, "long": long_}
-html = open(P("scripts", "site_template.html")).read().replace("/*DATA*/null", json.dumps(data, separators=(",", ":")))
-open(P("docs", "index.html"), "w").write(html)
-print("wrote docs/index.html", len(html) // 1024, "KB;", {k: len(v) for k, v in curves.items()}, "pictures at steps", sorted(pics))
+news.sort(key=lambda x: key(x["when"]), reverse=True)
+for x in news:
+    for k in ("img", "video"):
+        if x.get(k) and not os.path.exists(P("docs", x[k])):
+            x.pop(k)
+now = json.load(open(P("scripts", "site_now.json"))) if os.path.exists(P("scripts", "site_now.json")) else None
+if now and now.get("img") and not os.path.exists(P("docs", now["img"])):
+    now.pop("img")
+first = min((key(x["when"]) for x in news), default=(11, 24, 0, 0))
+data = json.dumps({"news": news, "now": now, "tags": TAGS, "day0": [first[0], first[1]]}).replace("</", "<\\/")
+
+page = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mini Reality View</title>
+<meta name="description" content="A home-made Tesla Reality View: six car cameras in, a chase view of the car out. Daily lab news.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=JetBrains+Mono:wght@300;400&display=swap">
+<style>
+:root{
+  --bg:#fdfbf7; --ink:#1a1a1a; --muted:#6b6b6b;
+  --accent:#8b7355; --accent-light:#b09a7e; --border:#e8e3dc;
+  --link:#5d7a8a; --link-hover:#3d5a6a; --panel:#f6f4ef;
+  --image:#fbf3c7; --image-b:#d6c262; --video:#d4eaf9; --video-b:#7cb2dc;
+  --splat:#dcefd6; --splat-b:#8cc283; --other:#f9e0d5; --other-b:#dba38b;
+  --dot:rgba(120,112,100,.28);
+  --serif:'Crimson Pro',Georgia,serif; --display:'Cormorant Garamond',Georgia,serif; --mono:'JetBrains Mono',ui-monospace,Menlo,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+body{background-color:var(--bg);background-image:radial-gradient(circle at center,var(--dot) 1px,transparent 1.5px);
+  background-size:29px 29px;background-position:14px 14px;color:var(--ink);font-family:var(--serif);font-size:18px;line-height:1.75;
+  -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+button{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:1px solid var(--link);outline-offset:3px}
+a{color:var(--link);text-decoration:none;border-bottom:1px solid rgba(93,122,138,.3)}
+a:hover{color:var(--link-hover);border-bottom-color:var(--link-hover)}
+.page{max-width:780px;margin:0 auto;padding:2.5rem 1.25rem 4rem}
+header.top{text-align:center;margin:3.5rem auto 2.5rem;max-width:680px}
+header.top h1{font-family:var(--display);font-weight:300;font-size:2.6rem;letter-spacing:.05em;line-height:1.2;margin-bottom:.5rem}
+header.top .byline{font-size:1rem;color:var(--muted);letter-spacing:.02em;font-style:italic}
+header.top::after{content:'';display:block;width:60px;height:1px;background:var(--accent-light);opacity:.5;margin:2.2rem auto 0}
+.card{background:rgba(253,251,247,.92);border:1px solid var(--border);border-radius:3px;padding:1.4rem 1.5rem 1.5rem;margin:0 0 2.6rem;
+  box-shadow:0 1px 0 rgba(0,0,0,.02)}
+.card .label{font-family:var(--display);font-style:italic;font-size:1.5rem;color:var(--accent);line-height:1.2;margin-bottom:.6rem;display:flex;align-items:center;gap:.6rem}
+.card .label::before{content:'';width:9px;height:9px;border-radius:50%;background:#c0563c;box-shadow:0 0 0 4px rgba(192,86,60,.15);animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 7px rgba(192,86,60,.05)}}
+@media (prefers-reduced-motion:reduce){.card .label::before{animation:none}}
+.card p{text-align:justify;hyphens:auto;line-height:1.8}
+.filters{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:center;margin:0 0 2rem}
+.filters button{background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:.2rem .9rem;font-size:.95rem;line-height:1.6}
+.filters button .n{font-family:var(--mono);font-size:.72rem;color:var(--muted);margin-left:.35rem}
+.filters button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.filters button[aria-pressed=true] .n{color:#d6d1c8}
+h2.sec{font-family:var(--display);font-weight:400;font-style:italic;font-size:1.6rem;color:var(--accent);text-align:center;margin:0 0 1.2rem}
+.day{font-family:var(--display);font-size:1.25rem;font-weight:600;letter-spacing:.04em;color:var(--ink);margin:2.2rem 0 .8rem;
+  display:flex;align-items:center;gap:.8rem}
+.day::after{content:'';flex:1;height:1px;background:var(--border)}
+.day .dn{font-family:var(--mono);font-weight:300;font-size:.72rem;color:var(--muted);letter-spacing:0}
+article{background:rgba(253,251,247,.9);box-shadow:0 0 0 .5rem rgba(253,251,247,.9);margin:0 0 1.9rem}
+article .meta{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-bottom:.25rem}
+article time{font-family:var(--mono);font-size:.78rem;font-weight:300;color:var(--muted)}
+.tag{font-family:var(--mono);font-size:.68rem;font-weight:400;padding:.05rem .45rem;border-radius:2px;border:1px solid}
+.tag.image{background:var(--image);border-color:var(--image-b)} .tag.video{background:var(--video);border-color:var(--video-b)}
+.tag.splat{background:var(--splat);border-color:var(--splat-b)} .tag.other{background:var(--other);border-color:var(--other-b)}
+article p{text-align:justify;hyphens:auto;line-height:1.8}
+figure{margin:.8rem 0 0}
+figure img{display:block;width:100%;height:auto;border:1px solid var(--border);border-radius:3px;background:var(--panel)}
+.vid{display:inline-block;margin-top:.55rem;font-size:.95rem}
+.vid::before{content:'\25B6';font-size:.7em;margin-right:.4rem;color:var(--accent)}
+.pager{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:.35rem;margin:2.6rem 0 0}
+.pager button{min-width:2.2rem;padding:.15rem .6rem;border:1px solid var(--border);background:var(--panel);border-radius:3px;font-size:.95rem}
+.pager button[aria-current=page]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.pager button:disabled{opacity:.35;cursor:default}
+.empty{text-align:center;color:var(--muted);font-style:italic}
+footer{text-align:center;color:var(--muted);font-size:.9rem;font-style:italic;margin-top:3.5rem}
+dialog{border:0;padding:0;background:transparent;max-width:96vw}
+dialog::backdrop{background:rgba(26,26,26,.82)}
+dialog img{max-width:96vw;max-height:90vh;display:block;border-radius:3px}
+@media (max-width:560px){body{font-size:17px} header.top{margin-top:2rem} header.top h1{font-size:2rem} .card{padding:1.1rem}}
+</style>
+</head>
+<body>
+<div class="page">
+<header class="top">
+  <h1>Mini Reality View</h1>
+  <div class="byline">A home-made Tesla Reality View: six car cameras in, a chase view of our car out. Lab news, newest first.</div>
+</header>
+<section class="card" id="now" hidden></section>
+<nav class="filters" id="filters" aria-label="Filter by approach"></nav>
+<main id="list" aria-live="polite"></main>
+<nav class="pager" id="pager" aria-label="Pages"></nav>
+<footer>Code: <a href="https://github.com/TarunTomar122/mini-reality-view">github.com/TarunTomar122/mini-reality-view</a></footer>
+</div>
+<dialog id="zoom"><img alt=""></dialog>
+<script>
+const D = __DATA__;
+const PER = 8, MONTHS = {Nov: 10, Dec: 11, Jan: 0};
+const LABEL = Object.fromEntries(D.tags);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const dayOf = w => w.split(",")[0].trim();
+function dayNum(w){ const [d, m] = dayOf(w).split(" "); const t = new Date(2026, MONTHS[m] ?? 10, +d), t0 = new Date(2026, D.day0[0] - 1, D.day0[1]);
+  return Math.round((t - t0) / 864e5) + 1; }
+function state(){ const h = new URLSearchParams(location.hash.slice(1)); return {f: h.get("f") || "all", p: Math.max(1, +h.get("p") || 1)}; }
+function go(f, p){ location.hash = "f=" + f + "&p=" + p; }
+function media(x){
+  let s = "";
+  if (x.img) s += `<figure><img src="${esc(x.img)}" alt="" loading="lazy" data-zoom></figure>`;
+  if (x.video) s += `<a class="vid" href="${esc(x.video)}">Watch the video</a>`;
+  return s;
+}
+function renderNow(){
+  const n = D.now; if (!n) return; const el = document.getElementById("now");
+  el.innerHTML = `<div class="label">${esc(n.title || "Currently trying")}</div><p>${esc(n.text)}</p>${media(n)}`; el.hidden = false;
+}
+function render(){
+  const {f, p} = state();
+  const items = D.news.filter(x => f === "all" || (x.tags || []).includes(f));
+  document.getElementById("filters").innerHTML = D.tags.map(([k, lab]) => {
+    const c = k === "all" ? D.news.length : D.news.filter(x => (x.tags || []).includes(k)).length;
+    return `<button type="button" data-f="${k}" aria-pressed="${k === f}">${esc(lab)}<span class="n">${c}</span></button>`; }).join("");
+  const pages = Math.max(1, Math.ceil(items.length / PER)), pg = Math.min(p, pages);
+  const slice = items.slice((pg - 1) * PER, pg * PER);
+  let out = "", lastDay = "";
+  for (const x of slice){
+    const d = dayOf(x.when);
+    if (d !== lastDay){ out += `<div class="day">${esc(d)} <span class="dn">day ${dayNum(x.when)}</span></div>`; lastDay = d; }
+    const tags = (x.tags || []).map(t => `<span class="tag ${esc(t)}">${esc(LABEL[t] || t)}</span>`).join("");
+    out += `<article><div class="meta"><time>${esc(x.when)} UTC</time>${tags}</div><p>${esc(x.text)}</p>${media(x)}</article>`;
+  }
+  document.getElementById("list").innerHTML = out || `<p class="empty">Nothing here yet.</p>`;
+  let pb = `<button type="button" data-p="${pg - 1}" ${pg <= 1 ? "disabled" : ""} aria-label="Newer">&larr; Newer</button>`;
+  for (let i = 1; i <= pages; i++) pb += `<button type="button" data-p="${i}" ${i === pg ? 'aria-current="page"' : ""}>${i}</button>`;
+  pb += `<button type="button" data-p="${pg + 1}" ${pg >= pages ? "disabled" : ""} aria-label="Older">Older &rarr;</button>`;
+  document.getElementById("pager").innerHTML = pages > 1 ? pb : "";
+}
+document.getElementById("filters").addEventListener("click", e => { const b = e.target.closest("button[data-f]"); if (b) go(b.dataset.f, 1); });
+document.getElementById("pager").addEventListener("click", e => { const b = e.target.closest("button[data-p]"); if (b && !b.disabled){ go(state().f, +b.dataset.p); window.scrollTo({top: document.getElementById("filters").offsetTop - 16}); } });
+document.addEventListener("click", e => { const i = e.target.closest("img[data-zoom]"); if (!i) return; const z = document.getElementById("zoom"); z.querySelector("img").src = i.src; z.showModal(); });
+document.getElementById("zoom").addEventListener("click", e => e.currentTarget.close());
+window.addEventListener("hashchange", render);
+renderNow(); render();
+</script>
+</body>
+</html>
+"""
+open(P("docs", "index.html"), "w").write(page.replace("__DATA__", data))
+print(f"wrote docs/index.html: {len(news)} news items, {sum(1 for x in news if x.get('img'))} with pictures, "
+      f"{sum(1 for x in news if x.get('video'))} with video; now-card {'on' if now else 'off'}")

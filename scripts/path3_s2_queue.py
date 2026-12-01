@@ -30,6 +30,20 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def init_validation(scenes):
+    VAL.mkdir(parents=True, exist_ok=True)
+    names = ["stage1_manifest.json", "model_a_manifest.json", "keys", "key_masks"]
+    names.extend(f"{scene}{suffix}" for scene in scenes for suffix in ("_calib.json", "-boxes.json"))
+    for name in names:
+        source = (M1 / name).resolve(strict=True)
+        destination = VAL / name
+        if destination.is_symlink():
+            if destination.resolve() != source:
+                raise ValueError(f"{destination}: validation input changed")
+        else:
+            destination.symlink_to(source)
+
+
 def available_gpus():
     free = Counter()
     text = slurm("sinfo", "-p", "Teaching", "-N", "-h", "-O",
@@ -175,6 +189,8 @@ def poll(scenes):
         if (VAL / f"{scene}-judge.json").is_file():
             continue
         suffix = f"sealed-{scene[-4:]}"
+        if any(row[0] == PREFIX + "val-" + suffix for row in live.values()):
+            continue
         if (VAL / "controls" / scene / "ready.json").is_file():
             job("judge", suffix, (scene,))
         elif resources[TURING] > 0 or any(row[0] == PREFIX + "val-" + suffix for row in active.values()):
@@ -242,7 +258,7 @@ def poll(scenes):
     batches("augment", (boxes & road) - control, 5, ("cpu",), 3)
     if (RUN / "conditioning-proof-sealed.json").is_file():
         batches("cache", control - cached, 8, (AMPERE, MIG, FULL), 4)
-    batches("road", names - road, 5, (TURING, AMPERE, MIG), 7, priority=boxes)
+    batches("road", names - road, 5, (TURING, AMPERE, MIG), 10, priority=boxes)
     if gate and not gate["pass"] and cached == names:
         raise RuntimeError(f"Validation phase gate failed: {gate['pooled_drop_by_phase']}")
     return False
@@ -253,5 +269,6 @@ if __name__ == "__main__":
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         (RUN / "batches").mkdir(exist_ok=True)
         scenes = read(M1 / "split.json")["scenes"]
+        init_validation(scenes)
         while not poll(scenes):
             time.sleep(45)

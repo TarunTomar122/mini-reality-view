@@ -159,11 +159,15 @@ def poll(scenes):
             pending.difference_update(members)
             running.append(history[-1])
 
+    val_manifest = read(VAL / "stage1_manifest.json")
     for scene in scenes:
-        if not (VAL / f"{scene}-judge.json").is_file() and (
-            resources[TURING] > 0 or any(row[0] == PREFIX + "val-" + scene[-4:] for row in active.values())
-        ):
-            job("val", scene[-4:], (scene,), TURING)
+        if (VAL / f"{scene}-judge.json").is_file():
+            continue
+        suffix = scene[-4:]
+        if all((VAL / "controls" / scene / f"t{row['tick']:04d}.png").is_file() for row in val_manifest[scene]):
+            job("judge", suffix, (scene,))
+        elif resources[TURING] > 0 or any(row[0] == PREFIX + "val-" + suffix for row in active.values()):
+            job("val", suffix, (scene,), TURING)
     gate = phase_gate(scenes)
     if not (VAL / "keyframe-oracle.json").is_file() and gate:
         job("oracle")

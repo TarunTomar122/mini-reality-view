@@ -24,6 +24,9 @@ case "$mode" in
       --boxes "$m1/$scene-boxes.json" --controls "$root/val/controls"
     "$python" "$scripts/path3_judge.py" --root "$root/val" --scene "$scene"
     ;;
+  judge)
+    "$python" "$scripts/path3_judge.py" --root "$root/val" --scene "$1"
+    ;;
   road)
     "$python" "$scripts/path3_control.py" --root "$root/train" --scenes "$1" --road "$root/train/road"
     ;;

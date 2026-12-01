@@ -194,20 +194,20 @@ class SingleFrame:
         print(f"ROUNDTRIP_OK upstream_max_error={max_error:.7g} psnr={psnr:.2f} {path}", flush=True)
         return {"psnr_db": float(psnr), "upstream_max_abs_error": max_error}
 
-    def chase_frame(self, inputs, coverage=False):
+    def chase_frame(self, inputs, coverage=False, crop_top=CROP_TOP):
         torch.cuda.synchronize()
         start = time.perf_counter()
         fields, _ = self.predict(inputs)
         torch.cuda.synchronize()
         inferred = time.perf_counter()
-        frame = self.render(fields, self.chase, CHASE_WH)[:, CROP_TOP:, :]
+        frame = self.render(fields, self.chase, CHASE_WH)[:, crop_top:, :]
         torch.cuda.synchronize()
         rendered = time.perf_counter()
         alpha = None
         if coverage:
-            alpha = self.coverage(fields, self.chase, CHASE_WH)[CROP_TOP:]
+            alpha = self.coverage(fields, self.chase, CHASE_WH)[crop_top:]
             assert torch.isfinite(alpha).all() and 0 <= alpha.min() <= alpha.max() <= 1.00001
-            alpha = alpha.half().cpu()
+            alpha = (alpha.half() if crop_top else alpha).cpu()
         return u8(frame), (inferred - start, rendered - start), alpha
 
 
@@ -295,11 +295,12 @@ def infer(a):
     fields, outputs = model.predict(inputs)
     smoke = model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
     del fields, outputs, inputs
-    (a.out / "rgb").mkdir()
+    (a.out / "rgb").mkdir(exist_ok=a.full_alpha)
+    crop_top = 0 if a.full_alpha else CROP_TOP
     timing = {"device": torch.cuda.get_device_name(0), "torch": torch.__version__, "revision": revision,
               "weights_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in (weights / "depth_net.pth", weights / "gs_net.pth")},
-              "roundtrip": smoke, "chase": a.chase, "drives": {}}
+              "roundtrip": smoke, "chase": a.chase, "crop_top": crop_top, "drives": {}}
     for scene in DRIVES:
         path = BASE / f"{scene}_s0.pt"
         if scene in DRIVES[3:] and (not path.exists() or scene not in manifest):
@@ -312,9 +313,10 @@ def infer(a):
         assert ref.get("swap_from", -1) == -1
         assert ref.get("src_ticks", ref["ticks"]).tolist() == ticks
         index = SceneIndex(nusc, scene)
-        frames = torch.zeros(len(ticks), 3, KH - CROP_TOP, KW, dtype=torch.uint8)
+        frames = torch.zeros(len(ticks), 3, KH - crop_top, KW, dtype=torch.uint8)
         if a.alpha:
-            ref["alpha"] = torch.zeros(len(ticks), KH - CROP_TOP, KW, dtype=torch.float16)
+            ref["alpha"] = torch.zeros(len(ticks), KH - crop_top, KW,
+                                       dtype=torch.float32 if a.full_alpha else torch.float16)
         elapsed = {}
         placements = []
         print(f"RENDER {scene} accepted={int(accepted.sum())}/{len(ticks)}", flush=True)
@@ -327,7 +329,7 @@ def infer(a):
             if tick % 5 == 0:
                 placements.append(tick)
             inputs = batch(tick_geometry(index, manifest[scene][tick]))
-            image, elapsed[tick], alpha = model.chase_frame(inputs, a.alpha)
+            image, elapsed[tick], alpha = model.chase_frame(inputs, a.alpha, crop_top)
             if a.alpha:
                 ref["alpha"][i] = alpha
             if scene == DRIVES[0] and len(elapsed) == 1:
@@ -415,9 +417,14 @@ def main():
     p.add_argument("--tick", type=int)
     p.add_argument("--panels", action="store_true")
     p.add_argument("--alpha", action="store_true", help="Save accumulated opacity with the RGB")
+    p.add_argument("--full-alpha", action="store_true", help="Export uncropped TPV RGB and opacity for VACE")
     p.add_argument("--chase", choices=("tpv", "low"), default="tpv")
     p.add_argument("--camera-check", action="store_true", help="Save the TPV ego-hull overlay without running inference")
     a = p.parse_args()
+    if a.full_alpha:
+        if a.scene or a.sample_token or a.panels or a.camera_check or a.chase != "tpv":
+            p.error("--full-alpha exports the five uncropped TPV drives")
+        a.alpha = True
     if bool(a.scene) != (a.tick is not None) or (a.scene and a.sample_token):
         p.error("choose --sample-token or --scene with --tick")
     if a.panels and (a.scene or a.sample_token):

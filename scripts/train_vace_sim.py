@@ -130,7 +130,7 @@ def save_checkpoint(path, parameters, optimizer, step, identity, rng, generator)
 
 
 @torch.no_grad()
-def render(model, vae, source, keys, context, text, real_rows, args):
+def sample_rgb(model, vae, context, text, args):
     device = context.device
     scheduler = UniPCMultistepScheduler.from_pretrained(
         VACE, subfolder="scheduler", revision=args.revision, local_files_only=True
@@ -144,7 +144,11 @@ def render(model, vae, source, keys, context, text, real_rows, args):
             velocity = predict(model, latent, t[None], context, text)
             latent = scheduler.step(velocity, t, latent, return_dict=False)[0]
     rgb = wan_decode(vae, latent)[0].permute(1, 2, 3, 0)
-    rgb = (rgb.add(1).mul(127.5)).round().byte().cpu().numpy()
+    return (rgb.add(1).mul(127.5)).round().byte().cpu().numpy()
+
+
+def render(model, vae, source, keys, context, text, real_rows, args):
+    rgb = sample_rgb(model, vae, context, text, args)
     args.out.mkdir(parents=True, exist_ok=True)
     ticks = list(range(args.first, args.first + FRAMES))
     ok = [real_rows[tick]["ok"] for tick in ticks]
@@ -183,7 +187,11 @@ def main():
     parser.add_argument("--train-archive", type=Path, help="Stage a verified training export on the compute node")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--revision", help="Immutable VACE snapshot revision")
-    parser.add_argument("--sixview", action="store_true", help="Condition on six native-resolution sim streams")
+    conditioning = parser.add_mutually_exclusive_group()
+    conditioning.add_argument("--sixview", action="store_true", help="Condition on six native-resolution sim streams")
+    conditioning.add_argument("--aligned-sim", type=Path, help="Sim export with TPV-aligned RGB and coverage")
+    parser.add_argument("--ffgs-control", type=Path, help="Render the five dev drives with full FF-GS TPV controls")
+    parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--stage-transformer", action="store_true",
@@ -209,6 +217,13 @@ def main():
         parser.error("--sixview uses native game cameras from the requested scene")
     if args.sixview and args.mode == "render" and not args.checkpoint:
         parser.error("--sixview render requires a trained checkpoint")
+    if args.aligned_sim and (args.input != "game" or args.swap_scene or args.seeds or
+                             (args.mode == "render" and not args.checkpoint)):
+        parser.error("--aligned-sim uses the TPV controls and requires a checkpoint for rendering")
+    if (args.ffgs_control or args.aligned_swap) and (not args.aligned_sim or args.mode != "render"):
+        parser.error("Real controls and aligned swaps require --aligned-sim in render mode")
+    if args.ffgs_control and args.aligned_swap:
+        parser.error("Choose either a real rollout or a held-out sim swap")
     if args.preview_steps and (not args.preview_after_fit or args.save_every <= 0 or any(
         step <= 0 or step % args.save_every or step > args.steps for step in args.preview_steps
     )):
@@ -230,7 +245,7 @@ def main():
     args.dev_data = args.data
     args.archive_sha256 = None
     if args.train_archive:
-        if args.sixview:
+        if args.sixview or args.aligned_sim:
             with args.train_archive.open("rb") as payload:
                 args.archive_sha256 = hashlib.file_digest(payload, "sha256").hexdigest()
         with TemporaryDirectory(prefix="mrv-vace-", dir="/dev/shm") as scratch:
@@ -271,7 +286,7 @@ def blank_context(size, text):
 
 
 def encode_training(args, windows, identity, vae, dtype, device):
-    if not args.sixview:
+    if not (args.sixview or args.aligned_sim):
         zero = zero_latent(vae, device, args.size)
         cached = []
         for scene, first in windows:
@@ -288,6 +303,9 @@ def encode_training(args, windows, identity, vae, dtype, device):
     nusc = None
     cached = []
     encoded = 0
+    if args.aligned_sim:
+        from vace_aligned import encode_context, sim_inputs
+    condition_shape = (1, 96, 5, 36, 64) if args.aligned_sim else (13_440, 80)
     for index, (scene, first) in enumerate(windows, 1):
         if STOP:
             break
@@ -295,17 +313,21 @@ def encode_training(args, windows, identity, vae, dtype, device):
         if path.is_file():
             pair = torch.load(path, map_location="cpu", weights_only=True)
         else:
-            if nusc is None:
+            if nusc is None and args.sixview:
                 nusc = load_nusc()
             keys = load_keys(args.data, scene, first, args.size)
             target = wan_encode(vae, as_video(keys, device)).cpu().to(dtype)
-            tokens = encode_sim_tokens(vae, args.data, nusc, scene, range(first, first + FRAMES)).to(dtype)
-            pair = (target, tokens)
+            ticks = range(first, first + FRAMES)
+            if args.aligned_sim:
+                condition = encode_context(vae, *sim_inputs(args.aligned_sim / "train", scene, ticks)).cpu().to(dtype)
+            else:
+                condition = encode_sim_tokens(vae, args.data, nusc, scene, ticks).to(dtype)
+            pair = (target, condition)
             atomic_save(pair, path)
             encoded += 1
             if encoded == 1 or index % 10 == 0:
                 print(f"Camera/target cache {index}/{len(windows)}", flush=True)
-        if pair[0].shape != (1, 16, 5, 36, 64) or pair[1].shape != (13_440, 80):
+        if pair[0].shape != (1, 16, 5, 36, 64) or pair[1].shape != condition_shape:
             raise ValueError(f"Invalid camera/target cache: {path}")
         cached.append(pair)
     print(f"Camera/target cache {len(cached)}/{len(windows)} ({encoded} encoded, {len(cached)-encoded} reused)",
@@ -346,6 +368,54 @@ def load_transformer(revision, dtype, files=None):
                         raise RuntimeError(f"VACE shard digest mismatch: {path.name}")
         print(f"Loading verified node-local VACE transformer at revision {revision}", flush=True)
         return WanVACETransformer3DModel.from_pretrained(target, torch_dtype=dtype, local_files_only=True)
+
+
+@torch.no_grad()
+def render_aligned(args, model, vae, text, dev):
+    from vace_aligned import SCENES, encode_context, render_real, sim_inputs, sim_panels
+
+    model.eval()
+
+    def sample(context):
+        return sample_rgb(model, vae, context, text, args)
+
+    if args.ffgs_control:
+        render_real(args, vae, sample, atomic_save, lambda: STOP)
+        return
+    if not set(SCENES) <= set(dev):
+        raise ValueError("Aligned sim evaluation requires both fixed development scenes")
+    if args.first != 22 or args.seed != 0:
+        raise ValueError("Aligned sim comparison uses ticks 22–38, seed 0")
+    root = args.aligned_sim / "dev"
+    ticks = list(range(args.first, args.first + FRAMES))
+    manifest = json.loads(Path("data/temporal_manifest.json").read_text())
+    for index, scene in enumerate(SCENES):
+        keys = load_keys(args.dev_data, scene, args.first, args.size)
+        rows = {row["tick"]: row for row in manifest[scene]}
+        for arm, camera_scene in (("aligned", scene), ("wrong", SCENES[1 - index])):
+            if STOP:
+                return
+            if arm == "wrong" and not args.aligned_swap:
+                continue
+            out = args.out / arm
+            path = out / f"{scene}_s0.pt"
+            if path.exists():
+                previous = torch.load(path, map_location="cpu", weights_only=True)
+                if (previous["checkpoint_sha256"], previous["camera_scene"]) != (args.checkpoint_sha256, camera_scene):
+                    raise ValueError(f"{path}: checkpoint or control scene changed")
+                continue
+            rgb, coverage = sim_inputs(root, camera_scene, ticks)
+            result = sample(encode_context(vae, rgb, coverage))
+            sim_panels(root, camera_scene, scene, ticks, keys, rgb, coverage, result, out / "panels" / scene)
+            atomic_save({
+                "rgb": torch.from_numpy(result[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
+                "ticks": torch.tensor(ticks), "ok": torch.tensor([rows[tick]["ok"] for tick in ticks]),
+                "hard": torch.zeros(FRAMES, dtype=torch.bool), "restart": torch.arange(FRAMES).eq(0),
+                "method": f"vace-aligned-{arm}", "camera_scene": camera_scene,
+                "revision": args.revision, "checkpoint_sha256": args.checkpoint_sha256,
+                "sample_steps": args.sample_steps, "precision": str(text.dtype),
+            }, path)
+            print(f"Rendered {scene} with {arm} control {camera_scene}", flush=True)
 
 
 @torch.no_grad()
@@ -397,6 +467,9 @@ def run(args):
     identity = {"revision": args.revision, "base": BASE_REVISION, "size": size, "frames": FRAMES}
     if args.sixview:
         identity["conditioning"] = SIXVIEW_FORMAT
+    if args.aligned_sim:
+        from vace_aligned import FORMAT
+        identity["conditioning"] = FORMAT
     checkpoint = None
     args.checkpoint_sha256 = None
     if args.checkpoint:
@@ -416,6 +489,13 @@ def run(args):
                 (scene, (args.data / "keys" / scene / "ticks.json").read_text())
                 for scene in sorted({scene for scene, _ in windows})
             ])
+        if args.aligned_sim:
+            baseline = json.loads(Path("runs/vace_sixview/fit/windows.json").read_text())["windows"]
+            if baseline != [list(window) for window in windows] or len(windows) != 88:
+                raise ValueError("Aligned fit must use the six-view fit's exact windows and ordering")
+            if not args.archive_sha256:
+                raise ValueError("Aligned fit requires the original training archive")
+            window_identity = (windows, args.archive_sha256, (args.aligned_sim / "control.sha256").read_text().strip())
         identity["windows_sha256"] = hashlib.sha256(json.dumps(window_identity).encode()).hexdigest()
         if checkpoint and checkpoint["identity"] != identity:
             raise ValueError("Checkpoint data or model identity changed")
@@ -455,7 +535,9 @@ def run(args):
     # Keep text constant so the camera video's contribution is measurable.
     text = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
     if args.mode == "render":
-        if projection is not None:
+        if args.aligned_sim:
+            render_aligned(args, model, vae, text, partitions["dev"])
+        elif projection is not None:
             nusc = load_nusc()
             for scene in (args.scene,) if args.scene != "both" else ("scene-0468", "scene-0043"):
                 settings = argparse.Namespace(**(vars(args) | {"scene": scene}))
@@ -496,7 +578,7 @@ def run(args):
             loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(parameters.values(), 1.0, error_if_nonfinite=True)
         optimizer.step()
-        if projection is not None:
+        if projection is not None or args.aligned_sim:
             torch.cuda.synchronize()
         update_seconds += perf_counter() - started
         complete = step
@@ -506,9 +588,10 @@ def run(args):
                 projection_grad = projection.projection.weight.grad.norm().item()
                 if not projection_grad:
                     raise RuntimeError("Camera projection received a zero weight gradient")
-                extra = (f"  camera grad {projection_grad:.5f}  "
-                         f"{update_seconds / (step - start_step):.3f} s/update  "
-                         f"peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GiB")
+                extra = f"  camera grad {projection_grad:.5f}"
+            if projection is not None or args.aligned_sim:
+                extra += (f"  {update_seconds / (step - start_step):.3f} s/update  "
+                          f"peak reserved {torch.cuda.max_memory_reserved() / 2**30:.2f} GiB")
             print(f"step {step}  loss {loss.item():.5f}  grad {norm.item():.5f}" + extra, flush=True)
         if step % args.save_every == 0:
             save_checkpoint(args.out / f"checkpoint-{step:05d}.pt", parameters, optimizer, step, identity, rng, generator)
@@ -529,6 +612,17 @@ def run(args):
 
 
 def preview_fit(args, step, model, text, dev, projection):
+    if args.aligned_sim:
+        checkpoint_path = args.out / f"checkpoint-{step:05d}.pt"
+        with checkpoint_path.open("rb") as payload:
+            digest = hashlib.file_digest(payload, "sha256").hexdigest()
+        torch.cuda.empty_cache()
+        vae = load_codec(text.device, text.dtype)
+        settings = argparse.Namespace(**(vars(args) | {
+            "out": args.preview_after_fit / f"step-{step:05d}", "checkpoint_sha256": digest,
+        }))
+        render_aligned(settings, model, vae, text, dev)
+        return
     scenes = ("scene-0468", "scene-0043") if projection is not None else (args.scene,)
     out = args.preview_after_fit / f"step-{step:05d}" if projection is not None else args.preview_after_fit
     if all((out / f"{scene}_s{args.seed}.pt").is_file() for scene in scenes):
@@ -550,7 +644,10 @@ def preview_fit(args, step, model, text, dev, projection):
 
 
 def self_test():
+    from vace_aligned import self_test as test_aligned
+
     torch.set_num_threads(1)
+    test_aligned()
     torch.manual_seed(0)
     model = WanVACETransformer3DModel(
         num_layers=1, vace_layers=[0], num_attention_heads=2, attention_head_dim=32,

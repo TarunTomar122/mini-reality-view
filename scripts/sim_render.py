@@ -7,7 +7,7 @@ For every chosen keyframe (scenario step = keyframe * 5 at 10 Hz) of a scene:
     512x288 -> data/sim/keys/<scene>/<k>_<token>.png (alpha 255 = fully trusted: the sim key is complete)
 usage: python sim_render.py <scenario_dir> <nuscenes_root> <version> <out_dir> --scenes 100 --every 2 --shard i/n
 """
-import argparse, faulthandler, math, os
+import argparse, faulthandler, json, math, os
 import numpy as np
 from PIL import Image
 from pyquaternion import Quaternion
@@ -30,12 +30,18 @@ p.add_argument("--split", default="train", choices=["train", "val"])
 p.add_argument("--dense", action="store_true",
                help="temporal data (council/PLAN-temporal.md): a key at EVERY 10 Hz sim tick of the whole drive, keys only, "
                     "saved as t<tick>.jpg plus ticks.json (keyframe k = tick 5k, with its sample token)")
+p.add_argument("--aligned_ticks", help="Export rig RGB/depth and TPV controls for the ticks in this JSON manifest")
 p.add_argument("--lit", action="store_true", help="keyframe mode: render each key twice and keep the second (same lighting and shadows as --dense)")
 p.add_argument("--only_file", default="", help="file with scene names (one per line): render just these")
 p.add_argument("--keys_name", default="keys", help="sub-folder for the answer keys (e.g. keys_tpv)")
 p.add_argument("--keys_only", action="store_true", help="do not render the 6 rig cameras (already rendered)")
 p.add_argument("--only", default="", help="comma list of scenes: render just these (any train scene in sdir)")
 a = p.parse_args()
+if a.aligned_ticks and (not a.dense or a.view != "tpv" or a.keys_only):
+    p.error("--aligned_ticks requires --dense with --view tpv and rig cameras enabled")
+aligned_ticks = json.load(open(a.aligned_ticks)) if a.aligned_ticks else {}
+if a.aligned_ticks:
+    from sim_zbuffer import ChaseBuffer, attach_depth, metric_depth
 VIEW = {"drone": dict(pos=[0, -9.0, 4.5], pitch=-math.degrees(math.atan2(4.0, 24.0)), hide_ego=True),
         "tpv": dict(pos=[0, -7.5, 2.4], pitch=-8.0, hide_ego=False)}[a.view]
 CAMS = ["CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_BACK_LEFT", "CAM_BACK", "CAM_BACK_RIGHT"]
@@ -82,6 +88,10 @@ chosen = cands[::step][: a.scenes]
 if a.only or a.only_file:
     want = set(a.only.split(",")) if a.only else set(open(a.only_file).read().split())
     chosen = [c for c in cands if c[1] in want]
+if a.aligned_ticks:
+    chosen = [item for item in cands if item[1] in aligned_ticks]
+    if {name for _, name in chosen} != aligned_ticks.keys():
+        raise ValueError("Aligned tick manifest contains a scene outside the sim split")
 si, sn = map(int, a.shard.split("/"))
 chosen = chosen[si::sn]
 print("scenarios", len(names), "train candidates", len(cands), "this shard", len(chosen), flush=True)
@@ -92,8 +102,7 @@ for idx, sc_name in chosen:
     kd = f"{a.out}/{a.keys_name}/{sc_name}"
     # resume: DONE = finished; STARTED without DONE = a previous attempt hung or died here -> skip it;
     # a folder without markers is from the first (marker-less) run: finished unless listed in --skip
-    if sc_name in SKIP or os.path.exists(f"{kd}/DONE") or os.path.exists(f"{kd}/STARTED") or \
-            (os.path.isdir(kd) and not os.path.exists(f"{kd}/STARTED")):
+    if sc_name in SKIP or os.path.exists(f"{kd}/DONE") or (not a.aligned_ticks and os.path.isdir(kd)):
         print("skip", sc_name, flush=True)
         continue
     scene = by_name[sc_name]
@@ -109,13 +118,44 @@ for idx, sc_name in chosen:
     faulthandler.dump_traceback_later(1200 if a.dense else 300, exit=True)  # after reset: a crash at start-up is not a bad scene
     cam, drone = env.engine.get_sensor("rgb"), env.engine.get_sensor("drone")
     drone.lens.setFov(60, 2 * math.degrees(math.atan(math.tan(math.radians(30)) * DH / DW)))
+    if a.aligned_ticks:
+        depth_texture = getattr(cam, "rig_depth_texture", None)
+        if depth_texture is None:
+            depth_texture = cam.rig_depth_texture = attach_depth(cam)
+        chase = ChaseBuffer(drone, VIEW, (DH, DW))
+        rays = {}
+        for name, (pos, hpr, *_) in poses.items():
+            cs = nusc.get("calibrated_sensor", nusc.get("sample_data", s0["data"][name])["calibrated_sensor_token"])
+            intrinsic = np.diag([W / 1600, H / 900, 1]) @ cs["camera_intrinsic"]
+            rays[name] = chase.camera_rays(intrinsic, pos, hpr, (H, W))
+        requested = set(aligned_ticks[sc_name])
+        control_dir = f"{a.out}/control/{sc_name}"
+        os.makedirs(control_dir, exist_ok=True)
     od_c, od_k = f"{a.out}/cams/{sc_name}", f"{a.out}/{a.keys_name}/{sc_name}"
     os.makedirs(od_c, exist_ok=True); os.makedirs(od_k, exist_ok=True)
     cur = 0
     if a.dense:  # every sim tick from the first to the last keyframe
         hid = [ch for ch in env.agent.origin.getChildren() if "camera" not in ch.getName().lower()] if VIEW["hide_ego"] else []
         last, done, ticks = (len(toks) - 1) * 5, False, {}
+        if a.aligned_ticks:
+            last = min(last, max(requested))
         while cur <= last and not done:
+            if a.aligned_ticks and cur in requested:
+                views = []
+                for name, (pos, hpr, hf, vf, shift) in poses.items():
+                    cam.lens.setFov(hf, vf)
+                    film = cam.lens.getFilmSize()
+                    cam.lens.setFilmOffset(shift[0] * 0.5 * film[0], shift[1] * 0.5 * film[1])
+                    rgb = cam.perceive(to_float=False, new_parent_node=env.agent.origin, position=pos, hpr=hpr)[..., ::-1]
+                    depth = metric_depth(depth_texture, cam.lens, (H, W))
+                    stem = f"{od_c}/t{cur:04d}_{name}"
+                    np.save(stem + ".depth.npy", depth)
+                    Image.fromarray(rgb).save(stem + ".jpg", quality=92)
+                    views.append((rays[name], rgb, depth))
+                rgba = chase.project(views)
+                if not rgba[..., 3].any():
+                    raise ValueError(f"{sc_name} tick {cur}: empty projected coverage")
+                Image.fromarray(rgba).save(f"{control_dir}/t{cur:04d}.png")
             for ch in hid:
                 ch.hide()
             im = drone.perceive(to_float=False, new_parent_node=env.agent.origin, position=VIEW["pos"], hpr=[0, VIEW["pitch"], 0])
@@ -127,8 +167,9 @@ for idx, sc_name in chosen:
             if cur == last:
                 break
             *_, term, trunc, _ = env.step([0, 0]); cur += 1; done = term or trunc
-        import json as _json
-        _json.dump({"ticks": ticks, "last_tick": cur, "complete": not done}, open(f"{od_k}/ticks.json", "w"))
+        if a.aligned_ticks and requested - ticks.keys():
+            raise ValueError(f"{sc_name} missing requested ticks: {sorted(requested - ticks.keys())}")
+        json.dump({"ticks": ticks, "last_tick": cur, "complete": not done}, open(f"{od_k}/ticks.json", "w"))
         faulthandler.cancel_dump_traceback_later()
         open(f"{od_k}/DONE", "w").close()
         print(sc_name, "dense ticks", cur + 1, "frames so far", n_pairs, flush=True)

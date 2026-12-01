@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 08:43 UTC — TPV-aligned VACE export and fit chain submitted
+- Teaching jobs `3763168` (six-camera metric depth export), `3763170` (full-frame DrivingForward RGB and opacity), `3763171` (H200 3g fit after sim export), `3763172` (sim aligned vs wrong-scene scoring), and `3763173` (real transfer after fit and opacity). The sim job exported both held-out clips. Training export and FF-GS rerender are underway.
+- The fit reuses the original eight-scene archive for the exact 88 targets and window ordering. A z-buffer projects six synchronized RGB-D streams into the 512×288 TPV grid. The native VACE encoder packs masked RGB and 64 mask channels. Checkpoints save every 100 updates with the optimizer and both random number generators.
+
 ## 2026-12-01 08:33 UTC — Astra: next is VACE with a chase-aligned control + coverage mask; building (Codex)
 - Astra (council/review-20261201-next-astra.md): the six-view token model misses both near silver cars on 0468 although the encoder kept them: rays give direction, not surface depth, so the model must learn where each surface lands from the chase loss alone. The leading hypothesis is the conditioning path; 8 scenes / 88 windows also limit it. Ranking: (a) aligned RGB + coverage -> game key; (d) DrivingForward controls from real train cameras paired with game keys; (c) masked hole-fill (Difix alone 0.211 vs 0.210 raw; 0285 0.332 -> 0.359); (b) token scaling.
 - Building (a) (Codex gpt-6.2-sol): sim metric depth from the six cameras unprojected + z-buffered into the 512x288 key camera, coverage C, VACE's 96 native control channels (inactive / reactive / packed mask), 3,000 updates rank-16 LoRA like the token fit. Then control evidence (aligned vs wrong-scene controls on sim dev) and real transfer (DrivingForward render + opacity >= 0.10 as the control) on the same 173 placement ticks vs FF-GS 0.210 / Difix 0.211 / A@20k 0.442.

@@ -1,5 +1,21 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 09:01 UTC — Masked SD 1.5 fills FF-GS gaps and invents lane markings
+
+- Teaching job `3763146` completed on a 2080 Ti in 33m 32s, including inference, scoring and media. The signed scorer `764dd3ec95db` matched all four arms on 796 accepted frames and 173 placement ticks across five drives. Raw RGB and the opacity rerender were byte-identical on the accepted frames.
+- With opacity below 0.10 as the mask, 42,605,078 pixels (40.8% of the accepted frames) were eligible for fill. The share of those pixels with all RGB channels at least 245 was **99.3% raw, 96.6% Difix and 3.2% masked SD 1.5**.
+- SD 1.5 used its cached four-channel UNet, 15 DPM-Solver steps and seed 0 for a road-surface prompt. The binary composite preserves covered RGB. In the inspected stills SD 1.5 draws foreground asphalt with lane markings that break at the mask boundary, and the foreground blob on scene-0468 remains. Scene-0285 car F1 was 0.357 with masked SD 1.5 and 0.359 with Difix, versus 0.332 raw and 0.241 A@20k.
+
+| Arm | Car F1 | Edge recall | Road IoU | Ghosts / accepted tick | Median GPU s/frame |
+|---|---:|---:|---:|---:|---:|
+| FF-GS raw | 0.210 | 0.135 | 0.631 | 3.652 | 0.253 render |
+| FF-GS + Difix | 0.211 | 0.142 | 0.648 | 3.351 | +0.164 repair |
+| FF-GS + masked SD 1.5 | 0.216 | 0.138 | 0.656 | 3.314 | +0.769 repair |
+| A@20k | 0.442 | 0.416 | 0.849 | 2.162 | 1.626, separate 2080 Ti benchmark |
+
+- Difix used the offline `nvidia/difix` checkpoint and one step at timestep 199. The separate reference-trained checkpoint was absent from the cache. The repair times are incremental and exclude checkpoint reads. The A@20k time is the earlier 25-step merged-LoRA benchmark.
+- Cluster outputs are in `runs/ffgs/difix-3763008/{difix,inpaint}/`. Each arm has signed `score.json`, `timing.json`, `matched_summary.json`, and the three labelled stills in `panels/`. Local stills `scene-0285_t0095.png`, `scene-0468_t0100.png`, and `scene-0396_t0090.png` are in `pulled/ffgs/difix/{difix,inpaint}/panels/`. The five masked-SD MP4s are in the same inpaint panels directory. All five decoded locally at 1024×578, 10 fps, with 109/185/186/179/200 frames in drive order 0043/0234/0285/0396/0468.
+
 ## 2026-12-01 08:55 UTC — Held-out RGB-D controls pass the TPV geometry check
 - In the two tick-30 stills, the z-buffer aligns visible traffic and road markings with the archived 512×288 game keys. Coverage is 46.3% on 0043 and 47.0% on 0468. The large foreground region, including most of the nearer silver car on 0468, has no projected sample. On the two ticks, replayed versus archived game key RGB differs by 0.058 and 0.046 mean absolute levels out of 255.
 - The native packer passed the CPU channel-order and coverage test. DrivingForward job `3763170` got 30.09 dB on the source-camera round trip and finished 0285. Sim export `3763168` had finished four of the eight training drives at the last verified cluster check. The VPN disconnected during export and the fit and evaluation jobs had already been submitted with Slurm dependencies.

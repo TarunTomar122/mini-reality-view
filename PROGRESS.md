@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 09:34 UTC — Aligned evaluation now verifies cached shards in place
+- Retries `3763318` and `3763319` exposed a missing window-selection module in the cluster mirror. After syncing it, `3763326` and `3763327` found compute-node `/tmp` full before model load.
+- The evaluation launcher now verifies both pinned shard digests in the existing cache and loads them directly. The second VPN drop interrupted the upload before submission. The fitted checkpoint and its input data are complete.
+
 ## 2026-12-01 09:28 UTC — Aligned evaluations retried with disk staging
 - Sim `3763172` and real `3763173` exited before inference when the second staged transformer shard was missing from their respective `/dev/shm` directories immediately after copying. The fit checkpoint is complete.
 - Retried sim as `3763318` and real as `3763319` using node-local disk for staging with the same pinned shard verification, checkpoint, and scoring inputs.

@@ -15,6 +15,7 @@ arm=${1:?Choose sim or real}
 run=runs/vace_aligned
 out="$run/$arm-eval"
 mkdir -p "$out"
+export TMPDIR="$PWD/$out"
 exec 9>"$out/eval.lock"
 flock -n 9
 render_args=()
@@ -28,7 +29,6 @@ case "$arm" in
     *) exit 2 ;;
 esac
 .venv/bin/python -u scripts/train_vace_sim.py render --aligned-sim "$run/sim" --first 22 --seed 0 \
-    --revision ec4d2cb062b548996b179d493fdd05340de702a1 --stage-transformer \
-    --transformer-scratch "${SLURM_TMPDIR:-/tmp}" \
+    --revision ec4d2cb062b548996b179d493fdd05340de702a1 --verify-transformer \
     --checkpoint "$run/fit/checkpoint-03000.pt" --out "$out" "${render_args[@]}"
 exec .venv/bin/python -u scripts/vace_aligned_score.py "$out" "${score_args[@]}"

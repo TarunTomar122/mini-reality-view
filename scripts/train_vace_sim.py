@@ -181,10 +181,11 @@ def main():
     parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
     parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--stage-transformer", action="store_true",
-                        help="Copy and verify the pinned transformer on the compute node before loading")
-    parser.add_argument("--transformer-scratch", type=Path, default=Path("/dev/shm"),
-                        help="Node-local directory for verified transformer staging")
+    transformer_io = parser.add_mutually_exclusive_group()
+    transformer_io.add_argument("--stage-transformer", action="store_true",
+                                help="Copy and verify the pinned transformer on compute-node tmpfs")
+    transformer_io.add_argument("--verify-transformer", action="store_true",
+                                help="Hash the pinned transformer in place before loading")
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--preview-after-fit", type=Path, help="Render a native-game dev preview in the fit job")
     parser.add_argument("--save_every", type=int, default=100)
@@ -342,23 +343,32 @@ def cached_transformer_files(revision):
     return files
 
 
-def load_transformer(revision, dtype, files=None, scratch=Path("/dev/shm")):
+def verify_shard(path, cached_path):
+    if path.suffix == ".safetensors":
+        with path.open("rb") as payload:
+            if hashlib.file_digest(payload, "sha256").hexdigest() != cached_path.resolve().name:
+                raise RuntimeError(f"VACE shard digest mismatch: {path.name}")
+
+
+def load_transformer(revision, dtype, files=None, *, stage=True):
     if files is None:
         return WanVACETransformer3DModel.from_pretrained(
             VACE, subfolder="transformer", revision=revision, torch_dtype=dtype, local_files_only=True
         )
-    with TemporaryDirectory(prefix="mrv-vace-transformer-", dir=scratch) as temporary:
+    if not stage:
+        for path in files:
+            verify_shard(path, path)
+        print(f"Loading verified cached VACE transformer at revision {revision}", flush=True)
+        return WanVACETransformer3DModel.from_pretrained(files[0].parent, torch_dtype=dtype, local_files_only=True)
+    with TemporaryDirectory(prefix="mrv-vace-transformer-", dir="/dev/shm") as temporary:
         target = Path(temporary)
         if sum(path.stat().st_size for path in files) > shutil.disk_usage(target).free:
-            raise RuntimeError(f"Insufficient space in {scratch} for the VACE transformer")
+            raise RuntimeError("Insufficient compute-node tmpfs for the VACE transformer")
         for path in files:
             print(f"Staging transformer file {path.name} ({path.stat().st_size:,} bytes)", flush=True)
             local = target / path.name
             subprocess.run(["timeout", "-k", "15s", "12m", "cp", "-L", str(path), str(local)], check=True)
-            if path.suffix == ".safetensors":
-                with local.open("rb") as payload:
-                    if hashlib.file_digest(payload, "sha256").hexdigest() != path.resolve().name:
-                        raise RuntimeError(f"VACE shard digest mismatch: {path.name}")
+            verify_shard(local, path)
         print(f"Loading verified node-local VACE transformer at revision {revision}", flush=True)
         return WanVACETransformer3DModel.from_pretrained(target, torch_dtype=dtype, local_files_only=True)
 
@@ -469,7 +479,7 @@ def run(args):
         with io.BytesIO(args.checkpoint.read_bytes()) as payload:
             args.checkpoint_sha256 = hashlib.sha256(payload.getbuffer()).hexdigest()
             checkpoint = torch.load(payload, map_location="cpu", weights_only=True)
-    transformer_files = cached_transformer_files(args.revision) if args.stage_transformer else None
+    transformer_files = cached_transformer_files(args.revision) if args.stage_transformer or args.verify_transformer else None
     print(f"Loading Wan VAE for {args.mode}", flush=True)
     vae = load_codec(device, dtype)
     if args.mode == "train":
@@ -508,7 +518,7 @@ def run(args):
         torch.cuda.empty_cache()
 
     torch.manual_seed(args.seed)
-    model = load_transformer(args.revision, dtype, transformer_files, args.transformer_scratch).to(device)
+    model = load_transformer(args.revision, dtype, transformer_files, stage=args.stage_transformer).to(device)
     model.requires_grad_(False)
     model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=TARGET_MODULES))
     parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}

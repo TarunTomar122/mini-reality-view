@@ -93,35 +93,51 @@ def track_cars(frames, poses, scene):
             if label != "car":
                 continue
             ego = lidar_r @ box[:3] + lidar_t
-            candidates.append((index, (ego_r @ ego + ego_t)[:2], np.linalg.norm(ego[:2]), lidar_to_world.T))
+            velocity = (lidar_to_world @ np.r_[box[7:9], 0])[:2]
+            velocity *= min(1., 50 / max(np.linalg.norm(velocity), 1e-6))
+            candidates.append((index, (ego_r @ ego + ego_t)[:2], np.linalg.norm(ego[:2]),
+                               lidar_to_world.T, velocity))
         active = {track: point for track, point in active.items() if tick - point[0] <= 3}
         track_ids = list(active)
         matches = {}
         if track_ids and candidates:
-            delta = cdist([active[t][1] for t in track_ids], [c[1] for c in candidates])
-            radius = np.array([1.7 + (tick - active[t][0] - 1) * 1.2 for t in track_ids])
+            gaps = [tick - active[t][0] for t in track_ids]
+            forecast = [active[t][1] + active[t][2] * gap / 10 for t, gap in zip(track_ids, gaps)]
+            delta = cdist(forecast, [c[1] for c in candidates])
+            radius = np.array([(4.0 if len(tracks[t]) == 1 else 2.2) + (gap - 1) * 1.2
+                               for t, gap in zip(track_ids, gaps)])
             for i, j in zip(*linear_sum_assignment(np.where(delta <= radius[:, None], delta, 1e6))):
                 if delta[i, j] <= radius[i]:
                     matches[j] = track_ids[i]
-        for j, (index, xy, distance, world_to_lidar) in enumerate(candidates):
+        for j, (index, xy, distance, world_to_lidar, velocity) in enumerate(candidates):
             track = matches.get(j)
             if track is None:
                 track = len(tracks)
                 tracks.append([])
+            else:
+                last_tick, last_xy, last_velocity = active[track]
+                observed = (xy - last_xy) * 10 / (tick - last_tick)
+                velocity = .25 * last_velocity + .75 * observed
             tracks[track].append((tick, index, distance, world_to_lidar))
-            active[track] = (tick, xy)
+            active[track] = (tick, xy, velocity)
 
     changes = {}
+    eligible, dropped = [0, 0, 0], [0, 0, 0]
     for track, points in enumerate(tracks):
         b = bin_id(float(np.median([p[2] for p in points])))
         rng = np.random.default_rng(zlib.crc32(f"path3-s2|{scene}|{track}".encode()))
-        drop = rng.random() < DROP[b]
+        drop_draw = rng.random()
         jitter = np.r_[rng.normal(0, JITTER[b], 2), 0]
         phantom = rng.random() < PHANTOM[b]
         angle = rng.uniform(0, 2 * np.pi)
         offset = rng.uniform(2.5, 6) * np.array([np.cos(angle), np.sin(angle), 0])
         yaw_offset = rng.uniform(-np.pi, np.pi)
-        for tick, index, _, world_to_lidar in points:
+        for tick, index, distance, world_to_lidar in points:
+            bin_index = bin_id(distance)
+            drop = drop_draw < DROP[bin_index]
+            if distance < 50:
+                eligible[bin_index] += 1
+                dropped[bin_index] += int(drop)
             changes[tick, index] = (drop, world_to_lidar @ jitter, world_to_lidar @ offset if phantom else None, yaw_offset)
 
     for tick, frame in enumerate(frames):
@@ -134,15 +150,15 @@ def track_cars(frames, poses, scene):
             if drop:
                 continue
             box = box.copy()
-            box[:2] = (box[:2] + jitter[:2]).tolist()
+            box[:3] = (box[:3] + jitter).tolist()
             items.append((box, score, label))
             if offset is not None:
                 copy = box.copy()
-                copy[:2] = (box[:2] + offset[:2]).tolist()
+                copy[:3] = (box[:3] + offset).tolist()
                 copy[6] += yaw_offset
                 items.append((copy, score, label))
         frame["boxes"], frame["scores"], frame["labels"] = map(list, zip(*items)) if items else ([], [], [])
-    return len(tracks)
+    return len(tracks), {b: {"eligible": e, "dropped": d} for b, e, d in zip(BINS, eligible, dropped)}
 
 
 def car_centres(frame):
@@ -195,19 +211,20 @@ def render(scenes):
                     np.array([np.interp(time_of_tick, times, vector) for vector in translation.T]).T)
         for frame in frames:
             frame["items"] = list(detections(frame))
-        tracks = track_cars(frames, poses, scene)
+        tracks, drops = track_cars(frames, poses, scene)
 
         count = sum((bin_counts(car_centres(gt_frame(data, r["token"])), car_centres(frame))
                      for r, frame in zip(rows, frames, strict=True) if r["token"]), np.zeros((3, 3), dtype=int))
         result = {b: ratios(*c) for b, c in zip(BINS, count, strict=True)}
-        out = TRAIN / "augmented"
+        out = TRAIN / "augmented-sealed"
         out.mkdir(exist_ok=True)
         augmented = out / f"{scene}-boxes.json"
         write_json(augmented, boxes)
-        write_json(out / f"{scene}-stats.json", {"tracks": tracks, "keyframes": len(key_rows), "bins": result})
-        print("AUGMENTED", scene, json.dumps(result), flush=True)
+        write_json(out / f"{scene}-stats.json",
+                   {"tracks": tracks, "keyframes": len(key_rows), "bins": result, "drops": drops})
+        print("AUGMENTED", scene, json.dumps({"bins": result, "drops": drops}), flush=True)
         paint_controls(argparse.Namespace(scene=scene, root=TRAIN, boxes=augmented, threshold=.3,
-                                          road=TRAIN / "road", controls=TRAIN / "controls-grounded"))
+                                          road=TRAIN / "road-sealed", controls=TRAIN / "controls-sealed"))
 
 
 if __name__ == "__main__":

@@ -8,13 +8,14 @@ import subprocess
 import time
 
 from path3_metrics import phases, ratios, write_json
+from path3_s2_integrity import eval_identity, verified_summary
 from vace_aligned_big_queue import CAP, slurm
 
 RUN = Path("runs/path3_s2")
 RAW = Path("runs/path3_train")
 TRAIN = RUN / "train"
 M1 = Path("runs/path3_m1")
-VAL = RUN / "val-grounded"
+VAL = RUN / "val-sealed"
 PREFIX = "mrv-path3-s2-"
 FULL = "h200"
 MIG = "h200_1g.18gb"
@@ -61,7 +62,13 @@ def phase_gate(scenes):
     drops = {str(p): pooled["0"]["f1"] - pooled[str(p)]["f1"] for p in range(1, 5)}
     failed = [scene for scene, drive in reports.items() if not drive["intermediate_gate"]["pass"]]
     # The orchestrator accepted the measured scene-0346 variance on this fixed split.
-    exception = failed == ["scene-0346"]
+    drive_0346 = reports["scene-0346"]
+    exception = (
+        failed == ["scene-0346"] and max(drops.values()) <= .02802
+        and drive_0346["phases"]["0"]["f1"] >= .7128
+        and min(drive_0346["phases"][str(p)]["f1"] for p in range(1, 5)) >= .6037
+        and max(drive_0346["intermediate_gate"]["drop_by_phase"].values()) <= .10911
+    )
     summary = {
         "pass": max(drops.values()) <= .05 and (not failed or exception),
         "strict_per_drive_pass": not failed,
@@ -119,7 +126,7 @@ def poll(scenes):
         if mode == "fit" and gpu == FULL:
             extra.append("--nodelist=saxa")
         result = slurm("sbatch", "--parsable", f"--job-name={name}", f"--time={time_limit}", *extra,
-                       str(RUN / "code-grounded/slurm/path3_s2.sh"), mode, *map(str, args)).split(";")[0]
+                       str(RUN / "code-sealed/slurm/path3_s2.sh"), mode, *map(str, args)).split(";")[0]
         entry = {"id": result, "name": name, "mode": mode, "gpu": gpu, "scenes": list(members)}
         with LEDGER.open("a") as stream:
             print(json.dumps(entry), file=stream)
@@ -164,23 +171,26 @@ def poll(scenes):
             pending.difference_update(members)
             running.append(history[-1])
 
-    val_manifest = read(VAL / "stage1_manifest.json")
     for scene in scenes:
         if (VAL / f"{scene}-judge.json").is_file():
             continue
-        suffix = f"grounded-{scene[-4:]}"
-        if all((VAL / "controls" / scene / f"t{row['tick']:04d}.png").is_file() for row in val_manifest[scene]):
+        suffix = f"sealed-{scene[-4:]}"
+        if (VAL / "controls" / scene / "ready.json").is_file():
             job("judge", suffix, (scene,))
         elif resources[TURING] > 0 or any(row[0] == PREFIX + "val-" + suffix for row in active.values()):
             job("val", suffix, (scene,), TURING)
     gate = phase_gate(scenes)
     if not (VAL / "keyframe-oracle.json").is_file() and gate:
         job("oracle")
-    if all((RUN / "eval" / f"step-{step:05d}" / "summary.json").is_file() for step in STEPS):
+    finished = {step for step in STEPS if verified_summary(RUN, step, scenes)}
+    if 2000 in finished and read(RUN / "eval/step-02000/summary.json")["kill_switch"]:
+        print("STOPPED_AT_2000: signed eval did not clear the launch gate", flush=True)
+        return True
+    if len(finished) == len(STEPS):
         return True
     for step in STEPS:
         root = RUN / "eval" / f"step-{step:05d}"
-        if not (RUN / "fit" / f"checkpoint-{step:05d}.pt").is_file() or (root / "summary.json").is_file():
+        if not (RUN / "fit" / f"checkpoint-{step:05d}.sha256.json").is_file() or step in finished:
             continue
         parts = scenes + (["swap"] if step == 2000 else [])
         if all((root / "parts" / part / "receipt.json").is_file() for part in parts):
@@ -189,8 +199,12 @@ def poll(scenes):
             target = root / "parts" / part
             suffix = f"{step:05d}-{part.removeprefix('scene-')}"
             if (target / "receipt.json").is_file():
+                if read(target / "receipt.json")["input_binding"] != eval_identity(RUN, step, part):
+                    raise ValueError(f"{target}: stale signed score receipt")
                 continue
             if (target / "score.json").is_file():
+                if read(target / "score.json")["path3_s2_input"] != eval_identity(RUN, step, part):
+                    raise ValueError(f"{target}: stale signed score")
                 job("panels", suffix, (step, part))
             elif gpu := next((g for g in (AMPERE, MIG) if resources[g] > 0), None):
                 job("eval", suffix, (step, part), gpu)
@@ -203,29 +217,30 @@ def poll(scenes):
 
     names = {scene for scene, _ in read(TRAIN / "windows.json")["windows"]}
     boxes = {scene for scene in names if (RAW / f"{scene}-boxes.json").is_file()}
-    road = {scene for scene in names if (TRAIN / "road" / scene / "ready").is_file()}
-    control = {scene for scene in names if (TRAIN / "controls-grounded" / scene / "ready").is_file()}
-    cached = {scene for scene in names if (RUN / "cache-grounded" / scene / "ready").is_file()}
-    if control == names and not (TRAIN / "augmentation-summary.json").is_file():
-        reports = {s: read(TRAIN / "augmented" / f"{s}-stats.json") for s in sorted(names)}
+    road = {scene for scene in names if (TRAIN / "road-sealed" / scene / "ready.json").is_file()}
+    control = {scene for scene in names if (TRAIN / "controls-sealed" / scene / "ready.json").is_file()}
+    cached = {scene for scene in names if (RUN / "cache-sealed" / scene / "ready.json").is_file()}
+    if control == names and not (TRAIN / "augmentation-summary-sealed.json").is_file():
+        reports = {s: read(TRAIN / "augmented-sealed" / f"{s}-stats.json") for s in sorted(names)}
         bins = {b: ratios(*(sum(d["bins"][b][k] for d in reports.values()) for k in ("tp", "fp", "fn")))
                 for b in reports[min(names)]["bins"]}
-        write_json(TRAIN / "augmentation-summary.json", {
+        drops = {b: {k: sum(d["drops"][b][k] for d in reports.values()) for k in ("eligible", "dropped")} for b in bins}
+        write_json(TRAIN / "augmentation-summary-sealed.json", {
             "match": "Greedy 2 m car centre match on annotated keyframes within 50 m",
-            "bins": bins, "drives": reports,
+            "bins": bins, "drops": drops, "drives": reports,
         })
-        print("TRAIN_AUGMENTATION", json.dumps(bins), flush=True)
+        print("TRAIN_AUGMENTATION", json.dumps({"bins": bins, "drops": drops}), flush=True)
 
-    fit_done = (RUN / "fit/checkpoint-08000.pt").is_file()
-    if cached == names and gate and gate["pass"] and not fit_done:
-        gpu = FULL if resources[FULL] > 0 else AMPERE
-        job("fit", gpu=gpu)
-    elif control and not (RUN / "conditioning-proof-grounded.json").is_file():
+    fit_step = 8000 if 2000 in finished else 2000
+    if cached == names and gate and gate["pass"]:
+        if not (RUN / "fit" / f"checkpoint-{fit_step:05d}.sha256.json").is_file():
+            job("fit", f"{fit_step:05d}", (fit_step,), gpu=FULL)
+    elif control and not (RUN / "conditioning-proof-sealed.json").is_file():
         gpu = next((g for g in (AMPERE, MIG, FULL) if resources[g] > 0), None)
         if gpu:
             job("prove", args=(min(control), 5), gpu=gpu)
     batches("augment", (boxes & road) - control, 5, ("cpu",), 3)
-    if (RUN / "conditioning-proof-grounded.json").is_file():
+    if (RUN / "conditioning-proof-sealed.json").is_file():
         batches("cache", control - cached, 8, (AMPERE, MIG, FULL), 4)
     batches("road", names - road, 5, (TURING, AMPERE, MIG), 7, priority=boxes)
     if gate and not gate["pass"] and cached == names:

@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pickle
 import random
 import re
 import signal
 import subprocess
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import numpy as np
@@ -16,9 +18,12 @@ import torch
 import torch.nn.functional as F
 
 import train_vace_sim as vace
+from mrv import wan_cond
 from mrv.carmap import CROP, H, W
 from mrv.vace_windows import FRAMES
 from path3_metrics import write_json
+from path3_s2_integrity import (SWAP_DONOR, SWAP_RECEIVER, bind, eval_identity, json_sha, seal, seal_file,
+                               sha256, verified_summary, verify_file, verify_series)
 
 RUN = Path("runs/path3_s2")
 M1 = Path("runs/path3_m1")
@@ -32,23 +37,17 @@ TARGETS = (
     r"(?:blocks|vace_blocks)\.\d+\.(?:attn[12]\.(?:to_[qkv]|to_out\.0)|ffn\.net\.(?:0\.proj|2))"
     r"|vace_blocks\.\d+\.proj_(?:in|out)"
 )
-FORMAT = {"conditioning": "path3-grounded-track-reactive-v2", "revision": REVISION,
-          "vae_revision": vace.BASE_REVISION, "size": SIZE, "frames": FRAMES,
+FORMAT = {"conditioning": "path3-grounded-track-reactive-v3", "revision": REVISION,
+          "vae_revision": vace.BASE_REVISION, "size": list(SIZE), "frames": FRAMES,
           "dtype": str(DTYPE), "target_modules": TARGETS}
 SCORE_RGB_SHA = "a99309e3d39ae08f9bc8d567a3c318974f9b4bfd14638e2ccfeea52b714a6d7f"
 SCORER_SHA = "764dd3ec95db"
 STEPS = (2000, 4000, 6000, 8000)
-SWAP_RECEIVER, SWAP_DONOR = "scene-0274", "scene-0925"
 METRICS = ("car_f1", "recall", "road_iou", "ghosts", "flips")
 
 
 def read(path):
     return json.loads(path.read_text())
-
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def windows():
@@ -65,16 +64,37 @@ def control_clip(root, scene, first):
 
 
 def cache_path(scene, first):
-    return RUN / "cache-grounded" / scene / f"t{first:04d}.pt"
+    return RUN / "cache-sealed" / scene / f"t{first:04d}.pt"
 
 
 def encode_control(vae, clip, zero):
     return vace.encode_source(vae, clip, zero, DEVICE).to(DTYPE)
 
 
+def control_dir(scene, *, training=False):
+    return (TRAIN / "controls-sealed" if training else RUN / "val-sealed" / "controls") / scene
+
+
+def cache_identity(scene, *, check_contents):
+    target_files = sorted((TRAIN / "keys" / scene).glob("t[0-9]*.jpg"))
+    return {
+        "training_format": FORMAT, "windows_sha256": sha256(TRAIN / "windows.json"),
+        "control_sha256": verify_series(control_dir(scene, training=True), check_contents=check_contents),
+        "encoder_source_sha256": sha256(Path(vace.__file__)),
+        "vae_normalization_source_sha256": sha256(Path(wan_cond.__file__)),
+        "target_keys_sha256": json_sha([(p.name, sha256(p)) for p in target_files]),
+    }
+
+
+def validate_pair(pair):
+    for tensor, shape in zip(pair, ((1, 16, 5, 36, 64), (1, 96, 5, 36, 64)), strict=True):
+        if tensor.shape != shape or tensor.dtype != DTYPE or not torch.isfinite(tensor).all():
+            raise ValueError(f"Invalid latent tensor {tensor.shape} / {tensor.dtype}")
+
+
 @torch.inference_mode()
 def prove_condition(scene, first):
-    root = TRAIN / "controls-grounded"
+    root = TRAIN / "controls-sealed"
     vae = vace.load_codec(DEVICE, DTYPE, disable_mmap=True)
     zero = vace.zero_latent(vae, DEVICE, SIZE)
     source = control_clip(root, scene, first)
@@ -90,31 +110,40 @@ def prove_condition(scene, first):
     proof = {"format": FORMAT, "scene": scene, "starts": [first, first + FRAMES], "shape": list(a.shape),
              "reactive_channels_changed": "16:32", "byte_identical_channels": ["0:16", "32:96"],
              "reactive_max_abs_delta": (a[:, 16:32].float() - b[:, 16:32].float()).abs().max().item()}
-    write_json(RUN / "conditioning-proof-grounded.json", proof)
+    write_json(RUN / "conditioning-proof-sealed.json", proof)
     print("REACTIVE_PROOF", json.dumps(proof), flush=True)
 
 
 @torch.inference_mode()
 def cache(scenes):
-    assert read(RUN / "conditioning-proof-grounded.json")["format"] == json.loads(json.dumps(FORMAT))
+    assert read(RUN / "conditioning-proof-sealed.json")["format"] == json.loads(json.dumps(FORMAT))
     vae = vace.load_codec(DEVICE, DTYPE, disable_mmap=True)
     zero = vace.zero_latent(vae, DEVICE, SIZE)
-    for index, (scene, first) in enumerate((s, t) for s, t in windows() if s in scenes):
-        assert (TRAIN / "controls-grounded" / scene / "ready").is_file()
-        path = cache_path(scene, first)
-        if path.is_file():
-            continue
-        source = control_clip(TRAIN / "controls-grounded", scene, first)
-        keys = vace.load_keys(TRAIN, scene, first, SIZE)
-        x0 = vace.wan_encode(vae, vace.as_video(keys, DEVICE)).to(DTYPE)
-        condition = encode_control(vae, source, zero)
-        assert torch.isfinite(x0).all() and torch.isfinite(condition).all(), (scene, first)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        vace.atomic_save((x0.cpu(), condition.cpu()), path)
-        if index % 50 == 0:
-            print(f"CACHE {index} {scene} {first}", flush=True)
-    for scene in scenes:
-        (RUN / "cache-grounded" / scene / "ready").touch()
+    ordered = windows()
+    for scene in sorted(scenes):
+        base = RUN / "cache-sealed" / scene
+        bind(base, cache_identity(scene, check_contents=True))
+        paths = []
+        for name, first in ordered:
+            if name != scene:
+                continue
+            path = cache_path(scene, first)
+            paths.append(path)
+            if path.is_file():
+                try:
+                    validate_pair(torch.load(path, map_location="cpu", weights_only=True))
+                except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError) as error:
+                    print(f"RECACHE {path}: {error}", flush=True)
+                else:
+                    continue
+            source = control_clip(control_dir(scene, training=True).parent, scene, first)
+            keys = vace.load_keys(TRAIN, scene, first, SIZE)
+            target = vace.wan_encode(vae, vace.as_video(keys, DEVICE)).to(DTYPE)
+            condition = encode_control(vae, source, zero)
+            vace.atomic_save((target.cpu(), condition.cpu()), path)
+            validate_pair(torch.load(path, map_location="cpu", weights_only=True))
+        seal(base, paths)
+        print(f"CACHE {scene} {len(paths)} verified windows", flush=True)
 
 
 def model_and_adapter():
@@ -138,13 +167,27 @@ def model_and_adapter():
     return model, parameters, text, counts
 
 
-def fit():
+def fit(last_step):
+    assert last_step in (2000, 8000)
+    signal.signal(signal.SIGUSR1, vace.request_stop)
+    signal.signal(signal.SIGTERM, vace.request_stop)
+    if last_step == 8000:
+        prior = RUN / "eval/step-02000/summary.json"
+        assert not read(prior)["kill_switch"] and read(prior)["macro"]["car_f1"] >= .42
+        assert read(prior)["swap"]["passed"] and verified_summary(RUN, 2000, val_scenes())
+    ordered = windows()
+    clips = [cache_path(scene, first) for scene, first in ordered]
+    assert len(clips) == 3208
+    receipts = {}
+    for scene in sorted({s for s, _ in ordered}):
+        path = RUN / "cache-sealed" / scene
+        assert read(path / "input.json") == cache_identity(scene, check_contents=True)
+        receipts[scene] = verify_series(path, [p.name for p in clips if p.parent == path])
     identity = FORMAT | {"windows_sha256": sha256(TRAIN / "windows.json"),
-                         "augmentation_sha256": sha256(TRAIN / "augmentation-summary.json")}
-    clips = [cache_path(scene, first) for scene, first in windows()]
-    assert len(clips) == 3208 and all(p.is_file() for p in clips)
-    assert (RUN / "val-grounded" / "phase-gate.json").is_file() and read(RUN / "val-grounded" / "phase-gate.json")["pass"]
-    assert read(RUN / "conditioning-proof-grounded.json")["format"] == json.loads(json.dumps(FORMAT))
+                         "augmentation_sha256": sha256(TRAIN / "augmentation-summary-sealed.json"),
+                         "cache_sha256": json_sha(receipts)}
+    assert (RUN / "val-sealed" / "phase-gate.json").is_file() and read(RUN / "val-sealed" / "phase-gate.json")["pass"]
+    assert read(RUN / "conditioning-proof-sealed.json")["format"] == json.loads(json.dumps(FORMAT))
     FIT.mkdir(exist_ok=True)
     checkpoints = sorted(FIT.glob("checkpoint-*.pt"))
     rng = random.Random(0)
@@ -156,6 +199,9 @@ def fit():
     optimizer = torch.optim.AdamW(parameters.values(), lr=1e-4)
     start = 0
     if checkpoints:
+        if not checkpoints[-1].with_suffix(".sha256.json").is_file():
+            seal_file(checkpoints[-1])
+        verify_file(checkpoints[-1])
         state = torch.load(checkpoints[-1], map_location="cpu", weights_only=True)
         assert state["identity"] == identity and state["lora"].keys() == parameters.keys()
         with torch.no_grad():
@@ -170,12 +216,17 @@ def fit():
     proof_path = FIT / "preflight.json"
     if start >= 20:
         assert step1.is_file() and proof_path.is_file()
-    signal.signal(signal.SIGUSR1, vace.request_stop)
-    signal.signal(signal.SIGTERM, vace.request_stop)
     torch.cuda.reset_peak_memory_stats()
     started = perf_counter()
     complete = saved = start
-    for step in range(start + 1, 8001):
+    assert start <= last_step
+
+    def save(step):
+        path = FIT / f"checkpoint-{step:05d}.pt"
+        vace.save_checkpoint(path, parameters, optimizer, step, identity, rng, generator)
+        seal_file(path)
+
+    for step in range(start + 1, last_step + 1):
         if vace.STOP:
             break
         optimizer.zero_grad(set_to_none=True)
@@ -219,11 +270,11 @@ def fit():
             write_json(proof_path, proof)
             print("PREFLIGHT_PASS", json.dumps(proof), flush=True)
         if step == 20 or step % 500 == 0:
-            vace.save_checkpoint(FIT / f"checkpoint-{step:05d}.pt", parameters, optimizer, step, identity, rng, generator)
+            save(step)
             print(f"saved checkpoint {step}", flush=True)
             saved = step
     if complete != saved:
-        vace.save_checkpoint(FIT / f"checkpoint-{complete:05d}.pt", parameters, optimizer, complete, identity, rng, generator)
+        save(complete)
         print(f"saved checkpoint {complete} on stop", flush=True)
 
 
@@ -244,10 +295,12 @@ def rollout(step, part):
     rgb_dir.mkdir(parents=True, exist_ok=True)
     path = rgb_dir / f"{scene}_s0.pt"
     checkpoint = FIT / f"checkpoint-{step:05d}.pt"
-    digest = sha256(checkpoint)
+    binding = eval_identity(RUN, step, part, check_contents=True)
+    identity = {**binding, "seed": 0, "sample_steps": 24}
     if path.is_file():
         data = torch.load(path, map_location="cpu", weights_only=True)
-        assert data["checkpoint_sha256"] == digest and data["source"] == source
+        assert all(data[key] == value for key, value in identity.items())
+        assert data["full_sha256"] == sha256(target / "full.pt")
         return
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     assert state["step"] == step and all(state["identity"][key] == value for key, value in FORMAT.items())
@@ -266,7 +319,7 @@ def rollout(step, part):
     assert len(read(M1 / "stage1_manifest.json")[scene]) == length
     assert source_count >= length
     settings = argparse.Namespace(revision=REVISION, seed=0, sample_steps=24, sixview=False)
-    controls = RUN / "val-grounded" / "controls"
+    controls = RUN / "val-sealed" / "controls"
     full = []
     for first in render_starts(length):
         clip = control_clip(controls, source, first)
@@ -279,9 +332,26 @@ def rollout(step, part):
     full = torch.from_numpy(np.stack(full))
     vace.atomic_save(full, target / "full.pt")
     metadata = {key: reference[key] for key in ("ticks", "ok", "hard", "restart")}
-    vace.atomic_save(metadata | {"rgb": full[:, CROP:].permute(0, 3, 1, 2).contiguous(),
-                                 "checkpoint_sha256": digest, "source": source,
-                                 "method": "path3-s2-reactive", "seed": 0, "sample_steps": settings.sample_steps}, path)
+    vace.atomic_save(metadata | identity | {"rgb": full[:, CROP:].permute(0, 3, 1, 2).contiguous(),
+                                             "full_sha256": sha256(target / "full.pt"),
+                                             "method": "path3-s2-reactive"}, path)
+
+
+def signed_score(path, part, rgb_path):
+    from mrv.wan_plan import weights_resolved
+
+    payload = read(path)
+    binding = payload["binding"]
+    baseline = read(M1 / "model_a_signed.json")
+    assert binding["score_rgb"] == SCORE_RGB_SHA and binding["bound_before_scoring"]
+    assert weights_resolved(binding["weights"]) and binding["weights"] == baseline["binding"]["weights"]
+    assert binding["inputs"][rgb_path.name] == sha256(rgb_path)
+    scene = SWAP_RECEIVER if part == "swap" else part
+    ref = baseline["drives"][f"{scene}_s0"]
+    result = payload["drives"][f"{scene}_s0"]
+    assert result["scorer_sha"] == SCORER_SHA
+    assert result["accepted"] == ref["accepted"] and result["placement_ticks"] == ref["placement_ticks"]
+    return payload
 
 
 def score(step, part):
@@ -290,6 +360,11 @@ def score(step, part):
     repo = Path.cwd()
     assert sha256(repo / "scripts/score_rgb.py") == SCORE_RGB_SHA
     assert hashlib.sha1((repo / "scripts/temporal_metrics.py").read_bytes()).hexdigest()[:12] == SCORER_SHA
+    scene = SWAP_RECEIVER if part == "swap" else part
+    rgb_path = target / "rgb" / f"{scene}_s0.pt"
+    rgb = torch.load(rgb_path, map_location="cpu", weights_only=True)
+    identity = eval_identity(RUN, step, part)
+    assert all(rgb[key] == value for key, value in identity.items())
     cwd.mkdir(exist_ok=True)
     (cwd / "data/sim").mkdir(parents=True, exist_ok=True)
     for dest, source in ((cwd / "scripts", repo / "scripts"),
@@ -299,20 +374,26 @@ def score(step, part):
         except FileExistsError:
             assert dest.resolve() == source.resolve()
     import sys
-    subprocess.run([sys.executable, "scripts/score_rgb.py", "--rgb", target / "rgb",
-                    "--out", target / "score.json"], cwd=cwd, check=True)
+    with TemporaryDirectory(dir=target, prefix="pending-score-") as temporary:
+        staged = Path(temporary) / "score.json"
+        subprocess.run([sys.executable, "scripts/score_rgb.py", "--rgb", target / "rgb",
+                        "--out", staged], cwd=cwd, check=True)
+        payload = signed_score(staged, part, rgb_path)
+        write_json(target / "score.json", payload | {"path3_s2_input": identity})
 
 
 def merge(step):
     root = RUN / "eval" / f"step-{step:05d}"
     baseline = read(M1 / "model_a_signed.json")
-    digest = sha256(FIT / f"checkpoint-{step:05d}.pt")
+    digest = verify_file(FIT / f"checkpoint-{step:05d}.pt")
     drives = {}
     swap = None
+    inputs = {}
     for part in val_scenes() + (["swap"] if step == 2000 else []):
         scene = SWAP_RECEIVER if part == "swap" else part
         result = read(root / "parts" / part / "receipt.json")
-        assert result["checkpoint_sha256"] == digest and result["scorer_sha"] == SCORER_SHA
+        inputs[part] = eval_identity(RUN, step, part)
+        assert result["input_binding"] == inputs[part] and result["scorer_sha"] == SCORER_SHA
         ref = baseline["drives"][f"{scene}_s0"]
         assert result["accepted"] == ref["accepted"] and result["placement_ticks"] == ref["placement_ticks"]
         entry = {key: result[key] for key in METRICS}
@@ -330,7 +411,8 @@ def merge(step):
         matched = drives[SWAP_RECEIVER]["car_f1"]
         swap.update(matched_car_f1=matched, car_f1_drop=matched - swap["car_f1"],
                     passed=swap["car_f1"] <= .5 * matched and matched > 0)
-    summary = {"step": step, "seed": 0, "checkpoint_sha256": digest, "signed_placement_ticks": count,
+    summary = {"step": step, "seed": 0, "checkpoint_sha256": digest, "input_bindings": inputs,
+               "signed_placement_ticks": count,
                "drives": drives, "macro": macro, "model_a_macro": model_a, "drive_wins": wins, "swap": swap,
                "kill_switch": step == 2000 and (macro["car_f1"] < .42 or not swap["passed"]),
                "win_bar": step >= 4000 and macro["car_f1"] > .460 and wins >= 3 and
@@ -340,24 +422,23 @@ def merge(step):
 
 
 def panels_and_receipt(step, part):
-    from mrv.wan_plan import weights_resolved
     from path3_panels import montage, open_rgb, sheet
 
     scene = SWAP_RECEIVER if part == "swap" else part
     root = RUN / "eval" / f"step-{step:05d}"
     target = root / "parts" / part
-    rgb = torch.load(target / "rgb" / f"{scene}_s0.pt", map_location="cpu", weights_only=True)
-    summary = read(target / "score.json")
+    rgb_path = target / "rgb" / f"{scene}_s0.pt"
+    rgb = torch.load(rgb_path, map_location="cpu", weights_only=True)
+    summary = signed_score(target / "score.json", part, rgb_path)
     result = summary["drives"][f"{scene}_s0"]
-    baseline = read(M1 / "model_a_signed.json")
-    binding = summary["binding"]
-    assert binding["score_rgb"] == SCORE_RGB_SHA and binding["bound_before_scoring"]
-    assert weights_resolved(binding["weights"]) and binding["weights"] == baseline["binding"]["weights"]
-    assert binding["inputs"][f"{scene}_s0.pt"] == sha256(target / "rgb" / f"{scene}_s0.pt")
+    identity = eval_identity(RUN, step, part)
+    assert summary["path3_s2_input"] == identity
+    assert all(rgb[key] == value for key, value in identity.items())
     if part != "swap":
         from PIL import Image
 
         rows = read(M1 / "stage1_manifest.json")[scene]
+        assert rgb["full_sha256"] == sha256(target / "full.pt")
         full = torch.load(target / "full.pt", map_location="cpu", weights_only=True).numpy()
         assert len(rows) == len(full) >= 100 and full.shape[1:] == (H, W, 3)
         out = root / "panels"
@@ -375,7 +456,7 @@ def panels_and_receipt(step, part):
                     tick = row["tick"]
                     stem = f"t{tick:04d}"
                     cells = (montage(Path("data/nuscenes_full"), row["files"]),
-                             open_rgb(RUN / "val-grounded" / "controls" / scene / f"{stem}.png"),
+                             open_rgb(RUN / "val-sealed" / "controls" / scene / f"{stem}.png"),
                              open_rgb(M1 / "keys" / scene / f"{stem}.jpg"), Image.fromarray(image))
                     panel = sheet(cells, scene, tick, True,
                                   ("6 Real Cameras", "Stage-1 3D Chase Control", "MetaDrive Ground Truth Key", "Stage-2 VACE"),
@@ -397,7 +478,7 @@ def panels_and_receipt(step, part):
         assert float(video["duration"]) >= 10 and int(video["nb_frames"]) == len(rows)
         temporary.replace(dest)
     write_json(target / "receipt.json", {key: result[key] for key in (*METRICS, "placement_ticks", "accepted", "scorer_sha")}
-               | {"checkpoint_sha256": rgb["checkpoint_sha256"], "source": rgb["source"]})
+               | {"input_binding": identity})
 
 
 if __name__ == "__main__":
@@ -410,7 +491,7 @@ if __name__ == "__main__":
     elif args.mode == "cache":
         cache(set(Path(args.args[0]).read_text().split()))
     elif args.mode == "fit":
-        fit()
+        fit(int(args.args[0]))
     elif args.mode == "merge":
         merge(int(args.args[0]))
     else:

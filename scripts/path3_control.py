@@ -12,6 +12,7 @@ import torch
 
 from mrv import carmap
 from mrv.nusc import CAMS
+from path3_s2_integrity import bind, json_sha, seal, sha256, verify_series
 
 PALETTE = {
     "car": (78, 155, 214), "truck": (60, 104, 158), "bus": (222, 149, 52),
@@ -137,10 +138,12 @@ def render(args):
 
 @torch.inference_mode()
 def prepare_roads(args, output_controls=False):
+    from huggingface_hub import snapshot_download
     from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
 
-    processor = SegformerImageProcessor.from_pretrained(ROAD_MODEL, local_files_only=True)
-    model = SegformerForSemanticSegmentation.from_pretrained(ROAD_MODEL, local_files_only=True).cuda().half().eval()
+    snapshot = Path(snapshot_download(ROAD_MODEL, local_files_only=True))
+    processor = SegformerImageProcessor.from_pretrained(snapshot, local_files_only=True)
+    model = SegformerForSemanticSegmentation.from_pretrained(snapshot, local_files_only=True).cuda().half().eval()
     assert model.config.id2label[0].lower() == "road"
     @lru_cache(maxsize=24)
     def image(file):
@@ -155,11 +158,16 @@ def prepare_roads(args, output_controls=False):
         projections = [road_projection(calibs[cam]) for cam in CAMS]
         boxes = json.loads(args.boxes.read_text()) if output_controls else None
         out = (args.controls if output_controls else args.road) / scene
-        out.mkdir(parents=True, exist_ok=True)
+        bind(out, {"road_model": ROAD_MODEL, "road_revision": snapshot.name, "rows": json_sha(rows),
+                   "calibration": json_sha(calibs), "renderer": sha256(Path(__file__)),
+                   "projection": sha256(Path(carmap.__file__)), "threshold": args.threshold,
+                   "boxes": sha256(args.boxes) if output_controls else None})
+        files = []
         for i, row in enumerate(rows):
             key = f"t{row['tick']:04d}"
             path = out / f"{key}.png"
-            if path.exists():
+            files.append(path)
+            if valid_png(path):
                 continue
             images = [image(file) for file in row["files"]]
             x = processor(images=images, size={"width": 800, "height": 448}, return_tensors="pt").pixel_values.cuda().half()
@@ -173,8 +181,18 @@ def prepare_roads(args, output_controls=False):
             write_png(path, rgb)
             if i % 25 == 0:
                 print(scene, row["tick"], flush=True)
-        if not output_controls:
-            (out / "ready").touch()
+        seal(out, files)
+
+
+def valid_png(path):
+    try:
+        with Image.open(path) as image:
+            if (image.mode, image.size) != ("RGB", (W, H)):
+                return False
+            image.verify()
+    except (OSError, SyntaxError):
+        return False
+    return True
 
 
 def write_png(path, rgb):
@@ -188,17 +206,22 @@ def paint_controls(args):
     rows = json.loads((args.root / "stage1_manifest.json").read_text())[scene]
     boxes = json.loads(args.boxes.read_text())
     out = args.controls / scene
-    out.mkdir(parents=True, exist_ok=True)
+    road = args.road / scene
+    names = [f"t{row['tick']:04d}.png" for row in rows]
+    road_digest = verify_series(road, names)
+    bind(out, {"road": road_digest, "boxes": sha256(args.boxes), "rows": json_sha(rows),
+               "renderer": sha256(Path(__file__)), "projection": sha256(Path(carmap.__file__)),
+               "threshold": args.threshold})
     for row in rows:
         key = f"t{row['tick']:04d}"
         frame = boxes[f"{scene}/{key}"]
         assert frame["t_us"] == row["t_us"]
         path = out / f"{key}.png"
-        if not path.exists():
-            with Image.open(args.road / scene / f"{key}.png") as road:
-                rgb = render_background_and_objects(np.array(road), *object_layers(frame, args.threshold))
+        if not valid_png(path):
+            with Image.open(road / f"{key}.png") as image:
+                rgb = render_background_and_objects(np.array(image), *object_layers(frame, args.threshold))
             write_png(path, rgb)
-    (out / "ready").touch()
+    seal(out, [out / name for name in names])
 
 
 if __name__ == "__main__":

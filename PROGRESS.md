@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 06:27 UTC — owner: try feed-forward Gaussian splatting (live, camera-only)
+- Prompted by @HongLabCoKr's Tesla Reality View clone (per-drive 3DGS reconstruction from his own Tesla footage + a diffusion pass at 40 fps on a 4090; his GS side looks far better than his diffusion side). Per-drive GS is offline (needs the whole drive), leaves holes where the chase camera looks, and ghosts moving cars. The live, camera-only version is feed-forward GS: a network predicts Gaussians from the six surround cameras in one pass (e.g. DrivingForward, Omni-Scene, STORM: unverified), then render our chase camera, optionally cleaned with Difix (already cached).
+- Owner: "try try". Step 1: Astra (research) picks the method with public code + released nuScenes weights and writes the setup (council/ffgs-pick.md). Then a Codex builder runs it on the three dev drives, no training, rendering our chase camera; compared with the game key and A@20k on the same frames, scored with the same car-placement scorer.
+
 ## 2026-12-01 06:16 UTC — cross-score: the thumbnail-input VACE pilot does not follow the cameras for cars; six-camera input check submitted
 - mrv-vace1130-cross-score2 3762894 (2080 Ti, 5m22s, scorer 764dd3ec95db, 12 shared accepted ticks, placement ticks 25 / 30 / 35). Same checkpoint 500, seed 0; "matched" = rendered from 0468's cameras, "swapped" = from 0043's cameras; each scored against both game references:
   - vs 0468 reference: matched car F1 0.000 / recall 0.000 / road IoU 0.589 / 0.50 ghosts per tick; swapped car F1 0.182 / recall 0.038 / road IoU 0.530 / 1.17 ghosts.

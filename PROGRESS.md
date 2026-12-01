@@ -2670,3 +2670,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-01 22:26 UTC — Reactive proof and sealed validation
 - A6000 job 3764919 encoded real scene-0005 controls starting at ticks 5 and 22. Shape [1,96,5,36,64]. Reactive max absolute difference 5.109375, with channels 0:16 and 32:96 byte-identical. Latent caching is unlocked.
 - All five sealed validation renders scored. Worst pooled phase drop 0.0280117 and the bounded scene-0346 exception matched the independently reproduced result. The full pretrained adapter gradient, optimizer update and memory proofs remain due on the first 20 fit updates.
+
+## 2026-12-01 22:41 UTC — MLP status access interrupted
+- Last cluster status at 22:35 UTC showed 144/144 raw box drives, 66/144 sealed road canvases, 26/144 sealed augmented controls and 24/144 sealed cache drives. The audited dispatcher was running. Stage 2 jobs were left running.
+- VPN and gateway TCP reachability verified. New connections to MLP timed out with both SSH multiplexers disabled. The outstanding fit launch, pretrained adapter/VRAM checks and step-2,000 signed eval could not be verified over SSH. The orchestrator received the blocker.

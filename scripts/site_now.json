@@ -1,7 +1,7 @@
 {
  "title": "Currently trying",
- "text": "Training VACE on a 50/50 mix of game input and REAL-camera splatting input, always with the game picture as the answer, so it learns to turn real cameras into the clean game view instead of copying real pixels. Training is running (moving to a faster H200 soon). First previews and scores at 2,000 steps. To beat: splatting alone 0.21, last model on real 0.23, best ever 0.44.",
- "img": "figs/vace_aligned_real_0285.jpg",
+ "text": "Training VACE on a 50/50 mix of game input and REAL-camera splatting input, always with the game picture as the answer. At step 2,000 it already draws the game world from real cameras instead of copying them. Now: is it putting the cars in the right places? Scores every 2,000 steps; training ends around 21:00 UTC. To beat: splatting alone 0.21, last model on real 0.23, best ever 0.44.",
+ "img": "figs/vace_mix_u2000_0285.jpg",
  "tags": [
   "video",
   "splat"

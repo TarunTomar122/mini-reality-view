@@ -1,5 +1,14 @@
 [
  {
+  "when": "1 Dec, 18:24",
+  "text": "First look at the new training (step 2,000), and it switched worlds: given the REAL-camera splatting render (top right), it now draws the game world (bottom right) instead of copying the real pixels. On this drive it puts a car on the left and two ahead, roughly where the real ones are. On another drive it got the crosswalk and the yellow centre line right but left out a big car right next to us. Scores and the second drive's picture coming as the check finishes. Training moved to a full H200: 0.6 s per step, done around 21:00 UTC.",
+  "img": "figs/vace_mix_u2000_0285.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "1 Dec, 16:54",
   "text": "The new training is running: first 200 steps done, and it uses only 5.5 GB of GPU memory. On the 48 GB card it takes 2.2 seconds per step, about 12 hours for 20,000 steps, so it moves to a full H200 (roughly 4-5 times faster) as soon as the other project on our account finishes its current job there. It continues from its last save, so nothing is lost.",
   "tags": [

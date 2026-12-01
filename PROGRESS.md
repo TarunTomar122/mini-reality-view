@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 10:03 UTC — aligned-control evals restarted after the VPN drop (node /tmp full); big export 8 of 12 shards running
+- The VPN dropped ~09:3x and killed the Codex builder mid-upload. mrv-vace-aligned-fit 3763171 had already COMPLETED 3,000 updates (checkpoint-03000.pt). Its evals failed three times (3763172/3, 3763318/9, 3763326/7) with "OSError: [Errno 28] No space left on device: /tmp/mrv-vace-transformer-*": staging the transformer to node /tmp. The builder's fix (01f878f + 4d36e48: read the pinned shards straight from the cache with --verify-transformer, TMPDIR under the run folder) was committed but not deployed. Deployed it; resubmitted sim eval 3763383 (aligned vs wrong-scene controls) and real eval 3763384 (DrivingForward control on the 5 real drives): both running on saxa past model load.
+- Big export: shards 07-11 running (3763234-38), verify 3763239 held until the shards finish.
+
 ## 2026-12-01 09:34 UTC — Aligned evaluation now verifies cached shards in place
 - Retries `3763318` and `3763319` exposed a missing window-selection module in the cluster mirror. After syncing it, `3763326` and `3763327` found compute-node `/tmp` full before model load.
 - The evaluation launcher now verifies both pinned shard digests in the existing cache and loads them directly. The second VPN drop interrupted the upload before submission. The fitted checkpoint and its input data are complete.

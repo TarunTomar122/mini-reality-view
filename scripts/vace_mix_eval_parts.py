@@ -1,15 +1,20 @@
 """Score mixed-fit preview parts and publish the usual summary files."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 
+import numpy as np
+from PIL import Image
 import torch
 
-from ffgs_chase import DRIVES
-from vace_aligned import SCENES
+from ffgs_chase import DRIVES, KEYS, manifest_rows, rgb_image, sheet
+from mrv.guide import CROP, key_image
+from vace_aligned import ALPHA_THRESHOLD, SCENES, camera_grid
 from vace_aligned_score import matched, read, real_summary, score, sim_summary
 
 RUN = Path("runs/vace_mix")
@@ -54,9 +59,13 @@ def publish_file(source, destination):
     staged.replace(destination)
 
 
-def merge_real(root, checkpoint):
+def checkpoint_digest(checkpoint):
     with checkpoint.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def merge_real(root, checkpoint):
+    digest = checkpoint_digest(checkpoint)
     out = root / "real"
     drives, inputs, timing, bindings = {}, {}, {}, []
     roll = out / "score-roll"
@@ -107,6 +116,65 @@ def merge_real(root, checkpoint):
     print(f"MIX_PREVIEW {checkpoint.stem} real {result['mean']}", flush=True)
 
 
+def drive_video(root, scene, manifest, digest, merged):
+    out = root / "real"
+    destination = out / "panels" / f"{scene}.mp4"
+    if destination.is_file():
+        return
+    rgb_dir = out / "rgb" if merged else out / "parts" / scene / "rgb"
+    name = f"{scene}_s0.pt"
+    flags = dict(map_location="cpu", weights_only=True, mmap=True)
+    run = torch.load(rgb_dir / name, **flags)
+    control = torch.load(FFGS / "rgb" / name, **flags)
+    if (run["checkpoint_sha256"] != digest or
+            any(not torch.equal(run[field], control[field]) for field in ("ticks", "ok", "hard"))):
+        raise ValueError(f"{scene}: mismatched video timeline or checkpoint")
+    ticks = run["ticks"].tolist()
+    selected = (run["ok"] & ~run["hard"]).tolist()
+    first = selected.index(True)
+    labels = ("Real cameras", "FF-GS control · opacity ≥ 0.10", "Game key", "VACE mixed")
+
+    def frame(i):
+        tick = ticks[i]
+        paths = [Path("data/nuscenes_full") / name for name in manifest[tick]["files"]]
+        rgb = control["rgb"][i, :, CROP:].permute(1, 2, 0).numpy()
+        covered = control["alpha"][i, CROP:].numpy() >= ALPHA_THRESHOLD
+        cells = (camera_grid(paths), Image.fromarray(np.where(covered[..., None], rgb, 0)),
+                 key_image(KEYS, scene, tick), rgb_image(run["rgb"][i]))
+        return sheet(cells, labels, f"{scene} | tick {tick:04d}")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staged = destination.with_suffix(".partial.mp4")
+    panel = frame(first)
+    assert panel.size == (1024, 578)
+    with subprocess.Popen(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", "1024x578", "-r", "10", "-i", "-", "-c:v", "libx264", "-threads", "1",
+         "-preset", "veryfast", "-pix_fmt", "yuv420p", "-crf", "19", str(staged)],
+        stdin=subprocess.PIPE,
+    ) as video:
+        for i in range(len(ticks)):
+            if i != first and selected[i]:
+                panel = frame(i)
+            video.stdin.write(panel.tobytes())
+        video.stdin.close()
+        if video.wait():
+            raise RuntimeError(f"ffmpeg failed for {scene}")
+    staged.replace(destination)
+    print(f"MIX_VIDEO {root.name} {scene} {len(ticks)} frames", flush=True)
+
+
+def drive_videos(root, checkpoint):
+    merged = (root / "real" / "summary.json").is_file()
+    manifest = manifest_rows()
+    digest = checkpoint_digest(checkpoint)
+    torch.set_num_threads(1)
+    with ThreadPoolExecutor(max_workers=int(os.environ.get("SLURM_CPUS_PER_TASK", 1))) as pool:
+        futures = [pool.submit(drive_video, root, scene, manifest[scene], digest, merged) for scene in DRIVES]
+        for future in futures:
+            future.result()
+
+
 def probe_turing(root, reference, report):
     part = root / "real" / "parts" / PROBE_DRIVE
     stem = f"{PROBE_DRIVE}_s0"
@@ -124,13 +192,15 @@ def probe_turing(root, reference, report):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("part", choices=(*DRIVES, "sim", "merge", "probe"))
+    parser.add_argument("part", choices=(*DRIVES, "sim", "merge", "probe", "video"))
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     root = args.out / args.checkpoint.stem.replace("checkpoint-", "step-", 1)
     if args.part == "merge":
         merge_real(root, args.checkpoint)
+    elif args.part == "video":
+        drive_videos(root, args.checkpoint)
     elif args.part == "probe":
         score_part(root, PROBE_DRIVE)
         probe_turing(root, RUN / "previews" / root.name / "real", args.out / "parity.json")

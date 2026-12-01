@@ -43,7 +43,7 @@ def submit(ledger, step, part, gpu):
     suffix = part.removeprefix("scene-")
     name = f"{NAME}-{step:05d}-{suffix}"
     resources = [f"--gres=gpu:{gpu}:1"] if gpu != "cpu" else [
-        "--cpus-per-task=1", "--mem=8G", "--time=00:10:00",
+        f"--cpus-per-task={4 if part == 'video' else 1}", "--mem=8G", "--time=00:15:00",
     ]
     job = slurm("sbatch", "--parsable", f"--job-name={name}", *resources,
                 str(RUN / "code/slurm/vace_mix_eval.sh"),
@@ -65,14 +65,16 @@ def poll(ledger, reported):
     for step in STEPS:
         root = RUN / "previews" / f"step-{step:05d}"
         real, sim = (root / "real" / "summary.json").is_file(), (root / "sim" / "summary.json").is_file()
-        if not (real and sim):
-            missing[step] = (root, real, sim)
+        videos = all((root / "real" / "panels" / f"{drive}.mp4").is_file() for drive in DRIVES)
+        if not (real and sim and videos):
+            missing[step] = (root, real, sim, videos)
     probe = RUN / "tmp/turing-probe/parity.json"
     if not missing and (probe.is_file() or not history[2000, "probe"]):
         return True
 
     active = {job: (name, state, reason, gres) for job, name, state, reason, gres in
-              (line.split("|") for line in slurm("squeue", "--me", "-h", "-o", "%i|%j|%t|%r|%b").splitlines())
+              (line.split("|") for line in slurm("squeue", "--me", "--array", "-h",
+                                               "-o", "%i|%j|%t|%r|%b").splitlines())
               if name.startswith("mrv-") and reason not in HELD}
     if not missing and not any(job in active for job, _ in history[2000, "probe"]):
         return True
@@ -81,9 +83,11 @@ def poll(ledger, reported):
         return False
     names = {name for name, *_ in active.values()}
     available = capacity()
+    pending = {}
     for gpu in (A6000, MIG, TURING):
-        available[gpu] -= sum(state in {"PD", "CF"} and f"gpu:{gpu}:1" in gres
-                              for _, state, _, gres in active.values())
+        pending[gpu] = sum(state in {"PD", "CF"} and f"gpu:{gpu}:1" in gres
+                           for _, state, _, gres in active.values())
+        available[gpu] -= pending[gpu]
     mig_slots = max(0, 2 - sum(f"gpu:{MIG}:" in gres for *_, gres in active.values()))
     available[MIG] = min(available[MIG], mig_slots)
     qualified = probe.is_file() and json.loads(probe.read_text())["approved"]
@@ -94,17 +98,20 @@ def poll(ledger, reported):
         slots -= 1
         available[TURING] -= 1
 
-    for step, (root, real, sim) in missing.items():
+    for step, (root, real, sim, videos) in missing.items():
         if not (RUN / "fit" / f"checkpoint-{step:05d}.pt").is_file():
             continue
-        if any(job in active for job, _ in history[step, "legacy"]):
-            continue
         parts = []
-        if not real:
-            parts = [drive for drive in DRIVES if not
-                     (root / "real" / "parts" / drive / "receipt.json").is_file()] or ["merge"]
-        if not sim:
-            parts.append("sim")
+        if not any(job in active for job, _ in history[step, "legacy"]):
+            if not real:
+                parts = [drive for drive in DRIVES if not
+                         (root / "real" / "parts" / drive / "receipt.json").is_file()] or ["merge"]
+            if not sim:
+                parts.append("sim")
+        if not videos and (real or all(
+            (root / "real" / "parts" / drive / "rgb" / f"{drive}_s0.pt").is_file() for drive in DRIVES
+        )):
+            parts.append("video")
         for part in parts:
             if slots <= 0:
                 return False
@@ -118,7 +125,7 @@ def poll(ledger, reported):
                     reported.add((step, part))
                 continue
             gpu = "cpu"
-            if part != "merge":
+            if part not in {"merge", "video"}:
                 mig_oom = any(
                     gpu == MIG and (log := Path("logs") / f"{NAME}-{step:05d}-{part.removeprefix('scene-')}-{job}.out").is_file()
                     and ("cuda_oom" in (output := log.read_text(errors="replace").lower()) or "out of memory" in output)
@@ -127,8 +134,15 @@ def poll(ledger, reported):
                 eligible = [A6000] + ([] if mig_oom else [MIG]) + ([TURING] if qualified else [])
                 gpu = next((device for device in eligible if available[device] > 0), None)
                 if gpu is None:
-                    continue
+                    # Keep one request queued per GPU type so Slurm can assign the next CPU slot.
+                    gpu = next((device for device in eligible if pending[device] == 0
+                                and (device != MIG or mig_slots > 0)), None)
+                    if gpu is None:
+                        continue
+                    pending[gpu] += 1
                 available[gpu] -= 1
+                if gpu == MIG:
+                    mig_slots -= 1
             submit(ledger, step, part, gpu)
             slots -= 1
     return False

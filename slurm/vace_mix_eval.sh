@@ -13,14 +13,14 @@ export HF_HOME="$PWD/hf" HF_HUB_OFFLINE=1 PYTHONPATH="$PWD/$run/code" TMPDIR="$P
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 mkdir -p "$TMPDIR"
 checkpoint=${1:?Pass a mixed checkpoint}
-part=${2:?Pass a real drive, sim, merge or probe}
+part=${2:?Pass a real drive, sim, merge, probe or video}
 out="$run/previews"
 render_part=$part
 if [[ $part == probe ]]; then
     out="$TMPDIR/turing-probe"
     render_part=scene-0043
 fi
-if [[ $part != merge ]]; then
+if [[ $part != merge && $part != video ]]; then
     .venv/bin/python -u "$run/code/scripts/train_vace_sim.py" mix-preview \
         --aligned-sim runs/vace_aligned/sim --checkpoint "$checkpoint" \
         --revision ec4d2cb062b548996b179d493fdd05340de702a1 --out "$out" \

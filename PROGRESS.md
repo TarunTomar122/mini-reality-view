@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 08:33 UTC — Astra: next is VACE with a chase-aligned control + coverage mask; building (Codex)
+- Astra (council/review-20261201-next-astra.md): the six-view token model misses both near silver cars on 0468 although the encoder kept them: rays give direction, not surface depth, so the model must learn where each surface lands from the chase loss alone. The leading hypothesis is the conditioning path; 8 scenes / 88 windows also limit it. Ranking: (a) aligned RGB + coverage -> game key; (d) DrivingForward controls from real train cameras paired with game keys; (c) masked hole-fill (Difix alone 0.211 vs 0.210 raw; 0285 0.332 -> 0.359); (b) token scaling.
+- Building (a) (Codex gpt-6.2-sol): sim metric depth from the six cameras unprojected + z-buffered into the 512x288 key camera, coverage C, VACE's 96 native control channels (inactive / reactive / packed mask), 3,000 updates rank-16 LoRA like the token fit. Then control evidence (aligned vs wrong-scene controls on sim dev) and real transfer (DrivingForward render + opacity >= 0.10 as the control) on the same 173 placement ticks vs FF-GS 0.210 / Difix 0.211 / A@20k 0.442.
+
 ## 2026-12-01 08:29 UTC — Six-view VACE completed 3,000 updates with zero traffic placement F1
 - Teaching fit `3762955` exited 0 on the H200 3g slice. All 30 checkpoints are present. The final checkpoint is `runs/vace_sixview/fit/checkpoint-03000.pt`. Mean optimizer speed was 0.882 s/update and peak CUDA reserved memory was 7.37 GiB.
 - Signed evaluation `3763000` completed. The table uses matched seed-0 clips for ticks 22–38, placement ticks 25/30/35 and the same accepted frames in every arm. Metric order is car F1 / tracked-car recall / road IoU / ghosts per accepted tick.

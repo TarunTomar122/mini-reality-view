@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 09:13 UTC — owner: the output target stays the GAME view
+- Owner: there is no real-looking chase-view answer key, so we work with the game view. Pipeline: real cameras -> DrivingForward splatting chase render (real-looking, hole behind the ego) -> VACE with the aligned control + coverage mask -> game-style chase video (fills the hole, converts the look, smooth over time). If the sim -> real switch hurts the aligned VACE, next is Astra's (d): train on real DrivingForward controls paired with their game keys.
+
 ## 2026-12-01 09:09 UTC — looked at the aligned-control update-500 stills: placement follows the guide on sim input
 - 0043 t30 (pulled/vace_aligned/previews/step-00500/aligned/panels/scene-0043/t0030.png): lead car, left barriers + cones, the two people and the cyclist on the right all sit where the key has them; far truck left. 0468 t30: the farther silver car and the crosswalk in place; the nearer silver car only half drawn (the guide shows only its far half; it sits under the uncovered foreground); right barriers present. A clear change from the token model (no traffic placed). Sim-input previews only; the scores (incl. the wrong-scene control and real DrivingForward transfer) come at 3,000 (chained 3763172 / 3763173). Published on the live page.
 

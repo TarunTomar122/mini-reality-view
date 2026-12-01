@@ -1,5 +1,15 @@
 [
  {
+  "when": "1 Dec, 20:03",
+  "text": "Real cameras in, game view out, and now with the cars. Car placement on the 5 real test drives climbed from 0.10 at step 2,000 to 0.22-0.24 at steps 8,000-12,000: better than splatting alone (0.21) and the previous model (0.23), though still behind our best (0.44, which only works on game input). In this drive (step 12,000) the real car right beside us is drawn in the right spot as a game car, with the crosswalk ahead. On game input it still follows its input (0.67 / 0.92 vs 0.00 when swapped). Still messy: smudgy extra objects at the roadside. Training finishes 20,000 steps around 21:00 UTC.",
+  "img": "figs/vace_mix_u12000_0468.jpg",
+  "video": "videos/vace_mix_u12000_0468.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "1 Dec, 18:48",
   "text": "Step 2,000 scores on the 5 real test drives. It now draws the game look (road match 0.68, up from 0.63, and fewer invented cars: 1.8 per frame vs 2.5), but it leaves most real cars out: car placement 0.10, down from 0.23. On simulator input it still follows its input perfectly (0.62 / 0.71 with the right input, 0.00 when swapped). So step one (switch to the game world) worked; step two (put the real cars in) is what the rest of training has to learn. Next scores at 4,000 and 6,000 steps.",
   "img": "figs/vace_mix_u2000_0396.jpg",

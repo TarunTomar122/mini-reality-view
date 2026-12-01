@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 07:18 UTC — DrivingForward-SF matches the answer-key camera and runs on 2080 Ti
+- TPV is the default: eye (−7.5, 0, 2.4) m in ego axes, pitch −8°, yaw/roll 0°, 60° horizontal FOV, 512×288, crop the top 32 rows to 512×256. The scorer ego hull projects within 5.68e−14 px of the judge projection and encloses the drawn ego car on scene-0285 tick 100. See `runs/ffgs/render-3762951/camera_check_scene-0285_t0100.png`. The original low drone is available through `--chase low`.
+- Rebuilt the rasterizer in the DrivingForward venv with CUDA 11.3 and `TORCH_CUDA_ARCH_LIST="7.5;8.6"`. Verified both cubins with cuobjdump. Teaching render `3762951` started on a 2080 Ti on opencast. CAM_FRONT round trip passed at 30.09 dB PSNR and 2.38e−7 maximum absolute error against upstream. First TPV frame passed with 2.72 GiB peak allocated. Canceled A6000 fallback `3762936` and its scorer `3762946` after that frame, then chained 2080 Ti scorer `3762954` with afterok.
+- Matched scores, per-drive timings and panels are pending under `runs/ffgs/render-3762951/`.
+
 ## 2026-12-01 07:12 UTC — OWNER: there is no window; keep going. Six-view VACE training started in parallel with the splatting test
 - Owner: "there is no window!! keep going u have all the time". The 08:00 wrap-up in the overnight schedule is void: no jobs stop, nothing winds down.
 - Now running in parallel: (a) feed-forward splatting (DrivingForward-SF): Codex is fixing the camera to the answer-key camera and rebuilding the rasterizer for the 2080 Ti (A6000 job 3762936 kept queued as the fallback); (b) Wan2.1-VACE-1.3B trained on the six full-resolution camera streams (the passed input design): Codex builds the training mode with cached per-view latents and launches a long resumable fit (3,000+ updates, checkpoints every 100) on an H200 slice, with previews scored vs A@20k and the thumbnail pilot on the same frames.

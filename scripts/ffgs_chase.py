@@ -16,18 +16,19 @@ import time
 
 import numpy as np
 from PIL import Image, ImageDraw
+from scipy.spatial import ConvexHull
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from mrv.guide import SceneIndex, key_image
+from mrv import carmap
+from mrv.guide import CROP as CROP_TOP, KH, KW, K_CHASE, SceneIndex, chase_cam_to_ego, key_image
 from mrv.nusc import CAMS, CHASES, chase_camera, ego_to_world, sensor_to_world
 from stage1_preview import font, montage
 
 DRIVES = ("scene-0285", "scene-0396", "scene-0234", "scene-0468", "scene-0043")
 SOURCE_WH = (640, 352)
-CHASE_WH = (512, 288)
-CROP_TOP = 32
+CHASE_WH = (KW, KH)
 PIN = "5d0a2c7d6a6358f55318faac80e351cf75dff032"
 BG = [1.0, 1.0, 1.0]
 MANIFEST = ROOT / "data/temporal_manifest.json"
@@ -35,8 +36,41 @@ KEYS = ROOT / "data/sim/keys_tpv10"
 BASE = ROOT / "runs/troll/A20k_indep_dev"
 
 
+def chase_geometry(view):
+    if view == "tpv":
+        camera_to_ego = chase_cam_to_ego()
+        k = K_CHASE.copy()
+        k[1, 2] += CROP_TOP
+        return k, np.linalg.inv(camera_to_ego), camera_to_ego[:3, 3]
+    rotation, k = chase_camera(*CHASE_WH, "low")
+    eye, _ = CHASES["low"]
+    extr = np.eye(4)
+    extr[:3, :3] = rotation
+    extr[:3, 3] = -rotation @ eye
+    return k, extr, eye
+
+
+def camera_check(scene, tick, out):
+    k, extr, _ = chase_geometry("tpv")
+    # The same ego cuboid used to construct the signed scorer's own-car mask.
+    corners = np.array([(x, y, z) for x in (-2.5, 2.5) for y in (-1.05, 1.05) for z in (0.0, 1.6)])
+    camera = corners @ extr[:3, :3].T + extr[:3, 3]
+    uv = (camera @ k.T)[:, :2] / camera[:, 2, None] - [0, CROP_TOP]
+    judge_uv, _ = carmap.project(corners)
+    error = np.abs(uv - judge_uv).max()
+    assert error < 1e-6, f"TPV projection differs from the judge by {error:g} px"
+    key = key_image(KEYS, scene, tick)
+    overlay = key.copy()
+    hull = [tuple(point) for point in uv[ConvexHull(uv).vertices]]
+    ImageDraw.Draw(overlay).line(hull + hull[:1], fill=(20, 240, 255), width=2)
+    image = sheet((key, overlay), ("Answer key", "Projected scorer ego hull"), f"{scene} | tick {tick:04d} | TPV")
+    path = out / f"camera_check_{scene}_t{tick:04d}.png"
+    image.save(path)
+    print(f"CAMERA_CHECK max_error_px={error:.3g} {path}", flush=True)
+
+
 class SingleFrame:
-    def __init__(self, repo, weights):
+    def __init__(self, repo, weights, chase):
         sys.path[:0] = [str(repo / sub) for sub in ("", "external/packnet_sfm", "external/dgp")]
         from einops import rearrange
         from models import DrivingForwardModel
@@ -71,13 +105,7 @@ class SingleFrame:
                 masks.append(np.array(image.convert("L").resize(SOURCE_WH, Image.LANCZOS)))
         self.mask = torch.from_numpy(np.stack(masks))[None, :, None].cuda().float() / 255
 
-        rotation, intrinsics = chase_camera(*CHASE_WH, "low")
-        eye, aim = CHASES["low"]
-        extr = np.eye(4)
-        extr[:3, :3] = rotation
-        extr[:3, 3] = -rotation @ eye
-        assert np.allclose(extr[:3] @ np.r_[eye, 1], 0)
-        assert np.allclose((extr[:3] @ np.r_[aim, 1])[:2], 0)
+        intrinsics, extr, eye = chase_geometry(chase)
         self.chase = self.target(intrinsics, extr, eye, CHASE_WH)
 
     def batch(self, dataroot, files, intrinsics, camera_to_ego):
@@ -221,7 +249,7 @@ def infer(a):
     if revision != PIN:
         raise ValueError(f"Expected DrivingForward {PIN}, found {revision}")
     weights = a.repo / "weights_SF"
-    model = SingleFrame(a.repo, weights)
+    model = SingleFrame(a.repo, weights, a.chase)
     print(f"DEVICE {torch.cuda.get_device_name(0)} TORCH {torch.__version__}", flush=True)
     print("LOADING_NUSCENES", flush=True)
     nusc = NuScenes("v1.0-trainval", str(a.dataroot), verbose=False)
@@ -254,7 +282,7 @@ def infer(a):
     timing = {"device": torch.cuda.get_device_name(0), "torch": torch.__version__, "revision": revision,
               "weights_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in (weights / "depth_net.pth", weights / "gs_net.pth")},
-              "roundtrip": smoke, "drives": {}}
+              "roundtrip": smoke, "chase": a.chase, "drives": {}}
     for scene in DRIVES:
         path = BASE / f"{scene}_s0.pt"
         if scene in DRIVES[3:] and (not path.exists() or scene not in manifest):
@@ -267,7 +295,7 @@ def infer(a):
         assert ref.get("swap_from", -1) == -1
         assert ref.get("src_ticks", ref["ticks"]).tolist() == ticks
         index = SceneIndex(nusc, scene)
-        frames = torch.zeros(len(ticks), 3, 256, 512, dtype=torch.uint8)
+        frames = torch.zeros(len(ticks), 3, KH - CROP_TOP, KW, dtype=torch.uint8)
         elapsed = {}
         placements = []
         print(f"RENDER {scene} accepted={int(accepted.sum())}/{len(ticks)}", flush=True)
@@ -281,9 +309,12 @@ def infer(a):
                 placements.append(tick)
             inputs = batch(tick_geometry(index, manifest[scene][tick]))
             image, elapsed[tick] = model.chase_frame(inputs)
+            if scene == DRIVES[0] and len(elapsed) == 1:
+                peak_gib = torch.cuda.max_memory_allocated() / 2**30
+                print(f"CHASE_OK {scene} tick={tick} peak_allocated_gib={peak_gib:.2f}", flush=True)
             frames[i] = image
         assert placements and len(elapsed) == int(accepted.sum())
-        ref.update(rgb=frames, method="DrivingForward-SF low-drone")
+        ref.update(rgb=frames, method=f"DrivingForward-SF {a.chase}")
         dst = a.out / "rgb" / path.name
         torch.save(ref, dst.with_suffix(".tmp"))
         os.replace(dst.with_suffix(".tmp"), dst)
@@ -305,7 +336,8 @@ def panels(a):
     manifest = manifest_rows()
     out = a.out / "panels"
     out.mkdir(exist_ok=True)
-    labels = ("Real cameras", "FF-GS low drone", "Game key (TPV)", "A@20k (TPV)")
+    chase = json.loads((a.out / "timing.json").read_text())["chase"]
+    labels = ("Real cameras", f"FF-GS {'TPV' if chase == 'tpv' else 'low drone'}", "Game key (TPV)", "A@20k (TPV)")
     for path in sorted((a.out / "rgb").glob("*_s0.pt")):
         scene = path.stem.rsplit("_s", 1)[0]
         run = torch.load(path, map_location="cpu", weights_only=True)
@@ -361,13 +393,20 @@ def main():
     p.add_argument("--scene")
     p.add_argument("--tick", type=int)
     p.add_argument("--panels", action="store_true")
+    p.add_argument("--chase", choices=("tpv", "low"), default="tpv")
+    p.add_argument("--camera-check", action="store_true", help="Save the TPV ego-hull overlay without running inference")
     a = p.parse_args()
     if bool(a.scene) != (a.tick is not None) or (a.scene and a.sample_token):
         p.error("choose --sample-token or --scene with --tick")
     if a.panels and (a.scene or a.sample_token):
         p.error("--panels reads the scored-drive output")
+    if a.camera_check and (not a.scene or a.chase != "tpv"):
+        p.error("--camera-check requires --scene and --tick with the TPV chase")
     a.out.mkdir(parents=True, exist_ok=True)
-    (panels if a.panels else infer)(a)
+    if a.camera_check:
+        camera_check(a.scene, a.tick, a.out)
+    else:
+        (panels if a.panels else infer)(a)
 
 
 if __name__ == "__main__":

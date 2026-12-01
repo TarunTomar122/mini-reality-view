@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=mrv-ffgs-render
-#SBATCH --gres=gpu:nvidia_rtx_a6000:1
+#SBATCH --partition=Teaching
+#SBATCH --gres=gpu:nvidia_geforce_rtx_2080_ti:1
 #SBATCH --exclude=damnii10,damnii11
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=48G
@@ -31,6 +32,7 @@ out = Path(sys.argv[1])
 ours = json.loads((out / "score.json").read_text())
 reference = json.loads(Path("runs/troll/m_A20k_indep_dev.json").read_text())
 timing = json.loads((out / "timing.json").read_text())
+assert timing["chase"] == "tpv", "The signed A@20k comparison requires TPV renders"
 expected = {f"{scene}_s0" for scene in timing["drives"]}
 assert expected == ours["drives"].keys()
 summary = {}

@@ -2622,3 +2622,4 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - **01 Dec 16:55 UTC** SRM agreed: H200 fit 3764112 now waits on afterany:3763750 (SRM rho95 ranking, ~30 min after rho95diag ends ~17:45-18:00) and afterany:3764002. SRM queued its other full-h200 jobs behind 3764112. Stop 3764002 (USR1) when 3763750 starts; ping SRM when 3764112 ends.
 - **01 Dec 17:23 UTC** Tick: fit 3764002 at step 1060 (2.10 s/update); H200 job 3764112 queued behind SRM rho95 ranking; eval watcher alive.
 - **01 Dec 17:53 UTC** SRM freed the full H200 (cancelled rho95; its work is paused for a redesign). Stopped A6000 run 3764002 with USR1: saved checkpoint-01461. H200 fit 3764112 started on saxa ~17:39 and is loading its cache (3208/3208 reused); resumes from 1461.
+- **01 Dec 18:03 UTC** H200 fit 3764112 training from 1461: step 1700, ~0.9 s/update and falling (A6000 was 2.1). End of 20k ~22:00-22:30 UTC. Step-2000 eval due ~18:10.

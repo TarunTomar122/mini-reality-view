@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 07:34 UTC — Six-view VACE saved checkpoint 100
+- Fit `3762955` encoded and cached all 88 training windows and verified both pinned transformer shard digests on saxa. The first GPU update produced a camera-projection weight gradient norm of 0.83325. At update 100 the logged loss was 0.34054 and the projection weight gradient norm was 0.80680.
+- The first 100 updates averaged 1.243 s/update including the first CUDA update. Updates 21–100 averaged 0.905 s/update, excluding caching, checkpoint writes and preview. Peak CUDA reserved memory through update 100 was 6.12 GiB. `runs/vace_sixview/fit/checkpoint-00100.pt` saved atomically and both development previews are rendering.
+
 ## 2026-12-01 07:19 UTC — Six-view VACE fit started on the H200
 - Teaching job `3762955` is running on saxa with one H200 3g (71 GB) slice. The guarded submission saw 12 lines in `squeue -u $USER`, including the header, and no duplicate fit. Log: `logs/mrv-vace-sixview-fit-3762955.out`.
 - Six 448×252 camera streams reach their own frozen Wan VAE encodes. The trainer caches 13,440 camera tokens and a 512×288 chase latent per window from the eight archived training scenes. It trains the 80→4096 projection plus the pilot's rank-16 VACE LoRA. CPU checks passed for native input tokens, gradients on both trainable components, and checkpoint serialization.

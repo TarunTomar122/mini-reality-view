@@ -1,7 +1,12 @@
 [
  {
+  "when": "1 Dec, 07:48",
+  "text": "Tried live 3D Gaussian splatting (DrivingForward, a published model that builds a 3D scene from the six cameras in about 0.25 s). Where the cameras saw, it puts things exactly right: the parked sedan and the worker are in the right places, and on one drive it beat our best model at placing cars (0.33 vs 0.24). But it leaves a big empty hole around and behind our car, where no camera looks, so overall it scores lower (car score 0.21 vs 0.44). Next: fill that hole with a learned model.",
+  "img": "figs/ffgs_0285_t0095.jpg"
+ },
+ {
   "when": "29 Nov, 16:50",
-  "text": "On the same 200-frame drive and 50-update student, switching off attention history reduces late image breakup on both seeds. Image distance to the reference falls by 0.220 and 0.195 in frames 150–169. Traffic placement still has errors.",
+  "text": "On the same 200-frame drive and 50-update student, switching off attention history reduces late image breakup on both seeds. Image distance to the reference falls by 0.220 and 0.195 in frames 150\u2013169. Traffic placement still has errors.",
   "img": "figs/wan_s2_ema50_attention_history.jpg"
  },
  {
@@ -27,7 +32,7 @@
  },
  {
   "when": "29 Nov, 15:20",
-  "text": "On a second unseen drive, the warm-up student scored 0.086 and 0.000 for car placement over two seeds. Model A scored 0.822 and 0.810 on the same drive. The 4,000-update teacher at its usual 30 rendering steps also placed few cars on the first drive. We’re checking the newer teacher with the same inputs.",
+  "text": "On a second unseen drive, the warm-up student scored 0.086 and 0.000 for car placement over two seeds. Model A scored 0.822 and 0.810 on the same drive. The 4,000-update teacher at its usual 30 rendering steps also placed few cars on the first drive. We\u2019re checking the newer teacher with the same inputs.",
   "img": "figs/wan_s2_traffic_diagnostics.jpg"
  },
  {
@@ -38,7 +43,7 @@
  },
  {
   "when": "29 Nov, 14:30",
-  "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher’s usual preview uses 30 steps.",
+  "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher\u2019s usual preview uses 30 steps.",
   "img": "figs/wan_s2_warm1000_tick50.png",
   "video": "videos/wan_s2_warm1000_scene0043.mp4"
  },

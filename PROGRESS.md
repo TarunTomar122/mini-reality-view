@@ -1,5 +1,12 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 10:40 UTC — aligned-control VACE (3,000 updates) FOLLOWS ITS CONTROL on held-out sim: car F1 0.727 / 0.444 aligned vs 0.000 / 0.000 with swapped controls
+- Sim eval 3763383 (11m08s; checkpoint-03000; seed 0; ticks 22-38; placement ticks 25 / 30 / 35), car F1 / recall / road IoU / ghosts per accepted tick:
+  - 0043 (13 accepted): aligned 0.727 / 0.333 / 0.946 / 0.38; wrong-scene control 0.000 / 0.000 / 0.809 / 0.85.
+  - 0468 (16 accepted): aligned 0.444 / 0.313 / 0.747 / 0.38; wrong-scene control 0.000 / 0.000 / 0.591 / 1.63.
+  Looked at 0468 t30 (pulled/vace_aligned/sim-eval/{aligned,wrong}/panels/scene-0468/t0030.png): aligned draws the farther silver car, the distant cars, the crosswalk and the right barriers where the key has them; the near-left silver car (only half inside the coverage) is missing, replaced by a broken fragment. With 0043's control the output becomes 0043's straight road with its cyclist / people / cones. The token model and the thumbnail pilot scored 0.000 on the same clips.
+- Real eval 3763384 (DrivingForward control on the 5 real drives) rendering: scene-0468 done (184 accepted, 1.62 s per accepted frame; FF-GS re-render MAE 0.0). Big export: verify 3763239 pending behind the last shard (big-09 resubmitted as 3763389).
+
 ## 2026-12-01 10:03 UTC — aligned-control evals restarted after the VPN drop (node /tmp full); big export 8 of 12 shards running
 - The VPN dropped ~09:3x and killed the Codex builder mid-upload. mrv-vace-aligned-fit 3763171 had already COMPLETED 3,000 updates (checkpoint-03000.pt). Its evals failed three times (3763172/3, 3763318/9, 3763326/7) with "OSError: [Errno 28] No space left on device: /tmp/mrv-vace-transformer-*": staging the transformer to node /tmp. The builder's fix (01f878f + 4d36e48: read the pinned shards straight from the cache with --verify-transformer, TMPDIR under the run folder) was committed but not deployed. Deployed it; resubmitted sim eval 3763383 (aligned vs wrong-scene controls) and real eval 3763384 (DrivingForward control on the 5 real drives): both running on saxa past model load.
 - Big export: shards 07-11 running (3763234-38), verify 3763239 held until the shards finish.

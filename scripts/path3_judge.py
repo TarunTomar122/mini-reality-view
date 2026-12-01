@@ -119,8 +119,10 @@ def judge(args):
     boxes = json.loads((root / f"{scene}-boxes.json").read_text())
     cache = root / "key_masks" / scene
     cache.mkdir(parents=True, exist_ok=True)
-    processor = AutoImageProcessor.from_pretrained(SEGMENTER, local_files_only=True)
-    model = Mask2FormerForUniversalSegmentation.from_pretrained(SEGMENTER, local_files_only=True).cuda().eval()
+    processor = model = None
+    if not all((cache / f"t{r['tick']:04d}.npz").is_file() for r in rows):
+        processor = AutoImageProcessor.from_pretrained(SEGMENTER, local_files_only=True)
+        model = Mask2FormerForUniversalSegmentation.from_pretrained(SEGMENTER, local_files_only=True).cuda().eval()
     nusc = NuScenes("v1.0-trainval", str(args.data), verbose=False)
 
     counts, box_counts = [], {label: np.zeros(3, dtype=np.int64) for label in GROUPS}

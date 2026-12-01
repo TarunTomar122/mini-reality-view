@@ -21,6 +21,7 @@ PALETTE = {
     "ego": (206, 47, 46), "ego_cabin": (170, 43, 45),
 }
 SHADES = np.array([0.55, 1.08, 0.78, 0.88, 0.69, 0.83])
+VEHICLES = {"car", "truck", "bus", "trailer", "construction_vehicle"}
 ROAD_MODEL = "nvidia/segformer-b5-finetuned-cityscapes-1024-1024"
 H, W = carmap.H, carmap.W
 
@@ -73,10 +74,7 @@ def compose_road(images, road_probabilities, projections):
     return result
 
 
-def object_layers(frame, threshold=.3):
-    depth = DEPTH.copy() + .12
-    ids = np.full((H, W), -1, np.int32)
-    labels = []
+def detections(frame, threshold=.3):
     by_geometry = {}
     for box, score, label in zip(frame["boxes"], frame["scores"], frame["labels"], strict=True):
         if score < threshold:
@@ -85,8 +83,20 @@ def object_layers(frame, threshold=.3):
         geometry = tuple(box[:7])
         if geometry not in by_geometry or score > by_geometry[geometry][1]:
             by_geometry[geometry] = box, score, label
-    for box, _, label in by_geometry.values():
-        corners, _, _ = carmap.box_corners_ego(box, frame["lidar2ego_r"], frame["lidar2ego_t"])
+    return by_geometry.values()
+
+
+def object_layers(frame, threshold=.3):
+    depth = DEPTH.copy() + .12
+    ids = np.full((H, W), -1, np.int32)
+    labels = []
+    for box, _, label in detections(frame, threshold):
+        corners, _, _ = carmap.box_corners_ego(
+            box, frame["lidar2ego_r"], frame["lidar2ego_t"], conv=frame.get("yaw_conv", "mmdet3d"))
+        if np.linalg.norm(corners[:, :2].mean(0)) > 30:
+            continue
+        corners[:4, 2] = 0.0
+        corners[4:, 2] = box[5]
         carmap.paint_box(depth, ids, corners, len(labels), crop=0, shade_faces=True)
         labels.append(label)
     for box, label in (([-.05, 0, 0, 1.95, 4.8, .47, -np.pi / 2], "ego"),
@@ -99,6 +109,10 @@ def object_layers(frame, threshold=.3):
 
 def render_background_and_objects(background, ids, labels):
     table = np.clip(np.asarray([PALETTE[label] for label in labels])[:, None, :] * SHADES[None, :, None], 0, 255)
+    for i, label in enumerate(labels):
+        if label in VEHICLES:
+            table[i, 5] = 0.65 * table[i, 1] + 0.35 * np.array([246, 235, 201])
+            table[i, 3] = 0.60 * table[i, 3] + 0.40 * np.array([181, 42, 42])
     mask = ids >= 0
     background[mask] = table.reshape(-1, 3)[ids[mask]].astype(np.uint8)
     return background
@@ -117,54 +131,96 @@ def check_geometry():
 
 @torch.inference_mode()
 def render(args):
+    if args.road:
+        paint_controls(args)
+    else:
+        prepare_roads(args, output_controls=True)
+
+
+@torch.inference_mode()
+def prepare_roads(args, output_controls=False):
     from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
 
     processor = SegformerImageProcessor.from_pretrained(ROAD_MODEL, local_files_only=True)
     model = SegformerForSemanticSegmentation.from_pretrained(ROAD_MODEL, local_files_only=True).cuda().half().eval()
     assert model.config.id2label[0].lower() == "road"
-    calibs = json.loads((args.root / f"{args.scene}_calib.json").read_text())
-    projections = [road_projection(calibs[cam]) for cam in CAMS]
-    rows = json.loads((args.root / "stage1_manifest.json").read_text())[args.scene]
-    boxes = json.loads(args.boxes.read_text())
-    out = args.root / "controls" / args.scene
-    out.mkdir(parents=True, exist_ok=True)
-
     @lru_cache(maxsize=24)
     def image(file):
         with Image.open(args.data / file) as source:
             return source.convert("RGB")
 
-    for i, row in enumerate(rows):
-        tick = row["tick"]
-        key = f"t{tick:04d}"
-        frame = boxes[f"{args.scene}/{key}"]
+    manifest = json.loads((args.root / "stage1_manifest.json").read_text())
+    scenes = [args.scene] if args.scene else args.scenes.read_text().split()
+    for scene in scenes:
+        rows = manifest[scene]
+        calibs = json.loads((args.root / f"{scene}_calib.json").read_text())
+        projections = [road_projection(calibs[cam]) for cam in CAMS]
+        boxes = json.loads(args.boxes.read_text()) if output_controls else None
+        out = (args.controls if output_controls else args.road) / scene
+        out.mkdir(parents=True, exist_ok=True)
+        for i, row in enumerate(rows):
+            key = f"t{row['tick']:04d}"
+            path = out / f"{key}.png"
+            if path.exists():
+                continue
+            images = [image(file) for file in row["files"]]
+            x = processor(images=images, size={"width": 800, "height": 448}, return_tensors="pt").pixel_values.cuda().half()
+            logits = model(pixel_values=x).logits.float()
+            road = torch.nn.functional.interpolate(logits, size=(448, 800), mode="bilinear", align_corners=False).softmax(1)[:, 0]
+            rgb = compose_road(images, road.cpu().numpy(), projections)
+            if boxes is not None:
+                frame = boxes[f"{scene}/{key}"]
+                assert frame["t_us"] == row["t_us"]
+                rgb = render_background_and_objects(rgb, *object_layers(frame, args.threshold))
+            write_png(path, rgb)
+            if i % 25 == 0:
+                print(scene, row["tick"], flush=True)
+        if not output_controls:
+            (out / "ready").touch()
+
+
+def write_png(path, rgb):
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.tmp")
+    Image.fromarray(rgb).save(tmp, format="PNG", compress_level=2)
+    tmp.replace(path)
+
+
+def paint_controls(args):
+    scene = args.scene
+    rows = json.loads((args.root / "stage1_manifest.json").read_text())[scene]
+    boxes = json.loads(args.boxes.read_text())
+    out = args.controls / scene
+    out.mkdir(parents=True, exist_ok=True)
+    for row in rows:
+        key = f"t{row['tick']:04d}"
+        frame = boxes[f"{scene}/{key}"]
         assert frame["t_us"] == row["t_us"]
         path = out / f"{key}.png"
-        if path.exists():
-            continue
-        images = [image(file) for file in row["files"]]
-        x = processor(images=images, size={"width": 800, "height": 448}, return_tensors="pt").pixel_values.cuda().half()
-        logits = model(pixel_values=x).logits.float()
-        road = torch.nn.functional.interpolate(logits, size=(448, 800), mode="bilinear", align_corners=False).softmax(1)[:, 0]
-        background = compose_road(images, road.cpu().numpy(), projections)
-        rgb = render_background_and_objects(background, *object_layers(frame, args.threshold))
-        tmp = path.with_name(f".{key}.{os.getpid()}.tmp")
-        Image.fromarray(rgb).save(tmp, format="PNG", compress_level=2)
-        tmp.replace(path)
-        if i % 25 == 0:
-            print(args.scene, tick, flush=True)
+        if not path.exists():
+            with Image.open(args.road / scene / f"{key}.png") as road:
+                rgb = render_background_and_objects(np.array(road), *object_layers(frame, args.threshold))
+            write_png(path, rgb)
+    (out / "ready").touch()
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, default=Path("runs/path3_m1"))
     p.add_argument("--scene")
+    p.add_argument("--scenes", type=Path)
     p.add_argument("--boxes", type=Path)
+    p.add_argument("--controls", type=Path)
+    p.add_argument("--road", type=Path)
     p.add_argument("--threshold", type=float, default=.3)
     p.add_argument("--data", type=Path, default=Path("data/nuscenes_full"))
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args()
     check_geometry()
     if not args.self_test:
-        assert args.scene and args.boxes
-        render(args)
+        if args.scenes:
+            assert args.road and not args.scene and not args.boxes
+            prepare_roads(args)
+        else:
+            assert args.scene and args.boxes
+            args.controls = args.controls or args.root / "controls-grounded"
+            render(args)

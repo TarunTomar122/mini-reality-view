@@ -35,17 +35,17 @@ def montage(data, filenames):
     return page
 
 
-def sheet(cells, scene, tick, model_available):
+def sheet(cells, scene, tick, model_available, labels=LABELS, model_label=" · A@20k, seed 0"):
     page = Image.new("RGB", (2 * W, 2 * H + 2), (16, 21, 27))
     draw = ImageDraw.Draw(page)
-    for i, (cell, label) in enumerate(zip(cells, LABELS, strict=True)):
+    for i, (cell, label) in enumerate(zip(cells, labels, strict=True)):
         x, y = i % 2 * W, i // 2 * (H + 2)
         page.paste(cell, (x, y))
         draw.rectangle((x, y, x + W - 1, y + 23), fill=(16, 21, 27))
         if i == 0:
             draw.text((W - 9, y + 5), f"{scene} · {tick / 10:.1f}s", anchor="ra", font=SMALL, fill="white")
         if i == 3:
-            label += " · A@20k, seed 0" if model_available else " · input unavailable"
+            label += model_label if model_available else " · input unavailable"
         draw.text((x + 8, y + 4), label, font=FONT, fill="white")
     return page
 

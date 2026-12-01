@@ -2652,3 +2652,8 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-01 21:38 UTC — Path 3 Stage 2 implementation
 - Submitted grounded and heading-tinted val renders 3764770–3764774 into `runs/path3_s2/val/controls`. They use the same causal camera exposures, SegFormer road paint and cached game-key masks as M1. The Stage 2 queue measures the pooled and per-drive phase gates.
 - The Stage 2 pipeline consumes completed raw-box files, paints train roads in parallel, links car tracks before seeded augmentation, and checks coverage of the 3,208 frozen windows. The fit uses reactive VACE channels and fresh rank-16 dual-family LoRA. The cache waits for the two-clip channel proof, and the fit checks both adapter families and memory on its first 20 updates. Signed checkpoint evals cover the 199 Model A placement ticks.
+
+## 2026-12-01 21:40 UTC — Path 3 raw train boxes launched
+- Teaching jobs 3764782 (full H200, 13 drives), 3764783 (RTX A6000, 10 drives), and 3764784–3764797 (RTX 2080 Ti, 8–9 each). At first validation, 11 jobs were running and five were released and queued at the Slurm association limit. Estimated finish 22:20–22:40 UTC, depending on the queue and H200 startup.
+- `runs/path3_train/` covers all 144 frozen official train drives and 28,299 of 28,329 dense ticks. `coverage.json` records the 30 omitted tick-zero bundles that lacked a complete causal rig. Shards skip validated per-drive JSONs on restart.
+- First drive scene-0005 on 3764789 took 132.4 s after model setup (4m42s from job start), with 191/191 ticks and 6,751 detections across nine classes (score 0.200–0.983). It matched the M1 scene-0560 JSON schema, including lidar-to-ego calibration.

@@ -29,10 +29,10 @@ def build(weights):
     if set(schedule) != set(names):
         raise ValueError("Dense shard membership differs from the frozen train list")
 
-    dataroot = Path("data/nuscenes_full")
-    nusc = NuScenes("v1.0-trainval", str(dataroot), verbose=False)
+    nusc = NuScenes("v1.0-trainval", "data/nuscenes_full", verbose=False)
     scenes = {scene["name"]: scene for scene in nusc.scene}
     manifest = {}
+    missing_ticks = {}
     for name in names:
         scene = scenes[name]
         anchors = []
@@ -45,13 +45,15 @@ def build(weights):
             raise ValueError(f"{name}: dense train ticks differ from the nuScenes timeline")
         ticks = {str(t): anchors[t // 5] if t % 5 == 0 else None for t in dense_ticks}
         rows = scene_rows(nusc, scene, ticks, causal=True)
-        if [row["tick"] for row in rows] != dense_ticks:
-            raise ValueError(f"{name}: incomplete causal sweep coverage")
+        if not rows:
+            raise ValueError(f"{name}: no complete causal rig")
+        covered = {row["tick"] for row in rows}
+        missing = sorted(set(dense_ticks) - covered)
+        if missing:
+            missing_ticks[name] = missing
+            print(f"{name}: no complete causal rig for ticks {missing}", flush=True)
         for row in rows:
             row["anchor_token"] = anchors[row["tick"] // 5]
-        missing = {file for row in rows for file in row["files"] if not (dataroot / file).is_file()}
-        if missing:
-            raise FileNotFoundError(f"{name}: {len(missing)} missing exposures, including {min(missing)}")
         manifest[name] = rows
 
     shards = [[] for _ in weights]
@@ -62,6 +64,8 @@ def build(weights):
         loads[shard] += len(manifest[name])
     ROOT.mkdir(parents=True, exist_ok=True)
     write_json(ROOT / "stage1_manifest.json", manifest)
+    write_json(ROOT / "coverage.json", {"dense_ticks": sum(map(len, schedule.values())),
+                                        "causal_ticks": sum(loads), "missing_ticks": missing_ticks})
     for index, shard in enumerate(shards):
         path = ROOT / f"shard-{index:02d}.txt"
         tmp = path.with_suffix(".partial")

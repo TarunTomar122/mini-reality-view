@@ -1,5 +1,10 @@
 [
  {
+  "when": "1 Dec, 09:02",
+  "text": "Tried filling the splatting hole without any training. Difix (a 3D-cleanup model) left the hole blank; a standard image-filling model (SD 1.5 inpainting) painted plausible road with lane lines that do not line up. Car placement barely moved (0.21 -> 0.22), because painting road cannot add the cars that no camera saw. The real fix is a trained model that takes the splatting picture as its guide: building that now.",
+  "img": "figs/ffgs_inpaint_0285.jpg"
+ },
+ {
   "when": "1 Dec, 08:30",
   "text": "VACE trained for 3,000 steps on the six cameras at full quality (no more thumbnails). It now draws a clean red car, the road and the countryside, and scatters a few objects roughly left and right, but it still does not put cars where the cameras see them (car score 0 on both test drives). Learning where things are in 3D from six separate camera images, with only 8 training drives, looks too hard for it. Next: feed it a picture that is already in the chase view's geometry (the splatting render) instead.",
   "img": "figs/vace_sixview_u3000_0043.jpg"

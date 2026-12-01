@@ -31,9 +31,13 @@ p.add_argument("--zero_canbus", action="store_true", help="P2 (PLAN-carmap): zer
 p.add_argument("--no_prev", action="store_true", help="P2: no previous BEV grid (video_test_mode off)")
 p.add_argument("--fixed_calib", action="store_true", help="camera-only (drift check 26 Nov): camera -> lidar from the fixed rig calibration only; "
                "the converter's version also uses the per-camera timestamped ego poses (lidar-based localisation)")
+p.add_argument("--sweep_manifest", default="", help="10 Hz Path 3 manifest; use each tick's six exposures")
+p.add_argument("--workers", type=int, default=4)
 a = p.parse_args()
 if a.fixed_calib:
     a.zero_canbus = True  # the dataset rebuilds can_bus from the ego pose in get_data_info; only the run-time zeroing works
+if a.sweep_manifest and not (a.fixed_calib and a.no_feats and a.boxes_out and not a.eval):
+    p.error("--sweep_manifest requires --fixed_calib --no_feats --boxes_out and excludes --eval")
 
 sys.path.insert(0, os.getcwd())
 from mmcv import Config
@@ -64,9 +68,8 @@ if a.scenes_file:  # the shard split applies to the listed scenes
     keep = set(sorted(set(open(a.scenes_file).read().split()) & set(names))[si::sn])
 # keep BEVFormer's own (time-sorted) order; drop scenes of other shards and scenes already done
 os.makedirs(a.out, exist_ok=True)
-done = {n for n in keep if os.path.exists(f"{a.out}/{n}.pt")} if not a.eval else set()
+done = {n for n in keep if os.path.exists(f"{a.out}/{n}.pt")} if not (a.eval or a.sweep_manifest) else set()
 ds.data_infos = [i for i in ds.data_infos if scene_name[i["scene_token"]] in keep - done]
-ds.flag = np.zeros(len(ds.data_infos), dtype=np.uint8)
 if a.fixed_calib:
     # BEVFormer's converter: sensor -> ego(t_cam) -> global -> ego(t_lidar) -> lidar, i.e. it uses recorded ego poses.
     # Fixed rig: the same formula with the two ego poses taken equal, so only sensor2ego and lidar2ego remain.
@@ -80,8 +83,30 @@ if a.fixed_calib:
             dmax = max(dmax, float(np.abs(T - np.asarray(cam["sensor2lidar_translation"])).max()))
             cam["sensor2lidar_rotation"] = R.T; cam["sensor2lidar_translation"] = T
     print(f"fixed calibration: camera->lidar from the rig only (max change vs converter {dmax:.3f} m)", flush=True)
+if a.sweep_manifest:
+    from mrv.nusc import CAMS
+
+    manifest = json.load(open(a.sweep_manifest))
+    assert keep and keep <= manifest.keys()
+    keyframes = {info["token"]: info for info in ds.data_infos}
+    ds.data_infos = []
+    for scene in sorted(keep):
+        last = -1
+        for row in manifest[scene]:
+            assert row["t_us"] > last and len(row["files"]) == len(CAMS)
+            assert max(row["off_ms"]) <= 0
+            last = row["t_us"]
+            anchor = keyframes[row["anchor_token"]]
+            assert scene_name[anchor["scene_token"]] == scene
+            files = dict(zip(CAMS, row["files"]))
+            cams = {name: {**cam, "data_path": os.path.join(cfg.data_root, files[name])}
+                    for name, cam in anchor["cams"].items()}
+            ds.data_infos.append({**anchor, "cams": cams, "token": f"{scene}/t{row['tick']:04d}",
+                                  "tick": row["tick"], "timestamp": row["t_us"], "sample_token": row["token"],
+                                  "can_bus": anchor["can_bus"].copy(), "frame_idx": row["tick"]})
+ds.flag = np.zeros(len(ds.data_infos), dtype=np.uint8)
 print("split", a.split, "scenes", len(keep - done), "frames", len(ds.data_infos), flush=True)
-loader = build_dataloader(ds, samples_per_gpu=1, workers_per_gpu=4, dist=False, shuffle=False,
+loader = build_dataloader(ds, samples_per_gpu=1, workers_per_gpu=a.workers, dist=False, shuffle=False,
                           nonshuffler_sampler=cfg.data.nonshuffler_sampler)
 
 model = build_model(cfg.model, test_cfg=cfg.get("test_cfg"))
@@ -119,27 +144,35 @@ with torch.no_grad():
         if a.no_prev:
             model.module.video_test_mode = False
         res = model(return_loss=False, rescale=True, **data)
-        results.extend(res)
+        if a.eval:
+            results.extend(res)
         if a.boxes_out:  # detected boxes in the LIDAR_TOP frame: x, y, z(bottom), w, l, h, yaw, vx, vy; score; class
             pb = res[0]["pts_bbox"]; b = pb["boxes_3d"].tensor.cpu().numpy(); sco = pb["scores_3d"].cpu().numpy(); lab = pb["labels_3d"].cpu().numpy()
             m = sco >= 0.2
             boxes[info["token"]] = {"scene": scene_name[info["scene_token"]], "boxes": b[m].round(3).tolist(),
                                     "scores": sco[m].round(3).tolist(), "labels": [cfg.class_names[int(l)] for l in lab[m]],
                                     "lidar2ego_t": list(info["lidar2ego_translation"]), "lidar2ego_r": list(info["lidar2ego_rotation"])}
+            if a.sweep_manifest:
+                boxes[info["token"]].update(tick=info["tick"], t_us=info["timestamp"], sample_token=info["sample_token"])
+        if a.no_feats:
+            if (i + 1) % 25 == 0:
+                print("boxes", i + 1, "/", len(ds.data_infos), flush=True)
+            continue
         bev = model.module.prev_frame_info["prev_bev"]
         sc = scene_name[info["scene_token"]]
         b = buf.setdefault(sc, {"bev": [], "sample_tokens": []})
         b["bev"].append(bev_to_grid(bev, info)); b["sample_tokens"].append(info["token"])
         nxt = ds.data_infos[i + 1]["scene_token"] if i + 1 < len(ds.data_infos) else None
-        if nxt != info["scene_token"] and a.no_feats:
-            del buf[sc]; print(sc, "boxes", i + 1, "/", len(ds.data_infos), flush=True)
-        elif nxt != info["scene_token"]:
+        if nxt != info["scene_token"]:
             torch.save({"bev": torch.stack(b["bev"]), "sample_tokens": b["sample_tokens"],
                         "x_range": (X0, X1), "y_range": (Y1, Y0)}, f"{a.out}/{sc}.pt")
             del buf[sc]
             print(sc, len(b["sample_tokens"]), "frames", i + 1, "/", len(ds.data_infos), flush=True)
 if a.boxes_out:
-    json.dump(boxes, open(a.boxes_out, "w"))
+    tmp = f"{a.boxes_out}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(boxes, fh)
+    os.replace(tmp, a.boxes_out)
     print("BOXES", len(boxes), "frames ->", a.boxes_out, flush=True)
 if a.eval:
     print("EVAL", ds.evaluate(results, jsonfile_prefix="../../tmp/bev_eval"), flush=True)

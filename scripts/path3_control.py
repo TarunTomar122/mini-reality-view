@@ -1,0 +1,164 @@
+"""Render uncropped TPV controls from per-tick camera RGB and BEVFormer detections."""
+import argparse
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from pyquaternion import Quaternion
+import torch
+
+from mrv import carmap
+from mrv.nusc import CAMS
+
+PALETTE = {
+    "car": (78, 155, 214), "truck": (60, 104, 158), "bus": (222, 149, 52),
+    "trailer": (85, 113, 142), "construction_vehicle": (171, 117, 54),
+    "pedestrian": (225, 172, 93), "motorcycle": (165, 93, 179),
+    "bicycle": (76, 160, 128), "traffic_cone": (242, 110, 45), "barrier": (196, 190, 154),
+    "ego": (206, 47, 46), "ego_cabin": (170, 43, 45),
+}
+SHADES = np.array([0.55, 1.08, 0.78, 0.88, 0.69, 0.83])
+ROAD_MODEL = "nvidia/segformer-b5-finetuned-cityscapes-1024-1024"
+H, W = carmap.H, carmap.W
+
+
+def ground_grid():
+    v, u = np.indices((H, W), dtype=np.float32) + 0.5
+    right, up = (u - W / 2) / carmap._f, (H / 2 - v) / carmap._f
+    ray_z = -carmap._sp + up * carmap._cp
+    depth = np.divide(-2.4, ray_z, out=np.full_like(ray_z, np.inf), where=ray_z < -1e-5)
+    z = np.where(np.isfinite(depth), depth, 0)
+    ground = np.stack([-7.5 + z * (carmap._cp + up * carmap._sp), -z * right, np.zeros_like(z)], -1)
+    return ground, depth
+
+
+GROUND, DEPTH = ground_grid()
+
+
+def road_projection(calib):
+    """Inverse-map the chase ground pixels into a fixed calibrated rig camera."""
+    rel = GROUND - np.asarray(calib["translation"])
+    cam = rel @ Quaternion(calib["rotation"]).rotation_matrix
+    z = cam[..., 2]
+    uvd = cam @ np.asarray(calib["camera_intrinsic"]).T
+    uv = uvd[..., :2] / np.maximum(z[..., None], 0.1)
+    distance = np.maximum(np.linalg.norm(rel, axis=-1), .01)
+    incidence = -rel[..., 2] / distance
+    weight = np.where((z > 0.2) & (incidence >= .065) & (distance <= 30) & np.isfinite(DEPTH),
+                      (np.maximum(z, 0) / distance) ** 5, 0)
+    return uv.astype(np.float32), weight.astype(np.float32)
+
+
+def compose_road(images, road_probabilities, projections):
+    import cv2
+
+    color = np.zeros((H, W, 3), np.float32)
+    weights = np.zeros((H, W), np.float32)
+    for image, probability, (uv, view_weight) in zip(images, road_probabilities, projections):
+        grid = uv * np.array([probability.shape[1] / image.width, probability.shape[0] / image.height], dtype=np.float32)
+        confidence = cv2.remap(probability, grid[..., 0] - .5, grid[..., 1] - .5, cv2.INTER_LINEAR)
+        rgb = cv2.remap(np.asarray(image), uv[..., 0] - .5, uv[..., 1] - .5, cv2.INTER_LINEAR)
+        valid = (uv[..., 0] >= .5) & (uv[..., 0] < image.width - .5) & (uv[..., 1] >= .5) & (uv[..., 1] < image.height - .5)
+        w = view_weight * np.clip((confidence - .70) / .20, 0, 1) * valid
+        color += rgb * w[..., None]
+        weights += w
+    result = np.empty((H, W, 3), dtype=np.uint8)
+    result[:] = (174, 194, 202)
+    result[np.isfinite(DEPTH)] = (76, 78, 80)
+    covered = weights > 0
+    result[covered] = np.round(color[covered] / weights[covered, None]).clip(0, 255).astype(np.uint8)
+    return result
+
+
+def object_layers(frame, threshold=.3):
+    depth = DEPTH.copy() + .12
+    ids = np.full((H, W), -1, np.int32)
+    labels = []
+    for box, score, label in zip(frame["boxes"], frame["scores"], frame["labels"], strict=True):
+        if score < threshold:
+            continue
+        corners, _, _ = carmap.box_corners_ego(box, frame["lidar2ego_r"], frame["lidar2ego_t"])
+        carmap.paint_box(depth, ids, corners, len(labels), crop=0, shade_faces=True)
+        labels.append(label)
+    for box, label in (([0, 0, 0, 2.0, 4.7, 0.95, -np.pi / 2], "ego"),
+                       ([0.12, 0, .90, 1.76, 2.45, .60, -np.pi / 2], "ego_cabin")):
+        corners, _, _ = carmap.box_corners_ego(box, [1, 0, 0, 0], [0, 0, 0], conv="carmap")
+        carmap.paint_box(depth, ids, corners, len(labels), crop=0, shade_faces=True)
+        labels.append(label)
+    return ids, labels
+
+
+def render_background_and_objects(background, ids, labels):
+    table = np.clip(np.asarray([PALETTE[label] for label in labels])[:, None, :] * SHADES[None, :, None], 0, 255)
+    mask = ids >= 0
+    background[mask] = table.reshape(-1, 3)[ids[mask]].astype(np.uint8)
+    return background
+
+
+def check_geometry():
+    corners, _, _ = carmap.box_corners_ego([-7, 0, .1, 2.2, 4.5, 1.5, -np.pi / 2],
+                                          [1, 0, 0, 0], [0, 0, 0], conv="carmap")
+    z, ids = np.full((H, W), np.inf), np.full((H, W), -1)
+    assert np.min(carmap.chase_coordinates(corners)[:, 2]) < .2
+    carmap.paint_box(z, ids, corners, 0, crop=0)
+    assert (ids == 0).any() and z[ids == 0].min() >= .2 - 1e-7
+    ground, _ = carmap.project(GROUND[224, 192][None], crop=0)
+    np.testing.assert_allclose(ground[0], [192.5, 224.5], atol=1e-4)
+
+
+@torch.inference_mode()
+def render(args):
+    from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
+
+    processor = SegformerImageProcessor.from_pretrained(ROAD_MODEL, local_files_only=True)
+    model = SegformerForSemanticSegmentation.from_pretrained(ROAD_MODEL, local_files_only=True).cuda().half().eval()
+    assert model.config.id2label[0].lower() == "road"
+    calibs = json.loads((args.root / f"{args.scene}_calib.json").read_text())
+    projections = [road_projection(calibs[cam]) for cam in CAMS]
+    rows = json.loads((args.root / "stage1_manifest.json").read_text())[args.scene]
+    boxes = json.loads(args.boxes.read_text())
+    out = args.root / "controls" / args.scene
+    out.mkdir(parents=True, exist_ok=True)
+
+    @lru_cache(maxsize=24)
+    def image(file):
+        with Image.open(args.data / file) as source:
+            return source.convert("RGB")
+
+    for i, row in enumerate(rows):
+        tick = row["tick"]
+        key = f"t{tick:04d}"
+        frame = boxes[f"{args.scene}/{key}"]
+        assert frame["t_us"] == row["t_us"]
+        path = out / f"{key}.png"
+        if path.exists():
+            continue
+        images = [image(file) for file in row["files"]]
+        x = processor(images=images, size={"width": 800, "height": 448}, return_tensors="pt").pixel_values.cuda().half()
+        logits = model(pixel_values=x).logits.float()
+        road = torch.nn.functional.interpolate(logits, size=(448, 800), mode="bilinear", align_corners=False).softmax(1)[:, 0]
+        background = compose_road(images, road.cpu().numpy(), projections)
+        rgb = render_background_and_objects(background, *object_layers(frame, args.threshold))
+        tmp = path.with_name(f".{key}.{os.getpid()}.tmp")
+        Image.fromarray(rgb).save(tmp, format="PNG", compress_level=2)
+        tmp.replace(path)
+        if i % 25 == 0:
+            print(args.scene, tick, flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--root", type=Path, default=Path("runs/path3_m1"))
+    p.add_argument("--scene")
+    p.add_argument("--boxes", type=Path)
+    p.add_argument("--threshold", type=float, default=.3)
+    p.add_argument("--data", type=Path, default=Path("data/nuscenes_full"))
+    p.add_argument("--self-test", action="store_true")
+    args = p.parse_args()
+    check_geometry()
+    if not args.self_test:
+        assert args.scene and args.boxes
+        render(args)

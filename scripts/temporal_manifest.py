@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mrv.nusc import CAMS
 
 
-def scene_rows(nusc, scene, ticks, max_ms=50.0):
+def scene_rows(nusc, scene, ticks, max_ms=50.0, causal=False):
     samples = []
     token = scene["first_sample_token"]
     while token:
@@ -47,9 +47,16 @@ def scene_rows(nusc, scene, ticks, max_ms=50.0):
             time_us += (remainder / 5) * (times[key + 1] - time_us)
         files, offsets = [], []
         for timestamps, filenames in chains.values():
-            j = int(np.argmin(np.abs(timestamps - time_us)))
+            if causal:
+                j = int(np.searchsorted(timestamps, time_us, side="right") - 1)
+                if j < 0:
+                    break
+            else:
+                j = int(np.argmin(np.abs(timestamps - time_us)))
             files.append(filenames[j])
             offsets.append(float(round((timestamps[j] - time_us) / 1000, 1)))
+        if len(files) != len(CAMS):
+            continue  # the first complete rig is available only after all six initial exposures
         ok = max(abs(offset) for offset in offsets) <= max_ms and files != previous
         if not ok or (rows and not rows[-1]["ok"]):
             seq += 1

@@ -34,10 +34,11 @@ p.add_argument("--swap", action="store_true", help="lag test: from tick 50 on, f
 p.add_argument("--max_ticks", type=int, default=0)
 p.add_argument("--shard", default="0/1")
 p.add_argument("--batch", type=int, default=12, help="(drive, seed) streams denoised together in lockstep; per-stream noise is unchanged")
+p.add_argument("--fp16", action="store_true", help="use the 2080 Ti baseline precision even on bf16 GPUs")
 p.add_argument("--out", required=True)
 a = p.parse_args()
 dev = "cuda"
-AMP = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+AMP = torch.bfloat16 if not a.fp16 and torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
 SD = "sd-legacy/stable-diffusion-v1-5"
 os.makedirs(a.out, exist_ok=True)
 ck = torch.load(a.ckpt, map_location="cpu")

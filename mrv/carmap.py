@@ -26,12 +26,17 @@ W, H, CROP = 512, 288, 32
 _f = W / 2 / math.tan(math.radians(30)); _cp, _sp = math.cos(math.radians(8)), math.sin(math.radians(8))
 
 
-def project(P):
-    """ego points (x fwd, y left, z up) -> (u, v) in the cropped 512x256 image, depth"""
+def chase_coordinates(P):
     Yf, R_, Zu = P[:, 0] + 7.5, -P[:, 1], P[:, 2] - 2.4
     d = Yf * _cp - Zu * _sp; up = Yf * _sp + Zu * _cp
-    dd = np.maximum(d, 1e-3)
-    return np.stack([W / 2 + _f * R_ / dd, H / 2 - _f * up / dd - CROP], 1), d
+    return np.stack([R_, -up, d], 1)
+
+
+def project(P, crop=CROP):
+    """Ego points (x forward, y left, z up) to image pixels and chase-camera depth."""
+    cam = chase_coordinates(P)
+    uv = cam[:, :2] * (_f / np.maximum(cam[:, 2:], 1e-3))
+    return uv + [W / 2, H / 2 - crop], cam[:, 2]
 
 
 def _own_mask():
@@ -69,10 +74,10 @@ FACES = [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (
 
 
 def _raster_tri(zbuf, idb, uv, d, tri, k):
-    """z-buffered fill of one projected triangle; depth interpolated linearly in screen space"""
+    """Depth-tested triangle with perspective-correct depth."""
     (x0, y0), (x1, y1), (x2, y2) = uv[list(tri)]
-    xa, xb = max(0, int(np.floor(min(x0, x1, x2)))), min(511, int(np.ceil(max(x0, x1, x2))))
-    ya, yb = max(0, int(np.floor(min(y0, y1, y2)))), min(255, int(np.ceil(max(y0, y1, y2))))
+    xa, xb = max(0, int(np.floor(min(x0, x1, x2)))), min(zbuf.shape[1] - 1, int(np.ceil(max(x0, x1, x2))))
+    ya, yb = max(0, int(np.floor(min(y0, y1, y2)))), min(zbuf.shape[0] - 1, int(np.ceil(max(y0, y1, y2))))
     if xa > xb or ya > yb:
         return
     den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
@@ -83,10 +88,45 @@ def _raster_tri(zbuf, idb, uv, d, tri, k):
     w1 = ((y2 - y0) * (X - x2) + (x0 - x2) * (Y - y2)) / den
     w2 = 1 - w0 - w1
     inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
-    z = w0 * d[tri[0]] + w1 * d[tri[1]] + w2 * d[tri[2]]
+    inverse_z = w0 / d[tri[0]] + w1 / d[tri[1]] + w2 / d[tri[2]]
     zb = zbuf[ya:yb + 1, xa:xb + 1]; ib = idb[ya:yb + 1, xa:xb + 1]
-    win = inside & (z < zb)
-    zb[win] = z[win]; ib[win] = k
+    win = inside & (inverse_z > 1 / zb)
+    zb[win] = 1 / inverse_z[win]; ib[win] = k
+
+
+def _clip_face(face, near):
+    clipped = []
+    previous = face[-1]
+    for point in face:
+        a, b = previous[2] >= near, point[2] >= near
+        if a != b:
+            crossing = previous + (point - previous) * ((near - previous[2]) / (point[2] - previous[2]))
+            crossing[2] = near
+            clipped.append(crossing)
+        if b:
+            clipped.append(point)
+        previous = point
+    return np.asarray(clipped)
+
+
+def paint_box(zbuf, ids, corners, instance, crop=CROP, shade_faces=False):
+    """Rasterize a cuboid after clipping its faces at 0.2 m."""
+    cam = chase_coordinates(corners)
+    if (cam[:, 2] < 0.2).all():
+        return
+    fully_visible = (cam[:, 2] >= 0.2).all()
+    for face_index, indices in enumerate(FACES):
+        face = cam[list(indices)]
+        if not fully_visible:
+            face = _clip_face(face, 0.2)
+        if len(face) < 3:
+            continue
+        uv = face[:, :2] * (_f / face[:, 2:]) + [W / 2, H / 2 - crop]
+        if ((uv.max(0) < 0) | (uv.min(0) >= [W, H - crop])).any():
+            continue
+        label = instance * len(FACES) + face_index if shade_faces else instance
+        for j in range(1, len(face) - 1):
+            _raster_tri(zbuf, ids, uv, face[:, 2], (0, j, j + 1), label)
 
 
 def rasterize(frame, thr=0.3, drop=None):
@@ -104,12 +144,8 @@ def rasterize(frame, thr=0.3, drop=None):
         P, yaw, length = box_corners_ego(b, frame["lidar2ego_r"], frame["lidar2ego_t"], frame.get("yaw_conv", "mmdet3d"))
         if np.linalg.norm(P[:, :2].mean(0)) > 60:
             continue
-        uv, d = project(P)
-        if (d <= 0.5).any():
-            continue
         n = len(items); items.append((GROUPS[lab], float(s), yaw, length))
-        for f in FACES:
-            _raster_tri(zbuf, idb, uv, d, (f[0], f[1], f[2]), n); _raster_tri(zbuf, idb, uv, d, (f[0], f[2], f[3]), n)
+        paint_box(zbuf, idb, P, n)
     if items:
         G = np.array([it[0] for it in items]); S = np.array([it[1] for it in items], np.float32)
         Y = np.array([it[2] for it in items], np.float32); Ln = np.array([it[3] for it in items], np.float32)

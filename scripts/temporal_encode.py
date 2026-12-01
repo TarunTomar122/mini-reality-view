@@ -24,12 +24,13 @@ p.add_argument("--keys", default="data/sim/keys_tpv10")
 p.add_argument("--dataroot", default="data/nuscenes_full")
 p.add_argument("--out", default="data/enc_tpv10")
 p.add_argument("--shard", default="0/1")
+p.add_argument("--inputs_only", action="store_true", help="encode the cameras without requiring rendered keys")
 a = p.parse_args()
 dev = "cuda"
 from transformers import AutoModel
 from diffusers import AutoencoderKL
 dino = AutoModel.from_pretrained("facebook/dinov2-small").to(dev).half().eval()
-vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse").to(dev).eval()
+vae = None if a.inputs_only else AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse").to(dev).eval()
 MEAN = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
 man = json.load(open(a.manifest))
@@ -52,11 +53,18 @@ for sc in sorted(man)[si::sn]:
                 toks.append(F.avg_pool2d(h.float().view(6, 18, 32, 384).permute(0, 3, 1, 2), 2).flatten(2).transpose(1, 2).half().cpu())
             else:
                 toks.append(torch.zeros(6, 144, 384, dtype=torch.float16))
-            key = np.asarray(Image.open(f"{a.keys}/{sc}/t{r['tick']:04d}.jpg").convert("RGB").resize((512, 288), Image.BILINEAR))[32:]
-            k = torch.from_numpy(key).to(dev).permute(2, 0, 1)[None].float() / 127.5 - 1
-            lats.append((vae.encode(k).latent_dist.mean * 0.18215)[0].half().cpu())
-    torch.save({"ticks": torch.tensor([r["tick"] for r in rows]), "seq": torch.tensor([r["seq"] for r in rows]),
-                "ok": torch.tensor([r["ok"] for r in rows]), "hard": torch.tensor(hard), "tokens": torch.stack(toks), "lat": torch.stack(lats),
-                "key_token": [r["token"] or "" for r in rows]}, f"{a.out}/{sc}.pt")
+            if vae is not None:
+                key = np.asarray(Image.open(f"{a.keys}/{sc}/t{r['tick']:04d}.jpg").convert("RGB").resize((512, 288), Image.BILINEAR))[32:]
+                k = torch.from_numpy(key).to(dev).permute(2, 0, 1)[None].float() / 127.5 - 1
+                lats.append((vae.encode(k).latent_dist.mean * 0.18215)[0].half().cpu())
+    record = {"ticks": torch.tensor([r["tick"] for r in rows]), "seq": torch.tensor([r["seq"] for r in rows]),
+              "ok": torch.tensor([r["ok"] for r in rows]), "hard": torch.tensor(hard), "tokens": torch.stack(toks),
+              "key_token": [r["token"] or "" for r in rows]}
+    if lats:
+        record["lat"] = torch.stack(lats)
+    path = f"{a.out}/{sc}.pt"
+    tmp = f"{path}.{os.getpid()}.tmp"
+    torch.save(record, tmp)
+    os.replace(tmp, path)
     print(sc, len(rows), "ticks", sum(r["ok"] for r in rows), "usable", flush=True)
 print("TEMPORAL_ENCODE_DONE")

@@ -36,6 +36,7 @@ p.add_argument("--lit", action="store_true", help="keyframe mode: render each ke
 p.add_argument("--only_file", default="", help="file with scene names (one per line): render just these")
 p.add_argument("--keys_name", default="keys", help="sub-folder for the answer keys (e.g. keys_tpv)")
 p.add_argument("--keys_only", action="store_true", help="do not render the 6 rig cameras (already rendered)")
+p.add_argument("--full_replay", action="store_true", help="run to the final sample even if navigation reports arrival")
 p.add_argument("--only", default="", help="comma list of scenes: render just these (any train scene in sdir)")
 a = p.parse_args()
 if a.aligned_ticks and (not a.dense or a.view != "tpv" or a.keys_only):
@@ -85,7 +86,7 @@ for f in glob.glob(f"{a.sdir}/**/dataset_summary.pkl", recursive=True):
         summ = f
 summ = summ or glob.glob(f"{a.sdir}/dataset_summary.pkl")[0]
 names = list(pickle.load(open(summ, "rb")).keys())
-env_class = FullReplayEnv if a.resume_aligned else ScenarioEnv
+env_class = FullReplayEnv if a.resume_aligned or a.full_replay else ScenarioEnv
 env = env_class(dict(data_directory=a.sdir, num_scenarios=len(names), agent_policy=ReplayEgoCarPolicy,
                        reactive_traffic=False, use_render=False, image_observation=True, norm_pixel=False,
                        sensors={"rgb": (RGBCamera, W, H), "drone": (RGBCamera, DW, DH)},
@@ -115,7 +116,7 @@ for idx, sc_name in chosen:
     kd = f"{a.out}/{a.keys_name}/{sc_name}"
     # resume: DONE = finished; STARTED without DONE = a previous attempt hung or died here -> skip it;
     # a folder without markers is from the first (marker-less) run: finished unless listed in --skip
-    if sc_name in SKIP or os.path.exists(f"{kd}/DONE") or (not a.aligned_ticks and os.path.isdir(kd)):
+    if sc_name in SKIP or os.path.exists(f"{kd}/DONE") or (not (a.aligned_ticks or a.full_replay) and os.path.isdir(kd)):
         print("skip", sc_name, flush=True)
         continue
     scene = by_name[sc_name]
@@ -195,6 +196,8 @@ for idx, sc_name in chosen:
             *_, term, trunc, _ = env.step([0, 0]); cur += 1; done = term or trunc
         if a.aligned_ticks and requested - ticks.keys():
             raise ValueError(f"{sc_name} missing requested ticks: {sorted(requested - ticks.keys())}")
+        if a.full_replay and len(ticks) != last + 1:
+            raise ValueError(f"{sc_name} replay ended at tick {cur}, expected {last}")
         json.dump({"ticks": ticks, "last_tick": cur, "complete": not done}, open(f"{od_k}/ticks.json", "w"))
         faulthandler.cancel_dump_traceback_later()
         open(f"{od_k}/DONE", "w").close()

@@ -1,5 +1,6 @@
 """Stock VACE controls and matched sim/real output for the aligned-camera fit."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -67,6 +68,30 @@ def encode_context(vae, rgb, coverage):
     context = torch.cat((latents, packed), dim=1)
     if context.shape != (1, 96, 5, 36, 64) or not torch.isfinite(context).all():
         raise ValueError("Invalid VACE context")
+    return context
+
+
+def preview_context(args, vae, rgb, coverage, name):
+    cache = getattr(args, "preview_cache", None)
+    if cache is None:
+        return encode_context(vae, rgb, coverage)
+    from train_vace_sim import BASE_REVISION, atomic_save
+
+    # Keep exact GPU arithmetic and invalidate when pixels, masks or the encoder change.
+    encoder = getattr(args, "preview_encoder", None)
+    if encoder is None:
+        encoder = args.preview_encoder = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    device = torch.cuda.get_device_name(vae.device)
+    digest = hashlib.sha256(repr((BASE_REVISION, encoder, device, vae.dtype, torch.__version__,
+                                  torch.backends.cudnn.version())).encode())
+    digest.update(np.ascontiguousarray(rgb))
+    digest.update(np.ascontiguousarray(coverage))
+    path = cache / name / f"{digest.hexdigest()}.pt"
+    if path.is_file():
+        return torch.load(path, map_location=vae.device, weights_only=True)
+    context = encode_context(vae, rgb, coverage)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_save(context.cpu(), path)
     return context
 
 
@@ -215,7 +240,8 @@ def render_real(args, vae, sample, atomic_save, stopped):
     if (ff_geometry["chase"], ff_geometry["crop_top"]) != ("tpv", 0):
         raise ValueError("Expected full TPV DrivingForward control")
     stills_only = getattr(args, "stills_only", False)
-    for scene in DRIVES:
+    drive = getattr(args, "real_drive", None)
+    for scene in (drive,) if drive else DRIVES:
         path = rgb_dir / f"{scene}_s0.pt"
         video = args.out / "panels" / f"{scene}.mp4"
         if path.exists() and scene in timing and (stills_only or video.exists()):
@@ -244,7 +270,7 @@ def render_real(args, vae, sample, atomic_save, stopped):
                 clip_rgb = np.pad(clip_rgb, ((0, pad), (0, 0), (0, 0), (0, 0)))
                 clip_coverage = np.pad(clip_coverage, ((0, pad), (0, 0), (0, 0)))
             started = perf_counter()
-            result = sample(encode_context(vae, clip_rgb, clip_coverage))
+            result = sample(preview_context(args, vae, clip_rgb, clip_coverage, f"{scene}-{start:04d}"))
             seconds += perf_counter() - started
             windows += 1
             output[indices] = result[np.array(indices) - start]

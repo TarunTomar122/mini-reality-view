@@ -74,8 +74,9 @@ def sim_summary(out):
     }
 
 
-def real_summary(out, ffgs):
-    aligned = score(out / "rgb", out / "score.json")
+def real_summary(out, ffgs, aligned=None):
+    if aligned is None:
+        aligned = score(out / "rgb", out / "score.json")
     raw = read(RAW / "score.json")
     difix = read(Path("runs/ffgs/difix-3763008/difix/score.json"))
     signed = read(Path("runs/troll/m_A20k_indep_dev.json"))

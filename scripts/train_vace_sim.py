@@ -197,6 +197,8 @@ def main():
     parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--preview-part", help="Render just one real drive or sim, without scoring")
+    parser.add_argument("--preview-cache", type=Path, help="Cache encoded preview controls")
     transformer_io = parser.add_mutually_exclusive_group()
     transformer_io.add_argument("--stage-transformer", action="store_true",
                                 help="Copy and verify the pinned transformer on compute-node tmpfs")
@@ -257,6 +259,11 @@ def main():
         parser.error("Mixed training requires verified aligned windows and either scheduled previews or --skip-previews")
     if args.mode == "mix-preview" and (not args.aligned_sim or not args.checkpoint):
         parser.error("mix-preview requires --aligned-sim and --checkpoint")
+    if args.preview_part or args.preview_cache:
+        from ffgs_chase import DRIVES
+
+        if args.mode != "mix-preview" or args.preview_part not in (*DRIVES, "sim"):
+            parser.error("A preview part must be one mixed-fit dev drive or sim")
     if args.skip_previews and args.mode != "train":
         parser.error("--skip-previews is only valid for training")
     if args.ddp and (args.mode != "train" or not args.real_train or not args.skip_previews or
@@ -431,7 +438,7 @@ def load_transformer(revision, dtype, files=None, *, stage=True):
 
 @torch.no_grad()
 def render_aligned(args, model, vae, text, dev):
-    from vace_aligned import SCENES, encode_context, render_real, sim_inputs, sim_panels
+    from vace_aligned import SCENES, preview_context, render_real, sim_inputs, sim_panels
 
     model.eval()
 
@@ -464,7 +471,7 @@ def render_aligned(args, model, vae, text, dev):
                     raise ValueError(f"{path}: checkpoint or control scene changed")
                 continue
             rgb, coverage = sim_inputs(root, camera_scene, ticks)
-            result = sample(encode_context(vae, rgb, coverage))
+            result = sample(preview_context(args, vae, rgb, coverage, f"sim-{camera_scene}"))
             sim_panels(root, camera_scene, scene, ticks, keys, rgb, coverage, result, out / "panels" / scene)
             atomic_save({
                 "rgb": torch.from_numpy(result[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
@@ -772,6 +779,15 @@ def mix_preview(args, step, model, vae, text, dev, preview_dir, digest):
 
     root = preview_dir / f"step-{step:05d}"
     ffgs = Path("runs/vace_aligned/ffgs")
+    part = getattr(args, "preview_part", None)
+    if part:
+        out = root / ("sim" if part == "sim" else f"real/parts/{part}")
+        override = {"aligned_swap": True} if part == "sim" else {
+            "ffgs_control": ffgs, "stills_only": True, "real_drive": part,
+        }
+        settings = argparse.Namespace(**(vars(args) | dict(out=out, checkpoint_sha256=digest) | override))
+        render_aligned(settings, model, vae, text, dev)
+        return
     baseline_dir = Path("runs/vace_aligned/real-eval")
     for arm, override in (("real", {"ffgs_control": ffgs, "stills_only": True}),
                           ("sim", {"aligned_swap": True})):

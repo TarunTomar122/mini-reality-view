@@ -1,84 +1,147 @@
-"""Submit one mixed-fit preview at a time from the Teaching login host."""
+"""Dispatch independent mixed-fit dev previews from the Teaching login host."""
 
+from collections import defaultdict
 import fcntl
+import json
 from pathlib import Path
 import re
 import subprocess
 import time
 
-from vace_aligned_big_queue import CAP, queue, slurm
+from vace_aligned_big_queue import CAP, slurm
 
 RUN = Path("runs/vace_mix")
 NAME = "mrv-vace-mix-eval"
 STEPS = tuple(range(2000, 20001, 2000))
+DRIVES = ("scene-0285", "scene-0396", "scene-0234", "scene-0468", "scene-0043")
 MIG = "h200_1g.18gb"
 A6000 = "nvidia_rtx_a6000"
+TURING = "nvidia_geforce_rtx_2080_ti"
+HELD = {"JobHeldUser", "JobHeldAdmin"}
 
 
-def eval_gpu(nodes, needs_a6000):
-    if needs_a6000:
-        return A6000
-    available = set()
+def capacity():
+    nodes = slurm("sinfo", "-p", "Teaching", "-N", "-h", "-O",
+                  "NodeList:20,StateLong:20,CPUsState:20,Gres:100,GresUsed:200")
+    slots = defaultdict(int)
     for line in nodes.splitlines():
-        node, cpus, *gres_used = line.split(maxsplit=2)
-        gpu, count = {"saxa": (MIG, 35), "landonia11": (A6000, 8)}[node]
-        allocation = re.search(rf"gpu:{re.escape(gpu)}:(\d+)", " ".join(gres_used))
-        if int(cpus.split("/")[1]) >= 2 and (not allocation or int(allocation[1]) < count):
-            available.add(gpu)
-    return A6000 if A6000 in available and MIG not in available else MIG
+        node, state, cpus, gres, *used = line.split(maxsplit=4)
+        if state not in {"idle", "mixed", "mixed-"}:
+            continue
+        for gpu in (A6000, MIG, TURING):
+            if (gpu == A6000 and node != "landonia11") or (gpu == MIG and node != "saxa"):
+                continue
+            total = re.search(rf"gpu:{re.escape(gpu)}:(\d+)", gres)
+            if total:
+                assigned = re.search(rf"gpu:{re.escape(gpu)}:(\d+)", " ".join(used))
+                free = int(total[1]) - (int(assigned[1]) if assigned else 0)
+                slots[gpu] += min(int(cpus.split("/")[1]) // 2, free)
+    return slots
 
 
-def poll(ledger):
-    history = {step: [] for step in STEPS}
+def submit(ledger, step, part, gpu):
+    suffix = part.removeprefix("scene-")
+    name = f"{NAME}-{step:05d}-{suffix}"
+    resources = [f"--gres=gpu:{gpu}:1"] if gpu != "cpu" else [
+        "--cpus-per-task=1", "--mem=8G", "--time=00:10:00",
+    ]
+    job = slurm("sbatch", "--parsable", f"--job-name={name}", *resources,
+                str(RUN / "code/slurm/vace_mix_eval.sh"),
+                str(RUN / "fit" / f"checkpoint-{step:05d}.pt"), part).split(";")[0]
+    with ledger.open("a") as stream:
+        print(step, part, job, gpu, file=stream)
+    print(f"Preview step {step} {part}: submitted {job} on {gpu}", flush=True)
+
+
+def poll(ledger, reported):
+    history = defaultdict(list)
     if ledger.is_file():
         for line in ledger.read_text().splitlines():
-            step, job, gpu = line.split()
-            history[int(step)].append((job, gpu))
-    missing = [step for step in STEPS if not all(
-        (RUN / "previews" / f"step-{step:05d}" / arm / "summary.json").is_file()
-        for arm in ("real", "sim")
-    )]
-    if not missing:
+            step, *entry = line.split()
+            part, job, gpu = ("legacy", *entry) if len(entry) == 2 else entry
+            history[int(step), part].append((job, gpu))
+
+    missing = {}
+    for step in STEPS:
+        root = RUN / "previews" / f"step-{step:05d}"
+        real, sim = (root / "real" / "summary.json").is_file(), (root / "sim" / "summary.json").is_file()
+        if not (real and sim):
+            missing[step] = (root, real, sim)
+    probe = RUN / "tmp/turing-probe/parity.json"
+    if not missing and (probe.is_file() or not history[2000, "probe"]):
         return True
-    active = queue()
-    if any(name == NAME for name, _ in active.values()):
+
+    active = {job: (name, state, reason, gres) for job, name, state, reason, gres in
+              (line.split("|") for line in slurm("squeue", "--me", "-h", "-o", "%i|%j|%t|%r|%b").splitlines())
+              if name.startswith("mrv-") and reason not in HELD}
+    if not missing and not any(job in active for job, _ in history[2000, "probe"]):
+        return True
+    slots = CAP - len(active)
+    if slots <= 0:
         return False
-    if sum(name.startswith("mrv-") and reason not in {"JobHeldUser", "JobHeldAdmin"}
-           for name, reason in active.values()) >= CAP:
-        return False
-    needs_a6000 = False
-    for attempts in history.values():
-        for job, gpu in attempts:
-            if gpu == MIG:
-                log = Path("logs") / f"{NAME}-{job}.out"
-                if log.is_file() and "out of memory" in log.read_text(errors="replace").lower():
-                    needs_a6000 = True
-                    break
-    for step in missing:
-        checkpoint = RUN / "fit" / f"checkpoint-{step:05d}.pt"
-        if len(history[step]) >= 2 or not checkpoint.is_file():
+    names = {name for name, *_ in active.values()}
+    available = capacity()
+    for gpu in (A6000, MIG, TURING):
+        available[gpu] -= sum(state in {"PD", "CF"} and f"gpu:{gpu}:1" in gres
+                              for _, state, _, gres in active.values())
+    mig_slots = max(0, 2 - sum(f"gpu:{MIG}:" in gres for *_, gres in active.values()))
+    available[MIG] = min(available[MIG], mig_slots)
+    qualified = probe.is_file() and json.loads(probe.read_text())["approved"]
+
+    ref = RUN / "previews/step-02000/real"
+    if (not history[2000, "probe"] and (ref / "summary.json").is_file() and available[TURING] > 0):
+        submit(ledger, 2000, "probe", TURING)
+        slots -= 1
+        available[TURING] -= 1
+
+    for step, (root, real, sim) in missing.items():
+        if not (RUN / "fit" / f"checkpoint-{step:05d}.pt").is_file():
             continue
-        nodes = slurm("sinfo", "-p", "Teaching", "-N", "-n", "saxa,landonia11", "-h",
-                      "-O", "NodeList:20,CPUsState:20,GresUsed:300")
-        gpu = eval_gpu(nodes, needs_a6000)
-        job = slurm("sbatch", "--parsable", f"--gres=gpu:{gpu}:1",
-                    str(RUN / "code/slurm/vace_mix_eval.sh"), str(checkpoint)).split(";")[0]
-        with ledger.open("a") as stream:
-            print(step, job, gpu, file=stream)
-        print(f"Preview step {step}: submitted {job} on {gpu}", flush=True)
-        return False
-    if all(len(history[step]) >= 2 for step in missing):
-        raise RuntimeError(f"Preview jobs exhausted retries at steps {missing}")
+        if any(job in active for job, _ in history[step, "legacy"]):
+            continue
+        parts = []
+        if not real:
+            parts = [drive for drive in DRIVES if not
+                     (root / "real" / "parts" / drive / "receipt.json").is_file()] or ["merge"]
+        if not sim:
+            parts.append("sim")
+        for part in parts:
+            if slots <= 0:
+                return False
+            jobs = history[step, part]
+            if (f"{NAME}-{step:05d}-{part.removeprefix('scene-')}" in names or
+                    any(job in active for job, _ in jobs)):
+                continue
+            if len(jobs) >= 2:
+                if (step, part) not in reported:
+                    print(f"Preview step {step} {part}: exhausted retries {jobs}", flush=True)
+                    reported.add((step, part))
+                continue
+            gpu = "cpu"
+            if part != "merge":
+                mig_oom = any(
+                    gpu == MIG and (log := Path("logs") / f"{NAME}-{step:05d}-{part.removeprefix('scene-')}-{job}.out").is_file()
+                    and ("cuda_oom" in (output := log.read_text(errors="replace").lower()) or "out of memory" in output)
+                    for job, gpu in jobs
+                )
+                eligible = [A6000] + ([] if mig_oom else [MIG]) + ([TURING] if qualified else [])
+                gpu = next((device for device in eligible if available[device] > 0), None)
+                if gpu is None:
+                    continue
+                available[gpu] -= 1
+            submit(ledger, step, part, gpu)
+            slots -= 1
     return False
 
 
 if __name__ == "__main__":
     with (RUN / "eval-watch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reported = set()
         while True:
             try:
-                if poll(RUN / "eval-jobs.tsv"):
+                if poll(RUN / "eval-jobs.tsv", reported):
                     break
             except subprocess.CalledProcessError as exc:
                 print(f"Slurm query or submission failed: {exc}", flush=True)
-            time.sleep(120)
+            time.sleep(15)

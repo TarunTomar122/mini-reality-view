@@ -1,5 +1,14 @@
 [
  {
+  "when": "1 Dec, 10:40",
+  "text": "Proof that the new VACE follows its input (3,000 steps, simulator drives it never trained on). Given the right drive's projected picture it places cars well: car score 0.73 and 0.44 (out of 1) on the two test drives, with the road matching at 0.95 and 0.75. Swap in a different drive's picture and the cars score 0.00 on both: it now draws the other drive's road and its cyclist. Every earlier video model scored about 0. Still missing: the car right next to us that the projected picture only half shows. The real-camera test is running now.",
+  "img": "figs/vace_aligned_u3000_0468_right.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "1 Dec, 09:30",
   "text": "Started the big data export for the next, much longer training run: all 144 training drives from the simulator, about 28,000 moments, each with six camera pictures plus their depth, the projected chase-view picture and the game answer. It runs as 12 parallel jobs of about an hour each and gives about 3,200 training clips, 36 times more than the 88 used so far.",
   "tags": [

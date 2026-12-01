@@ -1,5 +1,9 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 13:54 UTC — all 12 real FF-GS train shards done; sim verify timed out at 139 / 144 (3 h limit) -> resubmitted with 8 h; mixed fit re-chained
+- mrv-ffgs-train-00..11 all COMPLETED (50-60 min each): real DrivingForward controls for the 144 train drives.
+- mrv-vace-aligned-big-verify 3763239 hit its 3:00:00 limit at 139 / 144 scenes (TIMEOUT). It re-verifies from scratch (~1.2 min / scene, ~3 h total), so 3 h is too short. The builder's login-node controller (vace_aligned_big_queue.py, PID 281506) had resubmitted it again with 3 h (3763808); scontrol cannot raise a user job's limit. Stopped that controller (kill by PID), cancelled 3763808, submitted verify 3763813 with --time=8:00:00. Set mrv-vace-mix-fit 3763558 Dependency=afterok:3763813; it was DependencyNeverSatisfied after the TIMEOUT. The mix controller (vace_mix_queue.py) only releases held jobs, so it no longer acts on the fit.
+
 ## 2026-12-01 12:57 UTC — Codex builder lost its connection; mixed fit re-chained by Slurm dependency
 - The builder died ("Connection failed"), leaving mrv-vace-mix-fit 3763558 user-held with no dependency: its controller would have released it. Set Dependency=afterok on the five running real-render shards (3763542-46) and the sim verify (3763239), then released it, so it starts on its own when both datasets finish.
 

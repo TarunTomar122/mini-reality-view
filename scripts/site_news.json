@@ -1,5 +1,10 @@
 [
  {
+  "when": "1 Dec, 09:08",
+  "text": "Breakthrough on simulator input. VACE now gets the six cameras projected into the chase view (top right; black = nothing seen) instead of six separate pictures. After only 500 training steps it puts the lead car, the barriers, the cones, the people and the cyclist where the answer drawing has them. Earlier versions put no cars in the right place at all. These are simulator cameras; the real-camera test (with the splatting render as the projected picture) runs at step 3,000.",
+  "img": "figs/vace_aligned_u500_0043.jpg"
+ },
+ {
   "when": "1 Dec, 09:02",
   "text": "Tried filling the splatting hole without any training. Difix (a 3D-cleanup model) left the hole blank; a standard image-filling model (SD 1.5 inpainting) painted plausible road with lane lines that do not line up. Car placement barely moved (0.21 -> 0.22), because painting road cannot add the cars that no camera saw. The real fix is a trained model that takes the splatting picture as its guide: building that now.",
   "img": "figs/ffgs_inpaint_0285.jpg"

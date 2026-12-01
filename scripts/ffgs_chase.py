@@ -1,0 +1,374 @@
+"""DrivingForward-SF inference on a sample or the signed A@20k seed-0 timeline.
+
+Run with ext/DrivingForward/.venv/bin/python. Use --sample-token TOKEN or
+--scene scene-0285 --tick 100 for a single rig; the default writes scorer RGB
+for the five dev drives. --panels uses the project's .venv to decode A@20k.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from mrv.guide import SceneIndex, key_image
+from mrv.nusc import CAMS, CHASES, chase_camera, ego_to_world, sensor_to_world
+from stage1_preview import font, montage
+
+DRIVES = ("scene-0285", "scene-0396", "scene-0234", "scene-0468", "scene-0043")
+SOURCE_WH = (640, 352)
+CHASE_WH = (512, 288)
+CROP_TOP = 32
+PIN = "5d0a2c7d6a6358f55318faac80e351cf75dff032"
+BG = [1.0, 1.0, 1.0]
+MANIFEST = ROOT / "data/temporal_manifest.json"
+KEYS = ROOT / "data/sim/keys_tpv10"
+BASE = ROOT / "runs/troll/A20k_indep_dev"
+
+
+class SingleFrame:
+    def __init__(self, repo, weights):
+        sys.path[:0] = [str(repo / sub) for sub in ("", "external/packnet_sfm", "external/dgp")]
+        from einops import rearrange
+        from models import DrivingForwardModel
+        from models.gaussian import focal2fov, getProjectionMatrix, pts2render
+        from models.gaussian.gaussian_renderer import render
+        from utils import get_config
+
+        cfg = get_config(repo / "configs/nuscenes/main.yaml", mode="eval", novel_view_mode="SF")
+        cfg["model"]["weights_init"] = False  # the release replaces the whole ResNet
+        cfg["training"]["frame_ids"] = [0]  # upstream SF head computes only source Gaussians
+
+        class InferenceModel(DrivingForwardModel):
+            def __init__(self):
+                self.read_config(cfg)
+                self.depth_net = self.set_depthnet(cfg).eval()
+                self.gs_net = self.set_gaussiannet(cfg).eval()
+                for name, net in (("depth_net", self.depth_net), ("gs_net", self.gs_net)):
+                    state = torch.load(weights / f"{name}.pth", map_location="cpu")
+                    net.load_state_dict({k: state[k] for k in net.state_dict()})
+
+        self.model = InferenceModel()
+        self.rearrange = rearrange
+        self.render_gaussians = render
+        self.stock_render = pts2render
+        self.fov = focal2fov
+        self.projection = getProjectionMatrix
+        self.order = cfg["data"]["cameras"]
+        assert self.order[0] == "CAM_FRONT" and set(self.order) == set(CAMS)
+        masks = []
+        for name in self.order:
+            with Image.open(repo / "dataset/nuscenes_mask" / f"{name}_mask.png") as image:
+                masks.append(np.array(image.convert("L").resize(SOURCE_WH, Image.LANCZOS)))
+        self.mask = torch.from_numpy(np.stack(masks))[None, :, None].cuda().float() / 255
+
+        rotation, intrinsics = chase_camera(*CHASE_WH, "low")
+        eye, aim = CHASES["low"]
+        extr = np.eye(4)
+        extr[:3, :3] = rotation
+        extr[:3, 3] = -rotation @ eye
+        assert np.allclose(extr[:3] @ np.r_[eye, 1], 0)
+        assert np.allclose((extr[:3] @ np.r_[aim, 1])[:2], 0)
+        self.chase = self.target(intrinsics, extr, eye, CHASE_WH)
+
+    def batch(self, dataroot, files, intrinsics, camera_to_ego):
+        order = [CAMS.index(name) for name in self.order]
+        images, scaled = [], []
+        for i in order:
+            with Image.open(dataroot / files[i]) as image:
+                k = np.eye(4)
+                k[:3, :3] = intrinsics[i]
+                k[0] *= SOURCE_WH[0] / image.width
+                k[1] *= SOURCE_WH[1] / image.height
+                scaled.append(k)
+                images.append(np.array(image.convert("RGB").resize(SOURCE_WH, Image.LANCZOS)))
+        rgb = torch.from_numpy(np.stack(images))[None].permute(0, 1, 4, 2, 3).contiguous()
+        rgb = rgb.cuda().float() / 255
+        extr = torch.from_numpy(camera_to_ego[order]).float()[None].cuda()
+        inputs = {("color", 0, 0): rgb, ("color_aug", 0, 0): rgb, "mask": self.mask,
+                  "extrinsics": extr, "extrinsics_inv": torch.linalg.inv(extr)}
+        for scale in range(self.model.fusion_level + 2):
+            k = np.stack(scaled)
+            k[:, :2] /= 2**scale
+            inputs["K", scale] = torch.from_numpy(k).float()[None].cuda()
+            inputs["inv_K", scale] = torch.from_numpy(np.linalg.inv(k)).float()[None].cuda()
+        return inputs
+
+    def predict(self, inputs):
+        out = self.model.depth_net(inputs)
+        self.model.compute_depth_maps(inputs, out)
+        clouds = []
+        for cam in range(self.model.num_cams):
+            self.model.get_gaussian_data(inputs, out, cam)
+            g = out["cam", cam]
+            valid = g["pts_valid", 0, 0][0]
+            xyz = g["xyz", 0, 0][0]
+            rotation = g["rot_maps", 0, 0][0].permute(1, 2, 0).reshape(-1, 4)
+            scale = g["scale_maps", 0, 0][0].permute(1, 2, 0).reshape(-1, 3)
+            opacity = g["opacity_maps", 0, 0][0].permute(1, 2, 0).reshape(-1, 1)
+            sh = self.rearrange(g["sh_maps", 0, 0][0], "p s r rgb sh -> (p s r) sh rgb")
+            clouds.append(tuple(field[valid] for field in (xyz, rotation, scale, opacity, sh)))
+        return tuple(torch.cat(fields) for fields in zip(*clouds)), out
+
+    def target(self, k, extr, eye, wh):
+        w, h = wh
+        view = torch.as_tensor(extr, dtype=torch.float32, device="cuda").T.contiguous()
+        proj = self.projection(0.01, self.model.max_depth, k, h, w).to(view).T
+        center = torch.as_tensor(eye, dtype=view.dtype, device=view.device)
+        return self.fov(k[0, 0], w), self.fov(k[1, 1], h), view, view @ proj, center
+
+    def render(self, fields, target, wh):
+        fx, fy, view, projection, center = target
+        w, h = wh
+        xyz, rotation, scale, opacity, sh = fields
+        return self.render_gaussians(fx, fy, h, w, view, projection, center,
+                                     xyz, None, rotation, scale, opacity, sh, BG)
+
+    def roundtrip(self, inputs, fields, outputs, path):
+        k = inputs["K", 0][0, 0].cpu().numpy()
+        extr = inputs["extrinsics_inv"][0, 0]
+        eye = inputs["extrinsics"][0, 0, :3, 3]
+        target = self.target(k, extr, eye, SOURCE_WH)
+        image = self.render(fields, target, SOURCE_WH)
+        cam = outputs["cam", 0]
+        keys = ("FovX", "FovY", "world_view_transform", "full_proj_transform", "camera_center")
+        for key, value in zip(keys, target):
+            cam[key, 0, 0] = torch.as_tensor(value, device="cuda")[None]
+        reference = self.stock_render(inputs, outputs, self.model.num_cams, 0, 0, BG, mode="SF")[0]
+        assert torch.isfinite(image).all() and torch.std(image) > 0.01, "CAM_FRONT render is invalid"
+        max_error = (image - reference).abs().max().item()
+        assert max_error <= 1e-4, f"CAM_FRONT mismatch with upstream pts2render: {max_error}"
+        real = inputs["color", 0, 0][0, 0]
+        valid = inputs["mask"][0, 0, 0] > 0.5
+        mse = (real[:, valid] - image[:, valid].clamp(0, 1)).square().mean().item()
+        psnr = -10 * np.log10(mse) if mse > 0 else 100.0
+        compare = sheet((rgb_image(u8(real)), rgb_image(u8(image))), ("CAM_FRONT input", "CAM_FRONT round trip"),
+                        f"Source camera | {psnr:.2f} dB PSNR on unmasked pixels")
+        compare.save(path)
+        print(f"ROUNDTRIP_OK upstream_max_error={max_error:.7g} psnr={psnr:.2f} {path}", flush=True)
+        return {"psnr_db": float(psnr), "upstream_max_abs_error": max_error}
+
+    def chase_frame(self, inputs):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        fields, _ = self.predict(inputs)
+        torch.cuda.synchronize()
+        inferred = time.perf_counter()
+        frame = self.render(fields, self.chase, CHASE_WH)[:, CROP_TOP:, :]
+        torch.cuda.synchronize()
+        rendered = time.perf_counter()
+        return u8(frame), (inferred - start, rendered - start)
+
+
+def u8(tensor):
+    return (tensor.clamp(0, 1) * 255).round().byte().cpu()
+
+
+def rgb_image(chw):
+    return Image.fromarray(chw.permute(1, 2, 0).numpy())
+
+
+def sheet(images, labels, title):
+    w, h = images[1].size
+    header = 22
+    panel = Image.new("RGB", (w * 2, header + (h + header) * ((len(images) + 1) // 2)))
+    draw = ImageDraw.Draw(panel)
+    draw.text((8, 3), title, fill="white", font=font(15))
+    for i, (image, label) in enumerate(zip(images, labels)):
+        x, y = (i % 2) * w, header + (i // 2) * (h + header)
+        if image.width > w:
+            image = image.resize((w, round(image.height * w / image.width)), Image.BILINEAR)
+        panel.paste(image, (x + (w - image.width) // 2, y + header + (h - image.height) // 2))
+        draw.text((x + 8, y + 3), label, fill=(255, 220, 120), font=font(13))
+    return panel
+
+
+def manifest_rows():
+    return {scene: {r["tick"]: r for r in rows} for scene, rows in json.loads(MANIFEST.read_text()).items()
+            if scene in DRIVES}
+
+
+def sample_geometry(nusc, token):
+    sample = nusc.get("sample", token)
+    frames = [nusc.get("sample_data", sample["data"][cam]) for cam in CAMS]
+    origin = np.linalg.inv(ego_to_world(nusc, frames[CAMS.index("CAM_FRONT")]))
+    files = [sd["filename"] for sd in frames]
+    k = [nusc.get("calibrated_sensor", sd["calibrated_sensor_token"])["camera_intrinsic"] for sd in frames]
+    c2e = [origin @ sensor_to_world(nusc, sd) for sd in frames]
+    return files, np.stack(k), np.stack(c2e)
+
+
+def tick_geometry(index, r):
+    pose = index.tick_pose(r["tick"], t_us=r["t_us"])
+    intrinsics, extrinsics, _, _ = index.cam_geom(r["files"], pose)
+    return r["files"], intrinsics, extrinsics
+
+
+@torch.inference_mode()
+def infer(a):
+    from nuscenes.nuscenes import NuScenes
+
+    revision = subprocess.check_output(["git", "-C", str(a.repo), "rev-parse", "HEAD"], text=True).strip()
+    if revision != PIN:
+        raise ValueError(f"Expected DrivingForward {PIN}, found {revision}")
+    weights = a.repo / "weights_SF"
+    model = SingleFrame(a.repo, weights)
+    print(f"DEVICE {torch.cuda.get_device_name(0)} TORCH {torch.__version__}", flush=True)
+    print("LOADING_NUSCENES", flush=True)
+    nusc = NuScenes("v1.0-trainval", str(a.dataroot), verbose=False)
+
+    def batch(geometry):
+        return model.batch(a.dataroot, *geometry)
+
+    if a.sample_token or a.scene:
+        if a.sample_token:
+            inputs = batch(sample_geometry(nusc, a.sample_token))
+        else:
+            data = json.loads(MANIFEST.read_text())
+            row = next(r for r in data[a.scene] if r["tick"] == a.tick)
+            inputs = batch(tick_geometry(SceneIndex(nusc, a.scene), row))
+        fields, outputs = model.predict(inputs)
+        model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
+        rgb_image(u8(model.render(fields, model.chase, CHASE_WH)[:, CROP_TOP:])).save(a.out / "chase.png")
+        _, (forward, chase) = model.chase_frame(inputs)
+        print(f"TIMING forward_s={forward:.4f} with_raster_s={chase:.4f}", flush=True)
+        return
+
+    manifest = manifest_rows()
+    s = DRIVES[0]
+    index = SceneIndex(nusc, s)
+    inputs = batch(sample_geometry(nusc, index.samples[len(index.samples) // 2]))
+    fields, outputs = model.predict(inputs)
+    smoke = model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
+    del fields, outputs, inputs
+    (a.out / "rgb").mkdir()
+    timing = {"device": torch.cuda.get_device_name(0), "torch": torch.__version__, "revision": revision,
+              "weights_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                                 for p in (weights / "depth_net.pth", weights / "gs_net.pth")},
+              "roundtrip": smoke, "drives": {}}
+    for scene in DRIVES:
+        path = BASE / f"{scene}_s0.pt"
+        if scene in DRIVES[3:] and (not path.exists() or scene not in manifest):
+            print(f"OPTIONAL_UNAVAILABLE {scene}", flush=True)
+            continue
+        ref = torch.load(path, map_location="cpu")
+        ref.pop("lat")
+        ticks = ref["ticks"].tolist()
+        accepted = ref["ok"] & ~ref["hard"]
+        assert ref.get("swap_from", -1) == -1
+        assert ref.get("src_ticks", ref["ticks"]).tolist() == ticks
+        index = SceneIndex(nusc, scene)
+        frames = torch.zeros(len(ticks), 3, 256, 512, dtype=torch.uint8)
+        elapsed = {}
+        placements = []
+        print(f"RENDER {scene} accepted={int(accepted.sum())}/{len(ticks)}", flush=True)
+        for i, tick in enumerate(ticks):
+            if not accepted[i]:
+                continue
+            key = KEYS / scene / f"t{tick:04d}.jpg"
+            if not key.is_file():
+                raise FileNotFoundError(f"Accepted tick has no scorer key: {key}")
+            if tick % 5 == 0:
+                placements.append(tick)
+            inputs = batch(tick_geometry(index, manifest[scene][tick]))
+            image, elapsed[tick] = model.chase_frame(inputs)
+            frames[i] = image
+        assert placements and len(elapsed) == int(accepted.sum())
+        ref.update(rgb=frames, method="DrivingForward-SF low-drone")
+        dst = a.out / "rgb" / path.name
+        torch.save(ref, dst.with_suffix(".tmp"))
+        os.replace(dst.with_suffix(".tmp"), dst)
+        forward, chase = zip(*elapsed.values())
+        timing["drives"][scene] = {"frames": len(elapsed), "placement_ticks": placements,
+                                   "forward_median_s": statistics.median(forward),
+                                   "with_raster_median_s": statistics.median(chase),
+                                   "seconds_by_tick": elapsed}
+        (a.out / "timing.json").write_text(json.dumps(timing, indent=2) + "\n")
+        print(f"RENDER_OK {scene} median_forward_s={statistics.median(forward):.4f} "
+              f"median_with_raster_s={statistics.median(chase):.4f}", flush=True)
+
+
+@torch.inference_mode()
+def panels(a):
+    from diffusers import AutoencoderKL
+
+    vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse", local_files_only=True).cuda().eval()
+    manifest = manifest_rows()
+    out = a.out / "panels"
+    out.mkdir(exist_ok=True)
+    labels = ("Real cameras", "FF-GS low drone", "Game key (TPV)", "A@20k (TPV)")
+    for path in sorted((a.out / "rgb").glob("*_s0.pt")):
+        scene = path.stem.rsplit("_s", 1)[0]
+        run = torch.load(path, map_location="cpu", weights_only=True)
+        lat = torch.load(BASE / path.name, map_location="cpu", weights_only=True)["lat"]
+        ticks = run["ticks"].tolist()
+        accepted = (run["ok"] & ~run["hard"]).tolist()
+        positions = [i for i in range(len(ticks)) if accepted[i]]
+        # Keep the video on the 10 Hz timeline. Hold a panel through rejected ticks.
+        center = min((i for i in positions if ticks[i] % 5 == 0), key=lambda i: abs(i - len(ticks) / 2))
+        first = max(positions[0], center - 15)
+        last = min(len(ticks), first + 30)
+        stills = {center}
+        for i in (first, last - 1):
+            stills.add(min((j for j in positions if ticks[j] % 5 == 0), key=lambda j: abs(j - i)))
+        wanted = sorted(stills | {i for i in range(first, last) if accepted[i]})
+        frames = {}
+        for i in wanted:
+            tick = ticks[i]
+            views = []
+            for filename in manifest[scene][tick]["files"]:
+                with Image.open(a.dataroot / filename) as image:
+                    image.draft("RGB", (456, 256))
+                    views.append(image.convert("RGB"))
+            a20k = vae.decode(lat[i][None].cuda().float() / 0.18215).sample[0].clamp(-1, 1)
+            key = key_image(KEYS, scene, tick)
+            cells = (montage(views, font(13)), rgb_image(run["rgb"][i]), key, rgb_image(u8((a20k + 1) / 2)))
+            frame = sheet(cells, labels, f"{scene} | tick {tick:04d}")
+            frames[i] = frame
+            if i in stills:
+                frame.save(out / f"{scene}_t{tick:04d}.png")
+        last_frame = frames[min(i for i in wanted if i >= first)]
+        with subprocess.Popen(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+             "-s", f"{last_frame.width}x{last_frame.height}", "-r", "10", "-i", "-",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19", str(out / f"{scene}.mp4")],
+            stdin=subprocess.PIPE,
+        ) as video:
+            for i in range(first, last):
+                last_frame = frames.get(i, last_frame)
+                video.stdin.write(last_frame.tobytes())
+            video.stdin.close()
+            if video.wait():
+                raise RuntimeError(f"ffmpeg failed for {scene}")
+        print(f"PANELS_OK {scene} {out}", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repo", type=Path, default=ROOT / "ext/DrivingForward")
+    p.add_argument("--dataroot", type=Path, default=ROOT / "data/nuscenes_full")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--sample-token")
+    p.add_argument("--scene")
+    p.add_argument("--tick", type=int)
+    p.add_argument("--panels", action="store_true")
+    a = p.parse_args()
+    if bool(a.scene) != (a.tick is not None) or (a.scene and a.sample_token):
+        p.error("choose --sample-token or --scene with --tick")
+    if a.panels and (a.scene or a.sample_token):
+        p.error("--panels reads the scored-drive output")
+    a.out.mkdir(parents=True, exist_ok=True)
+    (panels if a.panels else infer)(a)
+
+
+if __name__ == "__main__":
+    main()

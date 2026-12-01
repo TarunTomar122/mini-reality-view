@@ -1,5 +1,10 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 11:11 UTC — aligned VACE on REAL cameras (FF-GS control): car F1 0.233 vs FF-GS 0.210 / A@20k 0.442; it copies the real pixels -> train on real FF-GS controls (Astra (d))
+- Real eval 3763384 (1h05m; 796 accepted frames / 173 placement ticks; seed 0; checkpoint-03000), mean car F1 / recall / road IoU / ghosts: aligned 0.233 / 0.128 / 0.625 / 2.52; FF-GS raw 0.210 / - / 0.631 / 3.65; Difix 0.211; A@20k 0.442 / - / 0.849 / 2.16. Per drive aligned vs A@20k: 0043 0.138 vs 0.271; 0234 0.287 vs 0.421; 0285 0.350 vs 0.241; 0396 0.285 vs 0.454; 0468 0.104 vs 0.822 (0468: 40 of 64 key cars uncovered).
+- Looked at the stills (pulled/vace_aligned/real-eval/panels/scene-0285_t0090.png, scene-0468_t0100.png): covered real pixels pass through almost unchanged (real buildings, real sedan, real barrier); only the hole is filled with game road + the red ego car. Trained on sim controls whose covered pixels already looked like the game, it never learned real -> game conversion: the sim -> real gap.
+- Next (Codex builder): DrivingForward renders at the key camera for all 144 TRAIN drives (real cameras), paired with their game keys, mixed 50/50 with the big sim aligned set, fit 20,000+ updates (mrv-vace-mix-*) with previews / scores every 2,000 on the same 5 real drives. Published on the live page.
+
 ## 2026-12-01 10:40 UTC — aligned-control VACE (3,000 updates) FOLLOWS ITS CONTROL on held-out sim: car F1 0.727 / 0.444 aligned vs 0.000 / 0.000 with swapped controls
 - Sim eval 3763383 (11m08s; checkpoint-03000; seed 0; ticks 22-38; placement ticks 25 / 30 / 35), car F1 / recall / road IoU / ghosts per accepted tick:
   - 0043 (13 accepted): aligned 0.727 / 0.333 / 0.946 / 0.38; wrong-scene control 0.000 / 0.000 / 0.809 / 0.85.

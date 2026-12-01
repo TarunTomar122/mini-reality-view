@@ -77,14 +77,20 @@ def object_layers(frame, threshold=.3):
     depth = DEPTH.copy() + .12
     ids = np.full((H, W), -1, np.int32)
     labels = []
+    by_geometry = {}
     for box, score, label in zip(frame["boxes"], frame["scores"], frame["labels"], strict=True):
         if score < threshold:
             continue
+        # BEVFormer may emit multiple classes from one query with the same geometry.
+        geometry = tuple(box[:7])
+        if geometry not in by_geometry or score > by_geometry[geometry][1]:
+            by_geometry[geometry] = box, score, label
+    for box, _, label in by_geometry.values():
         corners, _, _ = carmap.box_corners_ego(box, frame["lidar2ego_r"], frame["lidar2ego_t"])
         carmap.paint_box(depth, ids, corners, len(labels), crop=0, shade_faces=True)
         labels.append(label)
-    for box, label in (([0, 0, 0, 2.0, 4.7, 0.95, -np.pi / 2], "ego"),
-                       ([0.12, 0, .90, 1.76, 2.45, .60, -np.pi / 2], "ego_cabin")):
+    for box, label in (([-.05, 0, 0, 1.95, 4.8, .47, -np.pi / 2], "ego"),
+                       ([-.2, 0, .43, 1.54, 2.10, .36, -np.pi / 2], "ego_cabin")):
         corners, _, _ = carmap.box_corners_ego(box, [1, 0, 0, 0], [0, 0, 0], conv="carmap")
         carmap.paint_box(depth, ids, corners, len(labels), crop=0, shade_faces=True)
         labels.append(label)

@@ -2638,3 +2638,8 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-01 20:38 UTC — Path 3 M1 implementation and official-val pilot
 - Froze 0560, 0098, 0274, 0925, 0346 using official val and verified exclusion from both 144-drive training lists and the 84 calibration drives. Split proof and timestamp manifests are in `runs/path3_m1/`. Dense key jobs 3764633–3764637 completed.
 - Scene-0560 pilot jobs: sweep boxes 3764641, control 3764642, all-phase hull judge 3764643, panels 3764646. A@20k seed 0 rollout 3764644 and signed scorer 3764645 cover all five drives. Camera-only inference uses the latest exposure at or before each tick and the fixed rig. Synthetic near-plane clipping, geometry, matching and phase-count checks passed.
+
+## 2026-12-01 20:53 UTC — Path 3 pilot passed the 10 Hz phase gate
+- Pilot scene-0560 ran 196 causal sweeps. First-pass hull F1 was 0.227 on keyframes and 0.202 / 0.183 / 0.224 / 0.230 on the intermediate phases. Worst drop 0.044; pooled hull IoU 0.381, near-car recall 0.180. Raw keyframe detector car precision / recall 0.806 / 0.673.
+- Pilot stills revealed coincident multi-class boxes. The rasterizer now picks the highest-confidence label for exact geometry aliases, stabilizes depth ties and lowers the red ego proxy to match the key silhouette more closely. Pilot rerender and rejudge 3764685.
+- Val expansion jobs 3764670–3764681. Baseline resumes from the atomic scene-0098 camera cache on H200 job 3764669 with parallel image reads. Signed scorer 3764645 and pilot panels 3764646 follow the replacement. Run root `runs/path3_m1/`. Initial code commit `6b39197`.

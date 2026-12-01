@@ -90,8 +90,10 @@ def _raster_tri(zbuf, idb, uv, d, tri, k):
     inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
     inverse_z = w0 / d[tri[0]] + w1 / d[tri[1]] + w2 / d[tri[2]]
     zb = zbuf[ya:yb + 1, xa:xb + 1]; ib = idb[ya:yb + 1, xa:xb + 1]
-    win = inside & (inverse_z > 1 / zb)
-    zb[win] = 1 / inverse_z[win]; ib[win] = k
+    depth = np.full_like(zb, np.inf)
+    np.divide(1, inverse_z, out=depth, where=inside)
+    win = depth < zb - 1e-4
+    zb[win] = depth[win]; ib[win] = k
 
 
 def _clip_face(face, near):

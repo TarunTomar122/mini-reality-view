@@ -29,9 +29,13 @@ case "$1" in
   judge)
     "$python" scripts/path3_judge.py --root "$root" --scene "$2"
     ;;
+  evaluate)
+    "$python" scripts/path3_control.py --root "$root" --scene "$2" --boxes "$root/$2-boxes.json"
+    "$python" scripts/path3_judge.py --root "$root" --scene "$2"
+    ;;
   model-a)
     "$python" scripts/temporal_encode.py --manifest "$root/model_a_manifest.json" \
-      --out "$root/a-inputs" --inputs_only
+      --out "$root/a-inputs" --inputs_only --image_workers 4
     "$python" scripts/temporal_rollout.py --ckpt runs/longA/ckpt_20000.pt --method independent \
       --split dev --lists "$root/model_a_lists.json" --enc "$root/a-inputs" \
       --seeds 0 --fp16 --batch 5 --out "$root/a-latents"

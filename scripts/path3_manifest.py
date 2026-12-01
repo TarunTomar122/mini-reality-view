@@ -2,18 +2,12 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import pickle
 
 from mrv.nusc import CAMS
+from path3_metrics import write_json
 from temporal_manifest import scene_rows
-
-
-def write_json(path, value):
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(value, indent=2) + "\n")
-    tmp.replace(path)
 
 
 def main():

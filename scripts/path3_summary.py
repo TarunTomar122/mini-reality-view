@@ -2,14 +2,11 @@
 import argparse
 import json
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median, quantiles
 import subprocess
 
-import numpy as np
-
 from mrv.wan_plan import weights_resolved
-from path3_judge import aggregate, phases, ratios
-from path3_manifest import write_json
+from path3_metrics import aggregate, phases, ratios, write_json
 
 
 def read(path):
@@ -26,9 +23,11 @@ def main(root):
     assert weights_resolved(signed["binding"]["weights"])
     manifest = read(root / "stage1_manifest.json")
     drives = {}
+    all_rows = []
     for scene in scenes:
         stage, baseline = read(root / f"{scene}-judge.json"), signed["drives"][f"{scene}_s0"]
         assert baseline["scorer_sha"] == "764dd3ec95db" and baseline["placement_ticks"]
+        all_rows.extend(stage["ticks"])
         common = aggregate([r for r in stage["ticks"] if r["tick"] in baseline["placement_ticks"]])
         panels = sorted((root / "panels").glob(f"{scene}_t*.png"))
         overlays = sorted((root / "overlays").glob(f"{scene}_t*.png"))
@@ -41,12 +40,12 @@ def main(root):
         assert (video["width"], video["height"], video["avg_frame_rate"]) == (1024, 578, "10/1")
         assert float(video["duration"]) >= 10 and int(video["nb_frames"]) == len(stage["ticks"])
         assert len(list((root / "controls" / scene).glob("t*.png"))) == len(stage["ticks"])
-        age = np.array([-min(r["off_ms"]) for r in manifest[scene]])
+        age = [-min(r["off_ms"]) for r in manifest[scene]]
         drives[scene] = {
             "stage1": stage["phases"], "stage1_at_signed_placement_ticks": common,
             "phase_gate": stage["intermediate_gate"], "box_3d_keyframes": stage["box_3d"],
-            "stage1_camera_oldest_exposure_ms": {"median": float(np.median(age)),
-                                                  "p95": float(np.quantile(age, .95)), "max": float(age.max())},
+            "stage1_camera_oldest_exposure_ms": {"median": median(age),
+                                                  "p95": quantiles(age, n=20, method="inclusive")[18], "max": max(age)},
             "model_a_signed": {k: baseline[k] for k in
                                ("car_f1", "road_iou", "recall", "ghosts", "scorer_sha",
                                 "accepted", "placement_ticks", "ticks")},
@@ -54,7 +53,7 @@ def main(root):
             "overlays": [str(p.relative_to(root)) for p in overlays],
             "video": {"path": str(mp4.relative_to(root)), **video},
         }
-    overall = phases([r for scene in scenes for r in read(root / f"{scene}-judge.json")["ticks"]])
+    overall = phases(all_rows)
     mean_fields = ("f1", "hull_iou", "near_car_recall")
     macro = {phase: {k: mean(v) if (v := [d["stage1"][phase][k] for d in drives.values()
                                           if d["stage1"][phase][k] is not None]) else None

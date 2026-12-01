@@ -12,7 +12,7 @@ import torch
 
 from mrv.carmap import CROP, FACES, GROUPS, OWN, box_corners_ego, gt_frame
 from path3_control import DEPTH, GROUND, H, W, object_layers
-from path3_manifest import write_json
+from path3_metrics import phases, ratios, write_json
 
 SEGMENTER = "facebook/mask2former-swin-large-cityscapes-panoptic"
 BOX_HEIGHT = 8
@@ -96,30 +96,6 @@ def pair_centres(prediction, actual, threshold):
         tp = len(used_pred)
         counts[label] = [tp, len(pr) - tp, len(gt) - tp]
     return counts
-
-
-def ratios(tp, fp, fn):
-    return {
-        "tp": int(tp), "fp": int(fp), "fn": int(fn),
-        "precision": tp / (tp + fp) if tp + fp else None,
-        "recall": tp / (tp + fn) if tp + fn else None,
-        "f1": 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else None,
-    }
-
-
-def aggregate(rows):
-    total = {key: sum(row[key] for row in rows)
-             for key in ("tp", "fp", "fn", "intersection", "union", "near_tp", "near_gt", "matched_iou_sum")}
-    return {**ratios(total["tp"], total["fp"], total["fn"]), "ticks": len(rows),
-            "hull_iou": total["intersection"] / total["union"] if total["union"] else None,
-            "matched_instance_iou": total["matched_iou_sum"] / total["tp"] if total["tp"] else None,
-            "near_car_recall": total["near_tp"] / total["near_gt"] if total["near_gt"] else None,
-            **total}
-
-
-def phases(rows):
-    return {**{str(p): aggregate([r for r in rows if r["tick"] % 5 == p]) for p in range(5)},
-            "all": aggregate(rows), "intermediate": aggregate([r for r in rows if r["tick"] % 5])}
 
 
 def predict_masks(frame, threshold):

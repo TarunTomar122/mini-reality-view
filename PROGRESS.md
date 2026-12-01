@@ -1,5 +1,8 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 12:57 UTC — Codex builder lost its connection; mixed fit re-chained by Slurm dependency
+- The builder died ("Connection failed"), leaving mrv-vace-mix-fit 3763558 user-held with no dependency: its controller would have released it. Set Dependency=afterok on the five running real-render shards (3763542-46) and the sim verify (3763239), then released it, so it starts on its own when both datasets finish.
+
 ## 2026-12-01 12:56 UTC — tick: real FF-GS train renders 7 / 12 shards done, 5 running; sim verify at 95 / 144 scenes; mixed fit queued
 - mrv-ffgs-train-00..06 COMPLETED (52-60 min each); 07-11 running (~45 min in). mrv-vace-aligned-big-verify 3763239 is progressing, not stuck: 95 / 144 scenes verified (log updated 12:56, ~196-201 ticks each). mrv-vace-mix-fit 3763558 held until both finish.
 

@@ -1,5 +1,15 @@
 [
  {
+  "when": "1 Dec, 11:11",
+  "text": "Real-camera test of the new VACE (its input is the 3D splatting render from the real cameras). Car placement 0.23 (out of 1) on 5 real drives: a little better than splatting alone (0.21) with fewer invented cars (2.5 vs 3.7 per frame), but still well below our best model A@20k (0.44). The pictures show why: it copies the real-looking parts of its input almost unchanged and only fills the hole with game road and our red car. In training (simulator) its input already looked like the game, so it never learned to turn real pictures into the game look. Fix starting now: also train it on real splatting renders paired with their game answer drawings, for much longer, with all 144 training drives.",
+  "img": "figs/vace_aligned_real_0285.jpg",
+  "video": "videos/vace_aligned_real_0285.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "1 Dec, 10:40",
   "text": "Proof that the new VACE follows its input (3,000 steps, simulator drives it never trained on). Given the right drive's projected picture it places cars well: car score 0.73 and 0.44 (out of 1) on the two test drives, with the road matching at 0.95 and 0.75. Swap in a different drive's picture and the cars score 0.00 on both: it now draws the other drive's road and its cyclist. Every earlier video model scored about 0. Still missing: the car right next to us that the projected picture only half shows. The real-camera test is running now.",
   "img": "figs/vace_aligned_u3000_0468_right.jpg",

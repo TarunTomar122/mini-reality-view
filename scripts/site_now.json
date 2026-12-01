@@ -1,7 +1,7 @@
 {
  "title": "Currently trying",
- "text": "A video model (Wan VACE) handed the six cameras already projected into the chase view, with a hole where no camera sees. Proven on held-out simulator drives: car score 0.73 / 0.44 with the right input vs 0.00 with a swapped one, so it really places cars from its input. Now running: the real-camera test, where the 3D splatting render from the real cameras is the input, scored against splatting alone (0.21) and our best model A@20k (0.44). In parallel: exporting all 144 training drives (about 3,200 clips) for a much longer run.",
- "img": "figs/vace_aligned_u3000_0468_right.jpg",
+ "text": "Teaching the VACE video model to turn REAL camera input into the game view. On simulator input it already places cars from its input (car score 0.73 / 0.44 vs 0.00 when the input is swapped). On real cameras it scored only 0.23, because it copies the real-looking splatting render instead of converting it. Now: rendering the 3D splatting view for all 144 real training drives and training VACE on those, paired with their game answer drawings, mixed with the simulator data, for 20,000+ steps. Bars: splatting alone 0.21, our best model A@20k 0.44.",
+ "img": "figs/vace_aligned_real_0285.jpg",
  "tags": [
   "video",
   "splat"

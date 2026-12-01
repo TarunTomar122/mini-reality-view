@@ -1,5 +1,11 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 07:42 UTC — Six-view VACE checkpoint 100 scored and checkpoint 500 saved
+- Fit `3762955` saved update 500 and began the next matched dev preview. Updates 101–500 averaged 0.856 s/update excluding checkpoint and preview work. Peak CUDA reserved memory through update 500 was 7.37 GiB.
+- Scoring retry `3762997` finished with signed scorer `764dd3ec95db`. The initial scorer job `3762996` stopped on the original 0468 pilot's missing camera-source field. The fix used the original matched file's scene and method with its verified checkpoint digest.
+- At update 100, metrics are car F1 / tracked-car recall / road IoU / ghosts per accepted tick. 0468 (16 accepted): six-view **0.000 / 0.000 / 0.000 / 0.000**, pilot **0.000 / 0.000 / 0.586 / 0.375**, A@20k **0.923 / 0.938 / 0.883 / 0.250**. 0043 (13 accepted): six-view **0.000 / 0.000 / 0.623 / 0.000**, pilot **0.000 / 0.000 / 0.754 / 1.231**, A@20k **0.545 / 0.000 / 0.927 / 1.000**. All three arms use ticks 22–38, seed 0 and placement ticks 25/30/35.
+- Both update-100 outputs are textured noise in the inspected stills, including 0043 where the scorer assigned road pixels. Stills at ticks 25/30/35 and 17-frame MP4s are in `runs/vace_sixview/eval/step-00100/`.
+
 ## 2026-12-01 07:34 UTC — Six-view VACE saved checkpoint 100
 - Fit `3762955` encoded and cached all 88 training windows and verified both pinned transformer shard digests on saxa. The first GPU update produced a camera-projection weight gradient norm of 0.83325. At update 100 the logged loss was 0.34054 and the projection weight gradient norm was 0.80680.
 - The first 100 updates averaged 1.243 s/update including the first CUDA update. Updates 21–100 averaged 0.905 s/update, excluding caching, checkpoint writes and preview. Peak CUDA reserved memory through update 100 was 6.12 GiB. `runs/vace_sixview/fit/checkpoint-00100.pt` saved atomically and both development previews are rendering.

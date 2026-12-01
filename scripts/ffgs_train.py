@@ -124,8 +124,8 @@ def verify():
         total_ticks += sum(record["counts"].values())
     if windows["frames"] != FRAMES or windows["windows"] != sorted(expected_windows):
         raise ValueError("Real and sim windows differ")
-    result = {**windows,"dataset_sha256": hashlib.sha256("".join(digests).encode()).hexdigest(),
-                        "ticks": total_ticks, "bytes": total_bytes}
+    result = {**windows, "dataset_sha256": hashlib.sha256("".join(digests).encode()).hexdigest(),
+              "ticks": total_ticks, "bytes": total_bytes}
     publish(RUN / "windows.json", result)
     print(f"VERIFIED_REAL {total_ticks} ticks, {total_bytes} bytes, {len(expected_windows)} windows", flush=True)
 

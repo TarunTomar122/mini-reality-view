@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -32,6 +33,21 @@ def sim_inputs(root, scene, ticks):
             controls.append(np.asarray(image))
     rgba = np.stack(controls)
     return rgba[..., :3].copy(), rgba[..., 3] == 255
+
+
+def train_real_inputs(root, scene, ticks):
+    rgb, coverage = [], []
+    for tick in ticks:
+        path = root / "control" / scene / f"t{tick:04d}.npz"
+        with np.load(path, allow_pickle=False) as frame:
+            image, alpha = frame["rgb"], frame["alpha"]
+        if (image.shape != (KH, KW, 3) or image.dtype != np.uint8 or
+                alpha.shape != (KH, KW) or alpha.dtype != np.float32 or
+                not np.isfinite(alpha).all() or alpha.min() < 0 or alpha.max() > 1.00001):
+            raise ValueError(f"Invalid uncropped DrivingForward control: {path}")
+        rgb.append(image)
+        coverage.append(alpha >= ALPHA_THRESHOLD)
+    return np.stack(rgb), np.stack(coverage)
 
 
 @torch.no_grad()
@@ -134,6 +150,15 @@ def self_test():
     assert vae.inputs[1].count_nonzero() == 0
     assert (context[:, :16] == 1).all() and (context[:, 16:32] == 2).all()
     assert (context[:, 32] == 0).all() and (context[:, 33:] == 1).all()
+    with TemporaryDirectory() as scratch:
+        folder = Path(scratch) / "control" / "scene-0000"
+        folder.mkdir(parents=True)
+        alpha = np.zeros((KH, KW), dtype=np.float32)
+        alpha[0, :2] = [0.09999, 0.10]
+        np.savez(folder / "t0000.npz", rgb=rgb[0], alpha=alpha)
+        frame, mask = train_real_inputs(Path(scratch), "scene-0000", [0])
+        assert np.array_equal(frame[0], rgb[0])
+        assert mask.sum() == 1 and mask[0, 0, 1]
     for length in (1, 17, 22, 96, 181):
         assignment = window_assignment(length)
         indices = [index for group in assignment.values() for index in group]
@@ -141,12 +166,29 @@ def self_test():
         assert all(start <= index < start + FRAMES for start, group in assignment.items() for index in group)
 
 
-def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out):
+def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *, stills_only=False):
     out.mkdir(parents=True, exist_ok=True)
     first, last = np.flatnonzero(selected)[[0, -1]]
     placements = [i for i in np.flatnonzero(selected) if ticks[i] % 5 == 0]
     stills = {min(placements, key=lambda i: abs(i - point))
               for point in (first + 15, (first + last) / 2, last - 15)}
+
+    def at(i):
+        tick = ticks[i]
+        paths = [Path("data/nuscenes_full") / name for name in manifest[tick]["files"]]
+        with Image.open(KEYS / scene / f"t{tick:04d}.jpg") as key:
+            frame = panel(camera_grid(paths), rgb[i], coverage[i], key.convert("RGB"), output[i],
+                          ("Real cameras", "FF-GS control · opacity ≥ 0.10", "Game key",
+                           "VACE mixed" if stills_only else "VACE aligned"),
+                          f"{scene} | tick {tick:04d}")
+        if i in stills:
+            frame.save(out / f"{scene}_t{tick:04d}.png")
+        return frame
+
+    if stills_only:
+        for i in sorted(stills):
+            at(i)
+        return
     staged = out / f"{scene}.partial.mp4"
     with subprocess.Popen(
         ["ffmpeg", "-y", "-loglevel", "error", "-f", "image2pipe", "-vcodec", "ppm", "-framerate", "10",
@@ -155,14 +197,7 @@ def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out):
     ) as video:
         for i in range(first, last + 1):
             if selected[i]:
-                tick = ticks[i]
-                paths = [Path("data/nuscenes_full") / name for name in manifest[tick]["files"]]
-                with Image.open(KEYS / scene / f"t{tick:04d}.jpg") as key:
-                    frame = panel(camera_grid(paths), rgb[i], coverage[i], key.convert("RGB"), output[i],
-                                  ("Real cameras", "FF-GS control · opacity ≥ 0.10", "Game key", "VACE aligned"),
-                                  f"{scene} | tick {tick:04d}")
-                if i in stills:
-                    frame.save(out / f"{scene}_t{tick:04d}.png")
+                frame = at(i)
             frame.save(video.stdin, format="PPM")
         video.stdin.close()
         if video.wait():
@@ -179,9 +214,10 @@ def render_real(args, vae, sample, atomic_save, stopped):
     ff_geometry = json.loads((args.ffgs_control / "timing.json").read_text())
     if (ff_geometry["chase"], ff_geometry["crop_top"]) != ("tpv", 0):
         raise ValueError("Expected full TPV DrivingForward control")
+    stills_only = getattr(args, "stills_only", False)
     for scene in DRIVES:
         path = rgb_dir / f"{scene}_s0.pt"
-        if path.exists() and (args.out / "panels" / f"{scene}.mp4").exists() and scene in timing:
+        if path.exists() and scene in timing:
             previous = torch.load(path, map_location="cpu", weights_only=True)
             if previous["checkpoint_sha256"] != args.checkpoint_sha256:
                 raise ValueError(f"{scene}: existing output belongs to another checkpoint")
@@ -211,10 +247,12 @@ def render_real(args, vae, sample, atomic_save, stopped):
             seconds += perf_counter() - started
             windows += 1
             output[indices] = result[np.array(indices) - start]
-        real_panels(scene, ticks, selected, manifest[scene], rgb, coverage, output, args.out / "panels")
+        real_panels(scene, ticks, selected, manifest[scene], rgb, coverage, output, args.out / "panels",
+                    stills_only=stills_only)
         atomic_save(raw | {
             "rgb": torch.from_numpy(output[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
-            "method": "vace-aligned-ffgs", "checkpoint_sha256": args.checkpoint_sha256, "revision": args.revision,
+            "method": "vace-mixed-ffgs" if stills_only else "vace-aligned-ffgs",
+            "checkpoint_sha256": args.checkpoint_sha256, "revision": args.revision,
             "sample_steps": args.sample_steps,
         }, path)
         timing[scene] = {

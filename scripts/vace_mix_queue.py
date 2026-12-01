@@ -67,6 +67,6 @@ if __name__ == "__main__":
     parser.add_argument("stage", choices=("render", "fit"))
     args = parser.parse_args()
     RUN.mkdir(parents=True, exist_ok=True)
-    with (RUN / "queue.lock").open("a") as lock:
+    with (RUN / f"{args.stage}-queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manage(args.stage)

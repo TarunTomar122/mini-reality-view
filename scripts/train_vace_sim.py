@@ -177,6 +177,8 @@ def main():
     conditioning.add_argument("--sixview", action="store_true", help="Condition on six native-resolution sim streams")
     conditioning.add_argument("--aligned-sim", type=Path, help="Sim export with TPV-aligned RGB and coverage")
     parser.add_argument("--aligned-windows", type=Path, help="Verified dense aligned training windows")
+    parser.add_argument("--real-train", type=Path, help="Verified DrivingForward training controls for equal real/sim mixing")
+    parser.add_argument("--init-checkpoint", type=Path, help="Initialize mixed LoRA weights with a fresh optimizer")
     parser.add_argument("--ffgs-control", type=Path, help="Render the five dev drives with full FF-GS TPV controls")
     parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
@@ -232,6 +234,10 @@ def main():
         parser.error("--preview-after-fit is only valid for training")
     if args.aligned_windows and (not args.aligned_sim or args.mode != "train" or args.train_archive):
         parser.error("--aligned-windows requires aligned training with no staged archive")
+    if bool(args.real_train) != bool(args.init_checkpoint):
+        parser.error("Mixed training requires --real-train and --init-checkpoint together")
+    if args.real_train and (not args.aligned_windows or not args.preview_after_fit or not args.preview_steps):
+        parser.error("Mixed training requires verified aligned windows and scheduled previews")
     signal.signal(signal.SIGUSR1, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     args.dev_data = args.data
@@ -279,7 +285,7 @@ def blank_context(size, text):
     return text.new_zeros(1, 96, (FRAMES + 3) // 4, height // 8, width // 8)
 
 
-def encode_training(args, windows, identity, vae, dtype, device):
+def encode_training(args, windows, identity, vae, dtype, device, sim_targets=None):
     if not (args.sixview or args.aligned_sim):
         zero = zero_latent(vae, device, args.size)
         cached = []
@@ -293,12 +299,14 @@ def encode_training(args, windows, identity, vae, dtype, device):
 
     cache_id = hashlib.sha256(json.dumps([identity, str(dtype)], sort_keys=True).encode()).hexdigest()
     cache = args.out / "cache" / cache_id
+    if args.real_train:
+        cache /= "sim" if sim_targets is None else "real"
     cache.mkdir(parents=True, exist_ok=True)
     nusc = None
     cached = []
     encoded = 0
     if args.aligned_sim:
-        from vace_aligned import encode_context, sim_inputs
+        from vace_aligned import encode_context, sim_inputs, train_real_inputs
     condition_shape = (1, 96, 5, 36, 64) if args.aligned_sim else (13_440, 80)
     for index, (scene, first) in enumerate(windows, 1):
         if STOP:
@@ -309,17 +317,22 @@ def encode_training(args, windows, identity, vae, dtype, device):
         else:
             if nusc is None and args.sixview:
                 nusc = load_nusc()
-            keys = load_keys(args.data, scene, first, args.size)
-            target = wan_encode(vae, as_video(keys, device)).cpu().to(dtype)
+            if sim_targets is None:
+                keys = load_keys(args.data, scene, first, args.size)
+                target = wan_encode(vae, as_video(keys, device)).cpu().to(dtype)
+            else:
+                target = sim_targets[index - 1][0]
             ticks = range(first, first + FRAMES)
-            if args.aligned_sim:
+            if sim_targets is not None:
+                condition = encode_context(vae, *train_real_inputs(args.real_train, scene, ticks)).cpu().to(dtype)
+            elif args.aligned_sim:
                 condition = encode_context(vae, *sim_inputs(args.aligned_sim / "train", scene, ticks)).cpu().to(dtype)
             else:
                 condition = encode_sim_tokens(vae, args.data, nusc, scene, ticks).to(dtype)
             pair = (target, condition)
             atomic_save(pair, path)
             encoded += 1
-            if encoded == 1 or index % 10 == 0:
+            if encoded == 1 or index % (100 if args.real_train else 10) == 0:
                 print(f"Camera/target cache {index}/{len(windows)}", flush=True)
         if pair[0].shape != (1, 16, 5, 36, 64) or pair[1].shape != condition_shape:
             raise ValueError(f"Invalid camera/target cache: {path}")
@@ -474,11 +487,18 @@ def run(args):
         from vace_aligned import FORMAT
         identity["conditioning"] = FORMAT
     checkpoint = None
+    init = None
     args.checkpoint_sha256 = None
     if args.checkpoint:
         with io.BytesIO(args.checkpoint.read_bytes()) as payload:
             args.checkpoint_sha256 = hashlib.sha256(payload.getbuffer()).hexdigest()
             checkpoint = torch.load(payload, map_location="cpu", weights_only=True)
+    if args.init_checkpoint:
+        payload = args.init_checkpoint.read_bytes()
+        identity["init_sha256"] = hashlib.sha256(payload).hexdigest()
+        if checkpoint is None:
+            init = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+        del payload
     transformer_files = cached_transformer_files(args.revision) if args.stage_transformer or args.verify_transformer else None
     print(f"Loading Wan VAE for {args.mode}", flush=True)
     vae = load_codec(device, dtype)
@@ -499,6 +519,11 @@ def run(args):
             if set(dict(windows)) & set().union(*(partitions[key] for key in ("dev", "decision", "final"))):
                 raise ValueError("Held-out scenes in the dense train export")
             window_identity = (windows, export["dataset_sha256"])
+            if args.real_train:
+                real_export = json.loads((args.real_train / "windows.json").read_text())
+                if real_export["frames"] != FRAMES or real_export["windows"] != export["windows"]:
+                    raise ValueError("Real controls must pair with the exact dense sim training windows")
+                identity["real_windows_sha256"] = real_export["dataset_sha256"]
         elif args.aligned_sim:
             baseline = json.loads(Path("runs/vace_sixview/fit/windows.json").read_text())["windows"]
             if baseline != [list(window) for window in windows] or len(windows) != 88:
@@ -511,10 +536,16 @@ def run(args):
             raise ValueError("Checkpoint data or model identity changed")
         (args.out / "windows.json").write_text(json.dumps({"identity": identity, "windows": windows}, indent=2))
         cached = encode_training(args, windows, identity, vae, dtype, device)
+        real_cached = None
+        if args.real_train and not STOP:
+            real_cached = encode_training(args, windows, identity, vae, dtype, device, sim_targets=cached)
+            if not STOP and len(real_cached) != len(cached):
+                raise ValueError("Expected one real control window per sim window")
         if STOP:
             return
         print(f"Encoded {len(cached)} synchronized training windows", flush=True)
-        del vae
+        if not args.real_train:
+            del vae
         torch.cuda.empty_cache()
 
     torch.manual_seed(args.seed)
@@ -530,16 +561,19 @@ def run(args):
     if args.mode == "train":
         for p in parameters.values():
             p.data = p.data.float()
-    if checkpoint:
-        expected = checkpoint["identity"]
+    if checkpoint or init:
+        source = checkpoint if checkpoint else init
+        expected = source["identity"]
         if any(expected.get(key) != identity.get(key) for key in ("revision", "base", "size", "frames", "conditioning")):
             raise ValueError("Checkpoint model identity changed")
-        weights = checkpoint["lora"] | checkpoint.get("camera_projection", {})
+        weights = source["lora"] | source.get("camera_projection", {})
         if set(weights) != set(parameters):
             raise ValueError("Checkpoint trainable parameters differ")
         with torch.no_grad():
             for name, p in parameters.items():
                 p.copy_(weights[name])
+        del source, weights
+        init = None
     if model.config.vace_in_channels != 96:
         raise ValueError("Unexpected VACE context channel count")
     # Keep text constant so the camera video's contribution is measurable.
@@ -570,22 +604,30 @@ def run(args):
     complete = saved = start_step
     blank = blank_context(size, text) if projection is not None else None
     update_seconds = 0.0
+    if args.real_train and start_step in args.preview_steps:
+        mix_preview(args, start_step, model, vae, text, partitions["dev"])
+        model.train()
     torch.cuda.reset_peak_memory_stats()
     for step in range(start_step + 1, args.steps + 1):
         if STOP:
             break
         started = perf_counter()
-        x0, condition = (tensor.to(device) for tensor in rng.choice(cached))
-        context = blank if projection is not None else condition
-        conditioned_text = projection(text, condition) if projection is not None else text
-        sigma = sigma_shift(torch.rand(1, device=device, generator=generator), 3.0)
-        noise = torch.randn(x0.shape, device=device, generator=generator)
-        latent = torch.lerp(x0.float(), noise, sigma.view(1, 1, 1, 1, 1))
         optimizer.zero_grad(set_to_none=True)
-        with attention_context(args.sixview):
-            prediction = predict(model, latent, sigma * 1000, context, conditioned_text)
-            loss = F.mse_loss(prediction, noise - x0.float())
-            loss.backward()
+        domains = (cached, real_cached) if args.real_train else (cached,)
+        loss = torch.zeros((), device=device)
+        for domain in domains:
+            x0, condition = (tensor.to(device) for tensor in rng.choice(domain))
+            context = blank if projection is not None else condition
+            conditioned_text = projection(text, condition) if projection is not None else text
+            sigma = sigma_shift(torch.rand(1, device=device, generator=generator), 3.0)
+            noise = torch.randn(x0.shape, device=device, generator=generator)
+            latent = torch.lerp(x0.float(), noise, sigma.view(1, 1, 1, 1, 1))
+            with attention_context(args.sixview):
+                prediction = predict(model, latent, sigma * 1000, context, conditioned_text)
+                example_loss = F.mse_loss(prediction, noise - x0.float()) / len(domains)
+                example_loss.backward()
+            loss += example_loss.detach()
+            del prediction, example_loss, conditioned_text
         norm = torch.nn.utils.clip_grad_norm_(parameters.values(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         if projection is not None or args.aligned_sim:
@@ -607,18 +649,62 @@ def run(args):
             save_checkpoint(args.out / f"checkpoint-{step:05d}.pt", parameters, optimizer, step, identity, rng, generator)
             print(f"saved checkpoint {step}", flush=True)
             saved = step
-        if args.preview_after_fit and not STOP and step in args.preview_steps and step != args.steps:
+        if args.real_train and not STOP and step in args.preview_steps:
             optimizer.zero_grad(set_to_none=True)
-            del prediction, loss, conditioned_text
+            mix_preview(args, step, model, vae, text, partitions["dev"])
+            model.train()
+        elif args.preview_after_fit and not STOP and step in args.preview_steps and step != args.steps:
+            optimizer.zero_grad(set_to_none=True)
             preview_fit(args, step, model, text, partitions["dev"], projection)
             model.train()
     if complete != saved:
         save_checkpoint(args.out / f"checkpoint-{complete:05d}.pt", parameters, optimizer, complete, identity, rng, generator)
         print(f"saved checkpoint {complete}", flush=True)
-    if args.preview_after_fit and not STOP and complete == args.steps:
+    if args.preview_after_fit and not args.real_train and not STOP and complete == args.steps:
         optimizer.zero_grad(set_to_none=True)
         del optimizer, checkpoint
         preview_fit(args, complete, model, text, partitions["dev"], projection)
+
+
+def mix_preview(args, step, model, vae, text, dev):
+    from vace_aligned_score import matched, read, real_summary, sim_summary
+
+    checkpoint = args.out / f"checkpoint-{step:05d}.pt"
+    with checkpoint.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    root = args.preview_after_fit / f"step-{step:05d}"
+    ffgs = Path("runs/vace_aligned/ffgs")
+    baseline_dir = Path("runs/vace_aligned/real-eval")
+    for arm, override in (("real", {"ffgs_control": ffgs, "stills_only": True}),
+                          ("sim", {"aligned_swap": True})):
+        if STOP:
+            return
+        out = root / arm
+        summary = out / "summary.json"
+        if summary.is_file():
+            if read(summary)["checkpoint_sha256"] != digest:
+                raise ValueError(f"{summary}: different evaluation checkpoint")
+            continue
+        settings = argparse.Namespace(**(vars(args) | dict(out=out, checkpoint_sha256=digest) | override))
+        render_aligned(settings, model, vae, text, dev)
+        if STOP:
+            return
+        torch.cuda.empty_cache()
+        if arm == "real":
+            result = real_summary(out, ffgs)
+            matched(read(out / "score.json"), read(baseline_dir / "score.json"))
+            baseline = read(baseline_dir / "summary.json")
+            for row, reference in [(result["mean"], baseline["mean"])] + [
+                (row, baseline["drives"][name]) for name, row in result["drives"].items()
+            ]:
+                row["mixed"] = row.pop("aligned")
+                row["aligned_sim"] = reference["aligned"]
+        else:
+            result = sim_summary(out)
+        staged = summary.with_suffix(".partial")
+        staged.write_text(json.dumps(result | {"checkpoint_sha256": digest}, indent=2) + "\n")
+        staged.replace(summary)
+        print(f"MIX_PREVIEW {step} {arm} {result.get('mean', result)}", flush=True)
 
 
 def preview_fit(args, step, model, text, dev, projection):

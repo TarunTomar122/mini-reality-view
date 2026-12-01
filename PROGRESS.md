@@ -2607,3 +2607,4 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - Next: stage 1 look (runs/stage1), stage 2 targets on mini (data/targets_lidar), stage 3 encode (GPU), stage 4 train (test scenes scene-0553, scene-1077), stage 5 --prev.
 
 - **01 Dec 14:31 UTC** Sim data check sped up: the single-core rerun (3763813) was on track for ~5 h, so a parallel version (`scripts/vace_aligned_verify_parallel.py`, 8 cores, same checks, same output files) runs as 3763882, at 19/144 drives after 2.5 min. Mixed fit 3763558 now starts when EITHER check finishes OK.
+- **01 Dec 15:01 UTC** Parallel check 3763882 PASSED: 144 drives, 28,329 frames, 3,208 training windows (single-core 3763813 cancelled as redundant). Mixed fit 3763558 then sat in the queue: all four 71 GB H200 slices were taken by another user. Moved it to a 48 GB RTX A6000 (landonia11), where it started; watching for memory trouble.

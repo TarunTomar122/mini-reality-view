@@ -1,5 +1,13 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 09:28 UTC — Aligned evaluations retried with disk staging
+- Sim `3763172` and real `3763173` exited before inference when the second staged transformer shard was missing from their respective `/dev/shm` directories immediately after copying. The fit checkpoint is complete.
+- Retried sim as `3763318` and real as `3763319` using node-local disk for staging with the same pinned shard verification, checkpoint, and scoring inputs.
+
+## 2026-12-01 09:24 UTC — TPV-aligned VACE fit completed 3,000 updates
+- Teaching H200 3g job `3763171` finished in 26m 10s with all 30 checkpoints and both final sim previews. Mean optimizer time was 0.375 s/update, peak CUDA reserved was 7.12 GiB, final logged loss was 0.02733. Final checkpoint `runs/vace_aligned/fit/checkpoint-03000.pt` has SHA-256 `42eb4d1cab2aac387a417774fbe798fde7ac8bf8c4feddb422af73f3d353f117`.
+- Sim aligned versus swapped controls (`3763172`) and real DrivingForward transfer (`3763173`) are running on the final checkpoint.
+
 ## 2026-12-01 09:22 UTC — Aligned VACE dense training export queued
 - Frozen S1 split: 144 train, 6 dev, 30 decision, and 24 final. All 144 train scenes are present in `data/scn_8k`. The export plans 28,329 stride-1 ticks with six RGB-D cameras, TPV RGB and coverage, and the game key.
 - Teaching RTX 2080 Ti shards `3763227`–`3763238` each plan 2,357–2,362 ticks. Verification is `3763239`. The account had 16 jobs before submission. The controller releases held shards as slots open and retries unfinished shards on landonia25.

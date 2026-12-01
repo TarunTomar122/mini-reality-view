@@ -29,5 +29,6 @@ case "$arm" in
 esac
 .venv/bin/python -u scripts/train_vace_sim.py render --aligned-sim "$run/sim" --first 22 --seed 0 \
     --revision ec4d2cb062b548996b179d493fdd05340de702a1 --stage-transformer \
+    --transformer-scratch "${SLURM_TMPDIR:-/tmp}" \
     --checkpoint "$run/fit/checkpoint-03000.pt" --out "$out" "${render_args[@]}"
 exec .venv/bin/python -u scripts/vace_aligned_score.py "$out" "${score_args[@]}"

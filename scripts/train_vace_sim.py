@@ -182,7 +182,9 @@ def main():
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--stage-transformer", action="store_true",
-                        help="Copy and verify the pinned transformer on compute-node tmpfs before loading")
+                        help="Copy and verify the pinned transformer on the compute node before loading")
+    parser.add_argument("--transformer-scratch", type=Path, default=Path("/dev/shm"),
+                        help="Node-local directory for verified transformer staging")
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--preview-after-fit", type=Path, help="Render a native-game dev preview in the fit job")
     parser.add_argument("--save_every", type=int, default=100)
@@ -340,15 +342,15 @@ def cached_transformer_files(revision):
     return files
 
 
-def load_transformer(revision, dtype, files=None):
+def load_transformer(revision, dtype, files=None, scratch=Path("/dev/shm")):
     if files is None:
         return WanVACETransformer3DModel.from_pretrained(
             VACE, subfolder="transformer", revision=revision, torch_dtype=dtype, local_files_only=True
         )
-    with TemporaryDirectory(prefix="mrv-vace-transformer-", dir="/dev/shm") as temporary:
+    with TemporaryDirectory(prefix="mrv-vace-transformer-", dir=scratch) as temporary:
         target = Path(temporary)
         if sum(path.stat().st_size for path in files) > shutil.disk_usage(target).free:
-            raise RuntimeError("Insufficient compute-node tmpfs for the VACE transformer")
+            raise RuntimeError(f"Insufficient space in {scratch} for the VACE transformer")
         for path in files:
             print(f"Staging transformer file {path.name} ({path.stat().st_size:,} bytes)", flush=True)
             local = target / path.name
@@ -506,7 +508,7 @@ def run(args):
         torch.cuda.empty_cache()
 
     torch.manual_seed(args.seed)
-    model = load_transformer(args.revision, dtype, transformer_files).to(device)
+    model = load_transformer(args.revision, dtype, transformer_files, args.transformer_scratch).to(device)
     model.requires_grad_(False)
     model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=TARGET_MODULES))
     parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}

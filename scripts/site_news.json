@@ -1,5 +1,10 @@
 [
  {
+  "when": "1 Dec, 08:30",
+  "text": "VACE trained for 3,000 steps on the six cameras at full quality (no more thumbnails). It now draws a clean red car, the road and the countryside, and scatters a few objects roughly left and right, but it still does not put cars where the cameras see them (car score 0 on both test drives). Learning where things are in 3D from six separate camera images, with only 8 training drives, looks too hard for it. Next: feed it a picture that is already in the chase view's geometry (the splatting render) instead.",
+  "img": "figs/vace_sixview_u3000_0043.jpg"
+ },
+ {
   "when": "1 Dec, 07:48",
   "text": "Tried live 3D Gaussian splatting (DrivingForward, a published model that builds a 3D scene from the six cameras in about 0.25 s). Where the cameras saw, it puts things exactly right: the parked sedan and the worker are in the right places, and on one drive it beat our best model at placing cars (0.33 vs 0.24). But it leaves a big empty hole around and behind our car, where no camera looks, so overall it scores lower (car score 0.21 vs 0.44). Next: fill that hole with a learned model.",
   "img": "figs/ffgs_0285_t0095.jpg"

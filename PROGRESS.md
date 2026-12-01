@@ -2666,3 +2666,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-01 22:02 UTC — Stage 2 audit fixes deployed
 - First full-H200 allocation stops at 2,000. Continuation to 8,000 requires the five signed drives and swap to clear the 2,000-step gate. The dispatcher records checkpoint/control hashes, publishes scores after binding checks, and verifies PNG and latent series before reuse.
 - Velocity-aware association retains fast cars across ticks. A single draw per track now meets each observation's distance-bin threshold, with dropped/eligible counts logged beside recall and precision. The scene-0346 waiver is bounded to the approved measured result. Preparation job 3764814 verified 144 drives and 3,208 frozen windows. The audited dispatcher uses fresh sealed artifact paths.
+
+## 2026-12-01 22:26 UTC — Reactive proof and sealed validation
+- A6000 job 3764919 encoded real scene-0005 controls starting at ticks 5 and 22. Shape [1,96,5,36,64]. Reactive max absolute difference 5.109375, with channels 0:16 and 32:96 byte-identical. Latent caching is unlocked.
+- All five sealed validation renders scored. Worst pooled phase drop 0.0280117 and the bounded scene-0346 exception matched the independently reproduced result. The full pretrained adapter gradient, optimizer update and memory proofs remain due on the first 20 fit updates.

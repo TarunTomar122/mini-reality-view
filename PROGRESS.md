@@ -1,5 +1,222 @@
 # Mini Reality View: progress (newest at top)
 
+## 2026-12-01 06:10 UTC — cross-score retried off a broken GPU node; six full-quality camera input path started
+- Cross-score 3762875 (2080 Ti) failed on damnii10 with "CUDA unknown error" at torch.cuda.get_device_name after writing the four cross-score input files (shared accepted ticks 22, 25, 27, 30-38). Resubmitted only the scoring step as mrv-vace1130-cross-score2 3762894 with --exclude=damnii10,damnii11 (14 account jobs before submit).
+- Started the owner's requirement (six views at full quality, each its own stream): Codex gpt-6.2-sol (high) builder designs the VACE input (council/vace-sixview-input.md) and builds a ONE-CLIP input check with no training: scene-0468 ticks 22-38, six 448x252 sim views, sizes entering the VAE recorded, VAE round-trip stills at ticks 25 / 30 / 35 for all six cameras, per-view PSNR. Training only after the stills show near cars, pedestrians and crosswalks intact.
+
+## 2026-12-01 05:50 UTC — corrected the six-camera input requirement
+- The owner clarified that the six views must reach the model at high quality. The pilot's 170 × 96 per-view mosaic was my implementation choice and did not meet that requirement. The pilot evidence applies to those reduced inputs.
+- Updated the plan to preserve six individually identified camera streams at their original resolution and verify detail at the encoder boundary before fitting. The existing single-grid VACE input path cannot satisfy this by increasing the chase output size alone. The new input path is pending.
+
+## 2026-12-01 05:41 UTC — camera swap changes road and layout, with traffic errors remaining
+- Corrected staged swap 3762847 completed in 13m23s. It verified both shard digests and loaded the staged shards in about a second. Both seed-0 outputs record checkpoint 500, the pinned revision, BF16 and the intended camera scene.
+- At tick 30 the 0043 cameras straighten the road and move the barrier line to the left, as in the donor game key. VACE still misses the visible people and invents or misplaces cars, including at the right shoulder. The 0468 arm still misses the nearby silver cars and crosswalk. The swap changes mean RGB by 16.0075/255 across 16 accepted ticks. The matched rerender differs from the first pilot by 0.3547/255 across all 17 ticks. These are descriptive pixel changes.
+- Saved a checked, four-panel same-tick comparison and 17-frame video privately. The first CPU comparison attempt timed out importing PyTorch on the login path, so the visual uses the original saved RGB frames and game keys.
+- Submitted 2080 Ti scorer 3762875 at 12 existing account jobs. It scores both existing renders against both game references in one pass, restricted to the common accepted ticks. No additional fitting or domain-arm rendering.
+
+## 2026-12-01 05:09 UTC — submitted the corrected staged swap
+- Found 12 account jobs and no active VACE duplicate. Confirmed the prior staged run failed with no swap render. Submitted 3762847 to Teaching for one H200 1g slice. Slurm reported Pending (Priority).
+- Job 3762847 uses the offline component-only lookup, node-local staging and shard digest checks, then renders the same checkpoint and seed on both camera inputs. Its private output is `runs/vace_nov30/swap-game-500-staged-retry`. The earlier attempts and checkpoint remain available.
+
+## 2026-12-01 04:39 UTC — measured the pilot's training-frame coverage
+- Both checks found 16 account jobs and no active VACE job. The corrected staged swap remains ready.
+- The 88 training windows contain 1,496 frame occurrences but only 776 distinct scene/tick pairs, with 97 per training scene. The seed-0 schedule reproduces 87 of the 88 windows in 500 draws. This quantifies how much footage the failed fit actually saw. It does not determine whether the current checkpoint uses the camera inputs.
+
+## 2026-12-01 04:09 UTC — verified both cached shard headers before the retry
+- The guarded retry check found 16 account jobs and no active VACE job. The corrected swap remains unsubmitted.
+- Read the header and final 4 KiB of each pinned safetensors shard on the cluster. Both recorded data lengths match the file sizes and all 1,264 tensor names match the pinned weight index. Full shard hashes and GPU loading still require the compute-node retry.
+
+## 2026-12-01 03:40 UTC — fixed the cache lookup that stopped the staged swap
+- Swap 3762648 failed after 42m42s. Its VAE loaded, then the offline Hub snapshot lookup rejected the partial repository because 21 files outside the needed transformer component were absent. It never copied a shard or wrote a render.
+- Deployed a resolver for the pinned transformer index and exactly the config and shard files it lists. The check runs before VAE loading. Executed it against the actual offline cluster cache and verified all four names and sizes. Compute-node copy and rendering remain unverified.
+- The account had 17 jobs. Keep 3762648's log and path intact. The corrected retry uses `runs/vace_nov30/swap-game-500-staged-retry` and a separate job marker once capacity permits.
+
+## 2026-12-01 03:09 UTC — reviewed the first clip's traffic motion while the swap starts
+- Swap retry 3762648 is running on saxa. After about 29 minutes it had no staged-shard log or render. The batch step reported 23 seconds of CPU and about 168 MB read, so startup had yet to show useful GPU progress.
+- Reviewed scene 0468 from ticks 22 to 38. The silver car crossing in the game reference moves forward through the intersection. VACE keeps a dark vehicle near the same spot and misses the silver car trajectory and crosswalk throughout the inspected clip. Median adjacent-frame RGB change over the 14 contiguous accepted pairs was 2.526/255 in VACE and 1.532/255 in the game. The higher pixel change is not evidence of matched motion. The signed comparison had 0/25 matched car-track transitions.
+
+## 2026-12-01 02:38 UTC — submitted the staged camera-swap retry
+- Found 15 account jobs and no VACE duplicate. Submitted job 3762648 to Teaching for one H200 1g slice, bringing the checked count to 16. Slurm reported Pending (Priority).
+- The retry stages and verifies the pinned model shards before rendering ticks 22–38 from scene 0468 and donor scene 0043 with checkpoint 500 and seed 0. Outputs go to `runs/vace_nov30/swap-game-500-staged`. No new renders are available yet.
+
+## 2026-12-01 02:09 UTC — checked the dense export against the scored game references
+- Both Slurm checks found 16 account jobs and no active VACE job. The staged retry remains ready and unsubmitted.
+- Compared all 34 cropped chase frames in ticks 22–38 against their scored references, using the pipeline resizes and crop. The maximum per-frame mean absolute RGB difference was 0.092/255 for scene 0468 and 0.264/255 for donor scene 0043. Scene 0468 placement ticks 25, 30 and 35 differed by 0.088, 0.077 and 0.077 on the 255-point scale. The scoring target difference is too small to plausibly explain the placement failure seen in the pilot.
+
+## 2026-12-01 01:39 UTC — verified the checkpoint and both scorer inputs
+- Both checks found 16 account jobs and no active VACE jobs. The staged swap remains ready and unsubmitted.
+- Rehashed checkpoint 500 and matched it to the scored native preview. Matched the input bytes for both completed score files to their recorded digests. Verified that the 88 recorded windows across eight training scenes match the checkpoint's training-window digest and exclude every development, decision and final scene. No new renders or scores this tick.
+
+## 2026-12-01 01:09 UTC — prepared the four-panel swap comparison
+- Both checks found 16 account jobs and no active VACE job. The node-local swap retry is ready and still needs an open slot.
+- Deployed support in the existing matched comparator for the two swap renders next to their respective game references. It rejects a same-scene donor and uses the existing checkpoint, sampling and accepted-tick checks. A synthetic fixture passed for both the swap layout and the three-input layout. All 17 signed reference frames exist for each development scene and ffmpeg is available on the cluster. No new VACE outputs yet.
+
+## 2026-12-01 00:39 UTC — verified both game inputs for the pending swap
+- Guarded retry check found 18 account jobs and no active VACE job. The staged retry remains unsubmitted under the 16-job cap.
+- Verified all 102 camera image pairs for ticks 22–38 are readable and differ between dev scenes 0468 and 0043. At tick 30 the matched game reference shows a crosswalk and two silver cars to the left. The donor game view shows left-side barriers, a car ahead, and people on the right. These are visible checks for whether the same-seed result follows the camera change.
+- Checked the installed VACE pipeline against our mask and latent packing. The full edit mask keeps the camera data in the reactive channels, and the pinned scheduler uses the training flow shift of 3. These two checks do not explain the failed placement. The swap still needs to run.
+
+## 2026-12-01 00:09 UTC — prepared a node-local retry for the camera swap
+- Swap 3762357 on saxa reached the checkpoint loader and timed out at 0 of 2 transformer shards after 45m06s. It wrote neither render. The 500-update checkpoint and both completed pilot score files remain available.
+- Deployed `--stage-transformer` for the retry. It copies the two pinned shards and their config/index to compute-node tmpfs, logs each copy, bounds each copy to 12 minutes, and verifies the shard SHA-256 values against the cached blob names before loading. The two shards total 7.15 GB. A synthetic check passed for local loading, cleanup and digest rejection. The GPU path is untested.
+- A guarded retry check found 17 account jobs. The staged retry can use the same checkpoint and swap under the cap when the count drops below 16. No new GPU job was submitted.
+
+## 2026-11-30 23:39 UTC — matched scores confirm the native-game gate failed
+- Both scene 0468 seed-0 metric files were fully bound before Slurm marked scorer 3762169 TIMEOUT. Verified matching scorer, model weights, decoder, device, 16 accepted ticks and placement ticks 25, 30 and 35. A rerun would duplicate the completed measurement.
+- VACE 500 vs frozen A@20k: car placement F1 0.000 vs 0.923, car recall 0.000 vs 0.938, road IoU 0.586 vs 0.883, unmatched cars 0.375 vs 0.250 per accepted frame, and matched car-track transitions 0/25 vs 25/25. This is one held-out clip and the scorer does not measure pedestrians. The baseline is a matched-frame reference.
+- Swap job 3762357 was running on saxa with no output after about 29 minutes. Slurm reported 14 seconds of batch CPU time and about 99 MB read, so it had not shown evidence of useful GPU progress. The shared account had 18 jobs. Before expanding the fit or the style conversion, verify both swap payloads use the same checkpoint, ticks, seed, and precision. Compare their traffic placements and road layouts with the original native preview.
+
+## 2026-11-30 23:10 UTC — the first VACE checkpoint misses held-out traffic and road
+- Fit 3762002 completed in 1h27m08s, saved the 500-update checkpoint and rendered 17 frames of held-out scene 0468 from the six game cameras. The previews at ticks 25, 30 and 35 retain the red ego car but omit the near-left silver car and the silver car crossing ahead. The crosswalk and right-side barriers vanish, and a dark vehicle stays near the same spot across the inspected frames. The native-game visual gate fails on this pilot.
+- Scorer 3762169 verified the same 16 accepted ticks and placement ticks 25, 30 and 35 for the VACE preview and frozen A@20k. Scoring is still running. These three ticks are insufficient to judge pedestrian recall or continuity.
+- Submitted 3762357 as a one-window diagnostic on an H200 1g slice. It renders the same checkpoint and noise with scene 0468 cameras and with scene 0043 cameras while keeping the 0468 reference and seed fixed. The code routing check passed for both dev inputs and rejected donors outside dev. Slurm reported Pending (Priority) at 11 existing jobs before submission.
+
+## 2026-11-30 22:40 UTC — VACE fit reached update 260 and the anchored conversion fell short
+- Fit 3762002 encoded all 88 training windows, saved checkpoint 200, and logged update 260. The native-game preview runs after checkpoint 500. No placement result yet.
+- Anchored conversion 3762042 completed in 13m43s. It took 24.91 s to convert the six 512×288 views at tick 30 on a 2080 Ti. The SUV survives in both visible views, the crosswalk is better preserved, and the added object in the first conversion's crosswalk is gone. Distorted structures and repeating textures still fail the MetaDrive appearance check. Keep this version to one tick.
+- Queued 2080 Ti job 3762169 behind successful completion of the fit. It compares the native-game VACE preview with frozen A@20k on the same scene 0468 ticks and acceptance flags. This 17-frame seed-0 pilot has three eligible placement ticks and no role in the sealed decision.
+
+## 2026-11-30 22:08 UTC — fit reached clip preparation and anchored style retry submitted
+- Fit 3762002 is running on saxa. It staged the training archive and wrote its training-window manifest at 22:06, confirming it moved past the long startup and initial codec load. There is no encoded-window completion line, training update or checkpoint yet.
+- Submitted the scene-0468 anchored style retry as 3762042 on Teaching after verifying the account had 15 jobs and the fixed training reference and segmenter cache were present. Slurm confirmed `PENDING (Priority)`. No second conversion result yet.
+
+## 2026-11-30 21:38 UTC — first VACE fit submitted
+- The shared account dropped to 15 jobs and an H200 1g allocation was available. Submitted `mrv-vace1130-fit` job 3762002 on Teaching with the pinned VACE weights, staged train-only archive, 500 updates, periodic checkpoints, and a native-game scene-0468 preview after the final save. Slurm confirmed `PENDING (Priority)`.
+- This submission fills the sixteenth account slot. The anchored style retry waits for the next slot. No new preview or scores yet.
+
+## 2026-11-30 21:00 UTC — fit can produce its first dev preview in the same job
+- Added and deployed the post-fit native-game preview. It saves the numbered checkpoint first, binds the preview to that checkpoint's SHA-256, reuses the loaded VACE model and writes score-ready scene-0468 RGB. This avoids a separate H200 submission and model reload.
+- The shared account was at 18 on the first check and 17 on the 21:00 check. The guarded fit and anchored style submits therefore did not run. No new training or quality scores yet.
+- Rechecked at 21:04 and 21:07. Both checks returned 17 jobs. The watcher is enabled, with the next tick at 21:37 UTC.
+- At 21:08 Slurm still returned 17 account jobs and no VACE fit or anchored style job. The scheduled watcher already has a turn queued behind this foreground run. Both launchers are staged and need one open account slot each. Start the fit first.
+- The 21:09 watcher acquired the submission lock and independently confirmed 17 account jobs. No VACE job was present. At least two existing jobs must leave the account before the first submission fits the cap.
+
+## 2026-11-30 20:53 UTC — staged training data and verified the first matched windows
+- Packed only the eight train scenes into a 178,472,960-byte archive and checked all 5,880 JPEG entries. The fit now stages these images on its compute node, avoiding a shared-storage read for every image in each overlapping window. The two dev scenes remain separate.
+- Verified scene 0468 has 16 of 17 accepted ticks and scene 0043 has 13 of 17 within ticks 22–38. Both have new chase keys throughout. Both frozen Model A seeds select the identical placement ticks 25, 30 and 35 on both scenes. This verifies placement eligibility for the first comparison only.
+- Deployed one-load matched rendering for all three input variants and both seeds to avoid repeatedly reading the same VACE weights. The guarded Slurm checks still saw 18 account jobs, so VACE and the anchored retry are awaiting available account slots.
+
+## 2026-11-30 20:41 UTC — first learned conversion rejected on scene geometry
+- Job 3761339 produced all six converted tick-30 frames at 512×288 in 45.5 s including per-view processing on a 2080 Ti. I inspected both the full rig and the enlarged front-left/front comparison. The SUV remained visible, but the front output added an object in the crosswalk, the near car had corrupted textures, and rear-right broke into repeated patterns. The material changes still do not match native MetaDrive. Do not extend this version to a clip or score it as a geometry-preserving input.
+- Prepared a targeted second pass using the cached Cityscapes segmenter, softened photographic edges with explicit semantic boundaries, and a compositor that anchors road, vehicles, pedestrians, signs and signals to source geometry. Reduced appearance-reference and denoising strengths. Repeat the same tick and simulator reference before scaling.
+- Updated VACE render records to bind the checkpoint digest and inference settings. The paired baseline tool can make a single playable comparison for native game, converted real, raw real and the game reference after all arms exist.
+- At 20:49 the VPN and cluster SSH were restored. Slurm confirmed 3761339 completed in 10m47s. The two new submissions remained unassigned because the shared account had 16 jobs. The next guarded submit gives the game-to-game fit first use of an available H200 slot, then checks for a second account slot for the anchored style retry.
+
+## 2026-11-30 20:30 UTC — seven-view export verified and learned conversion submitted
+- Job 3761190 completed on a 2080 Ti in 9m18s. All 10 selected scenes have 105 consecutive ticks with six rig images and one chase image each. Checked the exact 7,350 expected filenames and the JPEG boundary bytes in 210 files sampled at first, middle and last ticks. Training and dev partitions passed. Decoded and viewed all seven images at scene 0468 tick 30.
+- At 15 shared jobs, submitted `mrv-vace1130-style` as 3761339 for all six real views at tick 30. Its fixed style reference is the front camera at the first cached tick of training scene 0245. The 0468 game views are only comparison images.
+- VACE fitting can now use the verified game pairs. Submit at the next available account slot after checking 3761339 and shared jobs. Use `ec4d2cb062b548996b179d493fdd05340de702a1` and `slurm/vace_nov30_train.sh`.
+- At 20:33 the style job was still running on opencast, with no output yet. The account remained at 16 jobs, with H200 1g slices unallocated. The new 0468 chase keys at ticks 25/30/35 differ from the signed chase keys by only 0.078/0.068/0.069 mean RGB levels on a 0–255 scale. The bounded Model A metadata read timed out before printing acceptance flags, so matched acceptance remains to be checked when scoring.
+
+## 2026-11-30 20:23 UTC — confirmed all ten export scenes and prepared matched reporting
+- Job 3761190 was still running on opencast after 3m25s. It loaded the scenario index and selected all 10 requested scenes. No completed scene was available at that check. The account had 18 jobs, which still blocks the style submit.
+- Added a strict matched Model A slicer for the VACE RGB arms with identical scenes, seeds, ticks and acceptance flags. It preserves the signed scorer's 512×256 crop and compares the frozen baseline on the same placement ticks. Added all-six style contact sheets and a contiguous 10 Hz movie option to the style script.
+
+## 2026-11-30 20:18 UTC — seven-view export submitted, weights staged
+- Submitted the first seven-view export `mrv-vace1130-sim` as job 3761190 when the shared account fell to 15 jobs. The first submission attempt pinned landonia02, which is outside this partition. The default Teaching submission succeeded.
+- At 20:19 the export was RUNNING on opencast. Other jobs raised the shared account count to 19 after the submit, so the second GPU work item is held until usage drops below 16.
+- Both VACE transformer shards and the flow scheduler are cached at snapshot `ec4d2cb062b548996b179d493fdd05340de702a1`. The SD 1.5 base, Canny and IP-Adapter assets also finished prefetching. Launch the scene-0468 style pass at the next open slot.
+- Deployed a VACE context-LoRA fit with 17-frame paired windows, atomic checkpoints and a dev renderer for native sim, raw camera and converted camera inputs. Its syntax and the installed model's context argument were checked. GPU fitting and result verification are pending.
+
+## 2026-11-30 20:12 UTC — started the overnight VACE plan
+- Owner authorized scene-0468 learned real-to-game conversion, dense game-to-game training for VACE 1.3B and the matched real-input handoff. Plan in `council/PLAN-vace-overnight.md`. Existing Wan runs remain paused. Deadline is 08:00 UTC 1 Dec.
+- The 30-minute watcher is enabled, first tick 20:37 UTC. Schedule ID `scheduled-task:command:mcp:58d61619-87ab-4414-9782-eb258564225b:schedule-task:mrv-vace-20261130-overnight`.
+- Added opt-in `--dense_cameras` to `scripts/sim_render.py` and deployed the renderer and launch script. Prepared `runs/vace_nov30/scenes.txt` with 8 frozen train scenes and dev 0043/0468. The guarded submit found 16 shared jobs and stopped before submitting any. landonia02 had free 2080 Ti cards when checked.
+- Started two locked login-node model prefetches. Read `runs/vace_nov30/prefetch-style.log` and `prefetch-vace.log` before submitting the corresponding GPUs. The style probe uses SD 1.5 img2img, Canny ControlNet and IP-Adapter with a fixed simulator image from a training scene. It generates six outputs at one tick and compares the two handoff cameras beside native sim. A visual pass comes before expanding that recipe to a clip.
+
+## 2026-11-30 17:14 UTC — verified and corrected the style and projection previews
+- Astra's frame and code review confirmed the first style pass was a color filter, the opening alignment compared different tires, and the chase overlay reused the projected points. The simulator replay uses proxy vehicles and simplified scenery.
+- The revised six-camera clip uses SegFormer masks to simplify the appearance of road, sky, buildings and vegetation. Frame checks show the white SUV crossing between cameras and show visibly flatter backgrounds. Cars still look photographic and traffic signal colors can change. A same-angle simulator camera comparison makes the remaining style gap visible. CUDA initialization failed on the first node (3760647), and the retry completed on damnii09 (3760653).
+- The revised ray clip shows two hand-marked contacts for the same rear tire at tick 30 on a flat road. Fixed-rig projections are 11.00 m forward, 4.86 m left and 11.18 m forward, 4.84 m left (about 18 cm apart). The exposures precede the replay tick by 44 ms and 37 ms. The source-pixel round trip passed within 0.01 px. This is one approximate inter-view check, without an independent 3D location measurement.
+- Both revised MP4s are H.264 at 1600 × 900 and 10 fps, with 67 style frames and 65 projection frames. Private media and preview code are in `pulled/style_bev_0468`. This was preview work without a Wan training run.
+
+## 2026-11-30 17:00 UTC — six-camera style and ground projection previews
+- Rendered both previews on the cluster using scene 0468 ticks 8–48. The style clip compares the same six real views and a deterministic simulator-palette and texture conversion alongside the matched game chase view. Visually verified the SUV remains visible through the front-left/front overlap. The conversion still retains recognizable real-scene textures and geometry.
+- The BEV clip uses the fixed camera calibration and a flat road plane. Manually marked two visible wheel contacts at tick 25 and the rear wheel in both views at tick 30, with pauses at both accepted ticks. At tick 30 the two projections land near one another. This is a visual demonstration with hand marks and an assumed ground plane. The projected roofs and tall objects stretch across the canvas.
+- Both MP4s verified at 1600 × 900, 10 fps, with 41 source ticks. The BEV video holds two annotated ticks for an extra 22 frames. Clips and source code are private under `pulled/style_bev_0468`.
+
+## 2026-11-30 14:55 UTC — paired encoder probe complete
+- Jobs 3760370 and 3760371 completed in 14m08s each. Both result files bind to the same plan and signed scorer. Verified the identical ordered list of 211 dev frames and key car counts, then rebuilt per-scene scores from saved matches. Training used the same 773 frames, 1,200 updates, batch size 4 and seed 0. DINOv2 + rays had 279,104 reader parameters and BEVFormer had 266,560.
+- Equal scene averages for DINOv2 + rays / BEVFormer were car F1 0.200 / 0.183, recall 0.149 / 0.137, and extra cars per frame 0.94 / 1.15. DINOv2 led on four of six scenes. BEVFormer led on 0393 and 0468. Pooled F1 was 0.175 / 0.146.
+- Visually checked scene 0468 ticks 25 and 30, with the white vehicle crossing between the front-left and front cameras. Both readers matched one of two key cars and missed the crossing car at each tick. BEVFormer's mask covered less of the road beside the matched car. Private chart inputs and comparison are under `pulled/encoder_probe`.
+- BEVFormer carries prior BEV state while DINOv2 features use a single instant. All dev scenes were held out of reader training but belong to the pretrained BEVFormer's official train split. This one-seed probe compares complete feature pipelines. Decision and final remained sealed.
+- Published the scores and paired frames in the project thread. Disabled the 30-minute encoder probe schedule and verified its next run is unset.
+
+## 2026-11-30 14:26 UTC — verified shared frame plan and launched both readers
+- The cluster login host published the complete sequential join. Exact sample tokens and timestamps linked DINOv2, fixed-calibration BEV and signed game masks on 773 train frames across 48 scenes and 211 dev frames across six scenes. The 96 uncached train scenes contributed no frames. Decision and final lists are excluded.
+- All 54 BEV caches record fixed calibration, zero CAN bus and previous-frame BEV state with `bevformer_r101_dcn_24ep.pth`. Rechecked 64 KiB sample reads for DINOv2, rays, BEV, masks and runtime. Plan SHA-256 `ce7255aa20dd5f36f0d16733aee78432521e0d3770112d5ca63c00a1feba73ee`, scorer `764dd3ec95db`.
+- DINOv2 reader 3760370 and BEVFormer reader 3760371 are running on RTX 2080 Ti GPUs on damnii09. Both passed the runtime checksum and logged at least 100 of 1,200 updates. Each uses batch size 4 and seed 0. No scores yet.
+- Inspected the cached views for the first eight matched scene-0468 ticks. Tick 25 is a candidate for visual scoring because a white vehicle appears in both the front-left and front views. The contact sheet is private under `pulled/encoder_probe`.
+
+## 2026-11-30 13:56 UTC — full frame join stalled on a BEV cache read
+- Restored the VPN after a banner timeout. Sample reads returned 64 KiB from each of the DINOv2, BEV, game-mask, calibrated-ray and runtime files.
+- Slurm 3760326 unpacked the verified runtime on saxa and started Python. At 23m38s the process was in a Lustre wait with `data/bev_encoder_probe_fixed/scene-0815.pt` open. The login host read and hashed the same 31 MB BEV file and both of its matched inputs in full.
+- Slurm reported `TIMEOUT`. Deployed sequential reads with per-scene logging and atomic plan publication. Started a bounded retry on the login host. Its first two completed joins found 17 frames for scene-0005 and 19 for scene-0033. The full plan, reader fits and scores are still pending.
+
+## 2026-11-30 13:30 UTC — fixed reader runtime staging after opencast ran out of space
+- The DINOv2, BEVFormer, game-mask and runtime samples each returned 64 KiB from 1 MiB into the file. Slurm 3760318 verified the complete reader archive, then failed after 2m59s with `No space left on device` while unpacking it on opencast. The plan is still the one-drive, 40-frame pilot.
+- The archive is 4.17 GiB and the source runtime occupies 7.45 GiB. The launcher now selects a writable node-local volume with at least 12 GiB free, preferring `/disk/scratch/$USER`, checks the archive hash and deletes its temporary copy after unpacking. Tested the sufficient-space and low-space paths and deployed the change.
+- CPU-only alignment retry 3760326 is running on saxa. The job selected `/disk/scratch/$USER` and passed the archive checksum. Unpacking and frame matching are pending. No readers or placement scores yet.
+
+## 2026-11-30 13:25 UTC — BEV extraction finished; alignment retry running
+- Both BEVFormer shards completed: 3760252 on opencast in 14m54s and 3760253 on damnii09 in 14m06s. They wrote 2,133 grids across 53 scenes, in addition to the 41-grid 0468 pilot. Sampled DINOv2, BEV, key-mask and reader-runtime files each returned 64 KiB from 1 MiB into the file.
+- CPU join 3760254 exited before reading data because `/tmp` on saxa had no space. The cluster login retry reached scene 0953 in the trace, then lost SSH before publishing the plan. A bounded retry over IPv4 timed out during the join. Only the earlier one-drive pilot plan is verified.
+- CPU alignment retry 3760318 went from `PENDING (Priority)` to `RUNNING` on opencast, where the first full extraction shard finished. The two matched reader fits and placement scores are still pending. Decision and final drives remain sealed.
+
+## 2026-11-30 12:24 UTC — BEV pilot passed; full comparison cache queued
+- Slurm 3760227 completed in 2m57s. The reader loaded the real 0468 payload and verified a finite, nonconstant 41 × 256 × 32 × 48 tensor, distinct sample tokens, increasing timestamps, fixed camera calibration and zero CAN bus. BEV uses previous-frame state. Exact three-way intersection against DINOv2 and the signed game masks kept 40 eligible dev frames.
+- The rebuilt reader loaded the real mask cache and published its checksummed runtime archive. Deployed `slurm/encoder_probe_reader.sh`. Submitted BEV extraction jobs 3760252 and 3760253 for the 48 train and six reader-dev scenes with both existing caches. Job 3760254 will build the matched frame plan after both shards succeed. Decision and final remain sealed. No reader fit or placement scores yet.
+
+## 2026-11-30 11:55 UTC — first fixed-rig BEV GPU pilot running
+- Sample payload reads passed on the DINO keyframe cache, BEV checkpoint and portable runtime. Installed Seaborn 0.12.2 into the isolated source dependency folder. Full BEV plugin imports and base config load passed. Published the checksum-bound source and extension archive and submitted Slurm 3760227, restricted to scene 0468 with fixed calibration and CAN bus zeroed. It is running on opencast. The compute log verified both archives and identified its NVIDIA GeForce RTX 2080 Ti. No grid output or scores verified yet.
+- Started a separate reader-runtime recovery on the cluster login host. The new Python 3.11 prefix is installing CUDA PyTorch 2.5.1 / torchvision 0.20.1 and the scorer dependency versions read from the prior environment. The install lock was held at last check. Prepared and syntax-checked `slurm/encoder_probe_reader.sh` for staging the portable reader once it validates the real mask cache. No reader jobs submitted yet.
+
+## 2026-11-30 11:25 UTC — BEV import advanced to missing Seaborn
+- Slurm showed eight account jobs and no encoder pilot. Sample reads passed on the DINO keyframe cache, full BEV checkpoint path and portable core archive. In the isolated source copy, updated the Numba warning import and staged Detectron2 v0.6 with its compiled extension and compatible dependencies. Synced the launcher with the extra import paths. Replaced Detectron2's removed Pillow `Image.LINEAR` alias with the equivalent `Image.BILINEAR`. The retry got through those imports and then stopped at missing `seaborn` in the BEVFormer plugin. The source archive and GPU job are still pending.
+- Prequalified 48 train and six reader-dev scenes with both camera and game-mask cache files present. All 54 are in the official nuScenes train split used by the pretrained BEVFormer, so this evaluates reader generalization only. The clean legacy environment loaded the real 0468 DINOv2 and ray tensors, but its old NumPy could not decode the newer mask pickle. The original reader `.venv` still timed out. The reader will need the modern runtime or a compatible read of the signed masks.
+
+## 2026-11-30 10:55 UTC — source copy reached BEVFormer import, legacy Numba import blocks pilot
+- Slurm had eight jobs and no encoder pilot. The copied application loaded far enough to import MMDetection3D's dataset pipeline, which failed at `from numba.errors import NumbaPerformanceWarning` against the rebuilt Numba environment. The working-copy staging lock is free. The DINO keyframe and BEV checkpoint payload probes passed. The fix belongs in the isolated recovery copy. Verify the compatibility import and full model import before publishing the source bundle and submitting scene 0468.
+
+## 2026-11-30 10:54 UTC — cluster reachable again; BEV source staging and pilot handoff started
+- SSH initially timed out before the banner while the VPN was connecting. After the VPN became connected, normal `ssh mlp` succeeded. Slurm showed eight account jobs and no encoder probe at the follow-up. Sample reads passed on the DINO keyframe cache, BEV checkpoint and 2.4 GiB portable runtime. A complete sequential read of the BEV checkpoint passed. All six camera files for the first accepted 0468 keyframe read in full, and the nuScenes train index returned 64 KiB at offset 16 MiB. Synced the GPU pilot launcher.
+- The cluster's BEVFormer Git ref still resolves, but `git archive` failed with `not a tree object`. Started a separate bounded working-tree copy on the login host (PID 3924606, `working_source.log`). It copies the live project and MMDetection3D Python code and overlays the 11 compiled build-directory extensions. It validates imports and publishes a content-hashed source archive before conditionally submitting only the scene-0468 fixed-rig, zero-CAN-bus 2080 Ti pilot. Job submission has not yet been verified.
+
+## 2026-11-30 09:56 UTC — portable BEV packages published, source bundle still pending
+- Slurm showed six account jobs and no encoder job. Both the DINO cache and BEV checkpoint returned payload bytes. The clean package environment was packed independently and published as `runs/encoder_probe/bev_runtime_core.tar.gz` with its SHA-256 sidecar. The full project import timed out in path lookup for MMDetection3D's compiled furthest-point sampling extension. The source-tree copy stalled on a direct read, while the copy under `build/lib.linux-x86_64-3.8` read in full. All 11 built extension paths were listed.
+- The current local BEVFormer and MMDetection3D revisions resolved through their Git refs. The attempted pinned upstream archives failed at cluster DNS and returned 404 from the Mac. The next recovery path is to archive the tracked sources from the existing cluster Git objects and overlay the compiled files from `build/lib`. Prepared and syntax-checked `slurm/encoder_probe_bev.sh` to stage and verify both archives on a 2080 Ti, then run the fixed-rig, zero-CAN-bus extractor. The source archive was unavailable at submission preflight, so no GPU job was submitted.
+
+## 2026-11-30 09:25 UTC — BEV package imports and paired reader smoke pass
+- Slurm showed six account jobs and no encoder job. The DINO keyframe and BEV checkpoint probes each returned 64 KiB. The clean Python environment imported the pinned PyTorch 1.10.2+cu113, MMCV 1.4.0 with its deformable attention op, and MMDetection3D 0.17.1. The nuScenes devkit confirmed 0043 and 0468 are official train scenes, both held out for this project's reader. Started a bounded BEV project-import and portable archive step. Its lock was held, and the archive had not been published at the check. The project's original reader `.venv` timed out during the PyTorch import check.
+- Added and deployed `scripts/encoder_probe.py`. A CPU smoke on the cluster passed forward and backward at both actual feature sizes (864 × 384 DINO tokens and 1,536 × 256 BEV tokens), and the instance decoder recovered two synthetic cars. The reader has 279,104 parameters for DINO and 266,560 for BEV, with the same query, attention and decoder layers. Real placement training and scoring remain pending. Since the BEV checkpoint used the official train split, these two dev scenes hold out reader supervision only. The comparison cannot establish BEV encoder generalization to unseen scenes.
+
+## 2026-11-30 08:54 UTC — isolated BEV runtime rebuild underway
+- Six account jobs, no encoder job. The full 0468 DINOv2 keyframe cache read passed and the BEV checkpoint returned the requested 64 KiB at offset 128 MiB. The project interpreter still timed out, and the cached Python with its own unpacked stdlib also stalled on `ctypes` startup.
+- Built a separate Conda Python 3.8.20 environment on the login host's local disk at `/tmp/mrv-encoder-recovery-$UID/prefix`, from the exact existing Python build. Fresh Python and `ctypes` passed. A bounded background install of the pinned CUDA PyTorch and MMCV packages is active under `build.lock`. `core.log` shows the PyTorch wheel download started. The original project environment was not modified. No GPU job submitted. After core imports pass, the replacement still needs the remaining BEV dependencies and staging for a compute node.
+
+## 2026-11-30 08:25 UTC — cached BEV Python starts, package imports still stall
+- Slurm reported six account jobs and no encoder-probe job. The saved keyframe manifest hashed successfully. Both sampled data files again returned 64 KiB at offset 16 MiB. The project BEV Python still timed out. The cached Python 3.8.20 build read in full and booted against the existing BEV prefix with site startup disabled. The devkit and PyTorch imports timed out, including with an explicit site-packages path. A bounded syscall trace showed successful stdlib opens during the attempted PyTorch import but did not isolate a single blocked file. No GPU job submitted.
+- Synced the updated BEV extractor that records timestamps and camera-only provenance. Extraction and the real matched comparison remain pending. The working interpreter is an isolated diagnostic and did not replace the project environment.
+
+## 2026-11-30 08:00 UTC — overnight Wan work closed
+- Live Slurm showed no active or queued Wan jobs. Accounting confirmed both guided training stages completed and the successful five-plane evaluation was 3759938. No new training, cancellation or checkpoint write was needed at cutoff. The separately authorized 30-minute encoder comparison continues.
+- Rechecked the archived scorer records on all 124 matched placement frames, two drives and two seeds. Guided Wan at 2,000 updates was the strongest tested Wan still mode at 0.244 mean car F1, 0.194 recall, 1.30 unmatched detections per placement frame. The untouched S1 14,086 native video reference scored 0.224 F1 and SD A@20k scored 0.546. The guided clip is a montage of independently generated frames. It shifts the near sedan and loses the crosswalk and right barriers at scene 0468 frame 50. The 1,000-update five-plane retry remained blocked by checkpoint reads, with no new evidence for guided video continuity.
+
+## 2026-11-30 07:54 UTC — encoder probe alignment code rehearsed on the cluster
+- Slurm confirmed 3760003 cancelled, no encoder jobs and six total account jobs. The saved candidate manifest hashed successfully. Both the DINO keyframe cache and BEV checkpoint returned 64 KiB from offset 16 MiB, but metadata access and startup for `envs/bev/bin/python` still timed out.
+- Added `scripts/encoder_probe_alignment.py` and synced it to the cluster. A synthetic cluster smoke matched sample tokens across reordered caches, kept only the exact intersection, and rejected a timestamp mismatch and missing camera-only provenance. Updated the local BEV extractor to save timestamp and calibration/history metadata with an atomic rename for new grids. The extractor change is syntax-checked. No real three-way join, extraction or training ran this check.
+
+## 2026-11-30 07:23 UTC — encoder probe: candidate keyframes saved, BEV runtime reads still stall
+- The previous CPU diagnostic 3760003 logged another BEV Python startup timeout after Slurm retried it on landonia23. System Python started there. Slurm put the diagnostic on `REQUEUE_HOLD`, and the cancellation of that specific job succeeded. On the login host, both startup and a direct sequential read of `envs/bev/bin/python` timed out. A bounded lookup for a cached or staged alternative also stalled. No GPU job submitted.
+- Full DINOv2 keyframe cache read for 0468 passed again. Used cluster system Python to build and read back `runs/encoder_probe/keyframe_candidates.json`: 4,549 accepted train keyframes across 144 drives and 211 dev keyframes across six drives, keyed by sample token, timestamp and game tick. The file binds both input manifests by SHA-256, and train plus dev are disjoint from decision and final. These are candidate counts before intersection with the actual feature and mask caches. Fresh fixed-rig dense BEVFormer grids are still needed.
+
+## 2026-11-30 06:52 UTC — encoder probe: full keyframe reads passed on 0468
+- Complete sequential reads of `data/enc_full/scene-0468.pt` and `data/s0c_cache/scene-0468.pt` exited successfully. The BEV checkpoint returned the requested 64 KiB at offset 16 MiB. Bare `envs/bev/bin/python -I -S` startup timed out on the login host and on damnii11 in the three-minute CPU-only Teaching probe 3760003 (`encprobe-io`). System Python succeeded on damnii11 before the BEV environment check. The job log recorded the timeout and kill. Slurm still listed it running at the last check. No GPU job or placement fit started.
+
+## 2026-11-30 06:25 UTC — encoder probe: keyframe DINOv2 payloads respond, fixed-rig BEV grids need extraction
+- Slurm responded with nine account jobs and no encoder-probe job. The split list loaded and the frame manifest returned its first block. Payload reads of the 10 Hz DINOv2 caches for scenes 0043 and 0468 stalled, but both `data/enc_full` keyframe caches returned the requested 64 KiB at offset 16 MiB. The 0468 scorer mask cache and the calibrated-ray file also returned payload bytes. The keyframe cache is a candidate for joining by nuScenes sample token and timestamp, with pooling to the same 144 patches per view if the stored features are unpooled. Full reads and the joined frame counts are pending.
+- The legacy 0468 dense BEV cache also returned 64 KiB at offset 16 MiB. Slurm submission records show the `data/bev_tpv` writer used `--zero_canbus` without `--fixed_calib`, and the later fixed-rig runs 3753521 and 3753525–3753529 used `--no_feats`. Use fresh dense grids from the fixed-rig extractor for the camera-only probe. On the login host, even the BEV environment's minimal `python -I -S` startup stalled and exceeded the bounded check. No GPU job submitted. Next check the BEV runtime, then pilot the fixed-rig dense extraction on a pre-listed dev scene before extending it to train and dev.
+
 ## 2026-11-30 05:22 UTC — direct checkpoint reads still fail
 - Live Slurm lists no Wan job. Direct 1 MiB reads at offset 256 MiB stalled on both pinned weights. The alternate ICF head is documented in the [cluster connection guide](https://computing.help.inf.ed.ac.uk/connecting-icf), but SSH host-key verification blocked access from both the local client and `mlp`. No replay submitted and no new scores.
 

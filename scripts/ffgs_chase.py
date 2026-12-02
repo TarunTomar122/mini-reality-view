@@ -84,6 +84,7 @@ def camera_check(scene, tick, out):
 class SingleFrame:
     def __init__(self, repo, weights, chase, clean=False):
         self.clean = clean
+        self.chase_culls = True  # lens sphere and tail corridor are for the chase camera only
         self.cull_stats = {}
         sys.path[:0] = [str(repo / sub) for sub in ("", "external/packnet_sfm", "external/dgp")]
         from einops import rearrange
@@ -173,6 +174,8 @@ class SingleFrame:
         faint = opacity.reshape(-1) < FAINT_OPACITY
         c = TAIL_CORRIDOR
         tail = (x > c["x"][0]) & (x < c["x"][1]) & (y.abs() < c["y"]) & (z > c["z"])
+        if not self.chase_culls:
+            lens, tail = torch.zeros_like(lens), torch.zeros_like(tail)
         keep = ~(ego | lens | faint | tail)
         self.cull_stats = {name: int(mask.sum()) for name, mask in
                            (("kept", keep), ("ego", ego), ("lens", lens), ("faint", faint), ("tail", tail))}

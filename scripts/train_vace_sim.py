@@ -193,6 +193,11 @@ def main():
     parser.add_argument("--aligned-windows", type=Path, help="Verified dense aligned training windows")
     parser.add_argument("--real-train", type=Path, help="Verified DrivingForward training controls for equal real/sim mixing")
     parser.add_argument("--init-checkpoint", type=Path, help="Initialize mixed LoRA weights with a fresh optimizer")
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--warmup", type=int, default=0, help="Linear learning-rate warmup steps")
+    parser.add_argument("--grad-accum", type=int, default=1, help="Examples per domain per optimizer step")
+    parser.add_argument("--photo-cache", type=Path,
+                        help="Real-photo pairs encoded by realook_encode.py (x0, context, moving-object weight)")
     parser.add_argument("--ffgs-control", type=Path, help="Render the five dev drives with full FF-GS TPV controls")
     parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
@@ -252,7 +257,10 @@ def main():
         parser.error("--preview-after-fit is only valid for training")
     if args.aligned_windows and (not args.aligned_sim or args.mode != "train" or args.train_archive):
         parser.error("--aligned-windows requires aligned training with no staged archive")
-    if bool(args.real_train) != bool(args.init_checkpoint):
+    if args.photo_cache and (args.mode != "train" or not args.aligned_sim or
+                             args.real_train or args.aligned_windows or args.ddp):
+        parser.error("--photo-cache trains alone (pass --aligned-sim for the format; --init-checkpoint optional)")
+    if not args.photo_cache and bool(args.real_train) != bool(args.init_checkpoint):
         parser.error("Mixed training requires --real-train and --init-checkpoint together")
     if args.real_train and (not args.aligned_windows or
                             (not args.skip_previews and (not args.preview_after_fit or not args.preview_steps))):
@@ -579,7 +587,22 @@ def run_on_device(args, device, rank):
     load_started = perf_counter()
     print(f"Loading Wan VAE for {args.mode}", flush=True)
     vae = load_codec(device, dtype, disable_mmap=sequential_load)
-    if args.mode == "train":
+    if args.mode == "train" and args.photo_cache:
+        files = sorted(args.photo_cache.glob("*.pt"))
+        if len(files) < 50:
+            raise ValueError(f"Only {len(files)} encoded real-photo clips in {args.photo_cache}")
+        identity["photo_clips_sha256"] = hashlib.sha256("\n".join(p.name for p in files).encode()).hexdigest()
+        if checkpoint and checkpoint["identity"] != identity:
+            raise ValueError("Checkpoint data or model identity changed")
+        cached = []
+        for path in files:
+            item = torch.load(path, map_location="cpu", weights_only=True)
+            cached.append((item["x0"], item["context"], item["weight"]))
+        real_cached = None
+        print(f"Loaded {len(cached)} real-photo clips", flush=True)
+        del vae
+        torch.cuda.empty_cache()
+    elif args.mode == "train":
         windows = scene_windows(args.data, partitions["train"])
         if len({scene for scene, _ in windows}) < 2:
             raise ValueError("Need synchronized windows from at least two training scenes")
@@ -687,7 +710,7 @@ def run_on_device(args, device, rank):
         model = DistributedDataParallel(model, device_ids=[device.index])
         if rank == 0:
             print(f"DDP training on {dist.get_world_size()} GPUs", flush=True)
-    optimizer = torch.optim.AdamW(parameters.values(), lr=1e-4)
+    optimizer = torch.optim.AdamW(parameters.values(), lr=args.lr)
     rng = random.Random(args.seed)
     generator = torch.Generator(device=device).manual_seed(args.seed)
     start_step = 0
@@ -714,11 +737,14 @@ def run_on_device(args, device, rank):
             generator.manual_seed(rng.getrandbits(63))
         domains = (cached, real_cached) if args.real_train else (cached,)
         loss = torch.zeros((), device=device)
-        for index, domain in enumerate(domains):
+        for g in optimizer.param_groups:  # linear warmup (photo fine-tune); constant afterwards
+            g["lr"] = args.lr * min(1.0, step / max(1, args.warmup))
+        draws = [(i, d) for _ in range(args.grad_accum) for i, d in enumerate(domains)]
+        for index, domain in draws:
             pair = rng.choice(domain)
             if args.ddp:
                 pair = torch.load(pair, map_location="cpu", weights_only=True, mmap=True)
-            x0, condition = (tensor.to(device) for tensor in pair)
+            x0, condition, *weight = (tensor.to(device) for tensor in pair)
             context = blank if projection is not None else condition
             conditioned_text = projection(text, condition) if projection is not None else text
             sigma = sigma_shift(torch.rand(1, device=device, generator=generator), 3.0)
@@ -727,7 +753,13 @@ def run_on_device(args, device, rank):
             sync = model.no_sync() if args.ddp and index == 0 else nullcontext()
             with sync, attention_context(args.sixview):
                 prediction = predict(model, latent, sigma * 1000, context, conditioned_text)
-                example_loss = F.mse_loss(prediction, noise - x0.float()) / len(domains)
+                if weight:
+                    # Real-photo pairs: ignore latent cells where a road user moved between render and photo.
+                    w = weight[0].float().expand_as(prediction)
+                    error = (prediction - (noise - x0.float())).square()
+                    example_loss = (error * w).sum() / w.sum().clamp(min=1.0) / len(draws)
+                else:
+                    example_loss = F.mse_loss(prediction, noise - x0.float()) / len(draws)
                 example_loss.backward()
             loss += example_loss.detach()
             del prediction, example_loss, conditioned_text

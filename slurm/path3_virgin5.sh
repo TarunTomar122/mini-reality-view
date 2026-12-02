@@ -30,7 +30,7 @@ case "$mode" in
     if [[ ! -s "$run/split.json" ]]; then
       PYTHONPATH="$repo:$repo/scripts" "$python" "$repo/scripts/path3_manifest.py" --out "$run" --scenes "${scenes[@]}"
     fi
-    /usr/bin/python3 -c 'import json, sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); assert a["scenes"] == b["scenes"]' "$run/selection.json" "$run/split.json"
+    /usr/bin/python3 -m path3_virgin5 preflight
     ;;
   controls)
     scene="${scenes[$SLURM_ARRAY_TASK_ID]}"

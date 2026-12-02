@@ -16,6 +16,20 @@ LABELS = ("6 Real Cameras", "Model A", "MetaDrive Game Key", "Smoothed VACE Comp
 SYSTEMS = ("model_a", "smoothed_raw", "smoothed_vace")
 
 
+def preflight():
+    selection = json.loads((ROOT / "selection.json").read_bytes())
+    manifest = json.loads((ROOT / "split.json").read_bytes())
+    assert selection["scenes"] == manifest["scenes"]
+    for filename in ("model_a_manifest.json", "stage1_manifest.json"):
+        rows = json.loads((ROOT / filename).read_bytes())
+        for scene in selection["scenes"]:
+            expected = list(range(manifest["per_drive"][scene]["ticks"]))
+            actual = [row["tick"] for row in rows[scene]]
+            if actual != expected:
+                missing = sorted(set(expected) - set(actual))
+                raise SystemExit(f"{scene}: {filename} does not cover the frozen tick grid; missing {missing}")
+
+
 def bind_mesh(mesh, destination):
     mesh.M1 = mesh.SEALED = ROOT
     mesh.RUN = destination
@@ -201,10 +215,12 @@ def merge():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "render", "rollout", "score", "merge"))
+    parser.add_argument("mode", choices=("preflight", "prepare", "render", "rollout", "score", "merge"))
     parser.add_argument("scene", nargs="?")
     args = parser.parse_args()
-    if args.mode in {"prepare", "render"}:
+    if args.mode == "preflight":
+        preflight()
+    elif args.mode in {"prepare", "render"}:
         controls(args.scene, args.mode)
     elif args.mode == "merge":
         merge()

@@ -2740,3 +2740,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-02 14:21 UTC — Reserved-final Path 3 confirmation frozen
 - The updated rule starts from 24 reserved final drives. Seven had prior use in the permitted audit sources, leaving 17. Froze five at sorted indices 0, 3, 6, 9 and 12 with zero overlap against both training lists and the detector, car-map, decision and Path 3 development panels.
 - Submitted Teaching jobs 3766738–3766743 for the frozen three-system comparison. The score uses seed 0, the signed scorer and a 32-row crop.
+
+## 2026-12-02 14:38 UTC — Frozen Path 3 comparison blocked by missing causal tick
+- All five dense key renders completed with 985 frames. Scene-0558 has 201 Model A ticks and 200 complete causal rig bundles. Model A accepts tick 0, where four camera exposures arrive after the target timestamp. The frozen tracker and crossfade require an input at tick 0.
+- Stopped the remaining Teaching jobs before signed scoring or VACE rollout. Preserved the five-drive split and pulled the manifest evidence to `pulled/path3_virgin5/compatibility-blocker.json`. Added a manifest preflight that rejects an incomplete tick grid before downstream jobs.

@@ -188,7 +188,7 @@ def fit(last_step):
     fit_cached(FIT, first_step, last_step, clips, identity)
 
 
-def fit_cached(directory, first_step, last_step, clips, identity):
+def fit_cached(directory, first_step, last_step, clips, identity, *, shuffled_epochs=False):
     signal.signal(signal.SIGUSR1, vace.request_stop)
     signal.signal(signal.SIGTERM, vace.request_stop)
     directory.mkdir(exist_ok=True)
@@ -235,7 +235,16 @@ def fit_cached(directory, first_step, last_step, clips, identity):
         if vace.STOP:
             break
         optimizer.zero_grad(set_to_none=True)
-        x0, context = (x.to(DEVICE) for x in torch.load(rng.choice(clips), map_location="cpu", weights_only=True))
+        if shuffled_epochs:
+            epoch, offset = divmod(step - 1, len(clips))
+            if step == start + 1 or offset == 0:
+                order = list(clips)
+                random.Random(epoch).shuffle(order)
+            x0, unanchored, anchored = torch.load(order[offset], map_location="cpu", weights_only=True)
+            context = (unanchored, anchored)[(epoch + offset) % 2]
+        else:
+            x0, context = torch.load(rng.choice(clips), map_location="cpu", weights_only=True)
+        x0, context = x0.to(DEVICE), context.to(DEVICE)
         sigma = vace.sigma_shift(torch.rand(1, device=DEVICE, generator=generator), 3.)
         noise = torch.randn(x0.shape, device=DEVICE, generator=generator)
         latent = torch.lerp(x0.float(), noise, sigma.view(1, 1, 1, 1, 1))

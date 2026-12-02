@@ -290,7 +290,7 @@ def resolve_foreground(rgb, coverage, scale):
     return raw, np.dstack((edge, editable))
 
 
-def render(scene, preview_tick, *, hybrid=False, training=False):
+def render(scene, preview_tick, *, hybrid=False, training=False, road_input=None):
     from metadrive.component.sensors.rgb_camera import RGBCamera
     from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
     from metadrive.envs.scenario_env import ScenarioEnv
@@ -300,7 +300,8 @@ def render(scene, preview_tick, *, hybrid=False, training=False):
 
     loadPrcFileData("", "load-display p3headlessgl")
     scale = 2 if hybrid else 1
-    road_input = (TRAIN / "road-sealed" if training else RAW_MESH / "road") if hybrid else RUN / "road"
+    if road_input is None:
+        road_input = (TRAIN / "road-sealed" if training else RAW_MESH / "road") if hybrid else RUN / "road"
     poses_path = RUN / "poses" / f"{scene}.json"
     poses = read(poses_path)
     requested = [str(preview_tick)] if preview_tick is not None else list(poses)
@@ -442,10 +443,11 @@ if __name__ == "__main__":
     parser.add_argument("--tick", type=int)
     parser.add_argument("--hybrid", action="store_true", help="Export RGB and foreground pixels with editable mask M in alpha")
     parser.add_argument("--train", action="store_true", help="Use native training detections and sealed training road canvases")
+    parser.add_argument("--road-input", type=Path)
     args = parser.parse_args()
     self_test()
     if args.mode == "prepare":
         (RUN / "poses").mkdir(parents=True, exist_ok=True)
         prepare(args.scene, training=args.train)
     elif args.mode == "render":
-        render(args.scene, args.tick, hybrid=args.hybrid, training=args.train)
+        render(args.scene, args.tick, hybrid=args.hybrid, training=args.train, road_input=args.road_input)

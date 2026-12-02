@@ -38,9 +38,11 @@ case "$1" in
     exec .venv/bin/python "$code/path3_empty_gate.py" aligned-merge
     ;;
   train-keys)
-    exec envs/sim/bin/python -u "$run/code/sim_render.py" data/scn_8k data/nuscenes_full v1.0-trainval "$run/train" \
+    shard="${SLURM_ARRAY_TASK_ID:-${2:?missing replay shard}}"
+    envs/sim/bin/python -u "$run/code/sim_render.py" data/scn_8k data/nuscenes_full v1.0-trainval "$run/train" \
       --view tpv --dense --full_replay --keys_only --split train --empty_ticks "$run/train.json" \
-      --shard "$SLURM_ARRAY_TASK_ID/12"
+      --shard "$shard/12"
+    touch "$run/train/replay-shard-$shard.done"
     ;;
   render)
     shift

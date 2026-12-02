@@ -26,7 +26,7 @@ FRAMES = 17
 W, H = 512, 288
 HELD_OUT = Path("data/temporal_lists.json")
 MAX_SYNC_S = .06
-MIN_SHIFT_US = 1.45e6
+MIN_SHIFT_US = 1.6e6
 LENS_M = 1.0
 
 
@@ -108,7 +108,7 @@ def main(a):
                 clips += 1
                 continue
             middle = start + FRAMES // 2
-            distance = rng.uniform(4.0, 8.0)
+            distance = random.Random(f"{a.seed}:{scene}:{start}").uniform(4.0, 8.0)
             travelled = np.linalg.norm(position[middle:] - position[middle], axis=1)
             ahead = np.flatnonzero(travelled >= distance)
             if not len(ahead):
@@ -118,11 +118,19 @@ def main(a):
                 continue
             # A source rig must never contain a target photo of the same clip (the clip spans ~1.33 s).
             delta = max(delta, MIN_SHIFT_US)
-            baseline = []
-            for i in (0, FRAMES - 1):
-                t = stamps["CAM_FRONT"][start + i] + delta
-                j = int(np.clip(np.searchsorted(stamps["CAM_FRONT"], t), 0, len(front) - 1))
-                baseline.append(float(np.linalg.norm(position[j] - position[start + i])))
+            # Select every source rig up front: sync, exact baselines, and no target photo reused as a source.
+            rigs = []
+            for i in range(FRAMES):
+                rig, gaps = zip(*(nearest(cams[cam], stamps[cam], front[start + i]["timestamp"] + delta) for cam in CAMS))
+                rigs.append(rig if max(gaps) <= MAX_SYNC_S else None)
+            if any(rig is None for rig in rigs):
+                continue
+            targets = {front[start + i]["token"] for i in range(FRAMES)}
+            if targets & {rig[CAMS.index("CAM_FRONT")]["token"] for rig in rigs}:
+                continue
+            index = {sd["token"]: n for n, sd in enumerate(front)}
+            baseline = [float(np.linalg.norm(position[index[rigs[i][CAMS.index("CAM_FRONT")]["token"]]] -
+                                             position[start + i])) for i in range(FRAMES)]
             if not all(3.0 <= b <= 14.0 for b in baseline):
                 continue
             started = time.perf_counter()
@@ -135,11 +143,7 @@ def main(a):
             ok = True
             for i in range(FRAMES):
                 sd_t = front[start + i]
-                when = sd_t["timestamp"] + delta
-                rig, gaps = zip(*(nearest(cams[cam], stamps[cam], when) for cam in CAMS))
-                if max(gaps) > MAX_SYNC_S:
-                    ok = False
-                    break
+                rig = rigs[i]
                 origin = np.linalg.inv(ego_to_world(nusc, rig[CAMS.index("CAM_FRONT")]))
                 files = [sd["filename"] for sd in rig]
                 intr = np.stack([np.asarray(nusc.get("calibrated_sensor", sd["calibrated_sensor_token"])["camera_intrinsic"])
@@ -147,7 +151,9 @@ def main(a):
                 c2e = np.stack([origin @ sensor_to_world(nusc, sd) for sd in rig])
                 inputs = model.batch(a.dataroot, files, intr, c2e)
                 fields, _ = model.predict(inputs)
-                chase_alpha[i] = f.u8(model.coverage(fields, model.chase, f.CHASE_WH)).numpy()
+                model.chase_culls = True  # the chase view's own lens and tail-corridor culls, as at deployment
+                chase_alpha[i] = f.u8(model.coverage(model.cull(fields), model.chase, f.CHASE_WH)).numpy()
+                model.chase_culls = False
                 # Target camera: CAM_FRONT where it was at t_i, in the ego frame at s_i.
                 cam_to_ego = origin @ sensor_to_world(nusc, sd_t)
                 eye = cam_to_ego[:3, 3]

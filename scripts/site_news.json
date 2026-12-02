@@ -1,5 +1,15 @@
 [
  {
+  "when": "2 Dec, 23:40",
+  "text": "Our car is back. Training on real photos teaches the model to paint plain road where our car sits, so the car is now pasted on top as a clean 3D model with a soft contact shadow (same view every frame, since the chase camera is fixed to the car). Brick-street drive, real-look model after 500 training steps.",
+  "img": "figs/realook_u500_car_0396.png",
+  "video": "videos/realook_u500_car_0396.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "2 Dec, 23:38",
   "text": "Real-look model after 500 steps on real photos (right column) vs 250 (middle) vs no training (left). The warm colour cast is mostly gone, the junction kerb and the hole under our car are drawn as real kerb and asphalt, and the rain blob is down to light debris. Still: some soft spots and a white patch on the brick-street road. Training continues; our car gets pasted back at the end.",
   "img": "figs/realook_u500_compare.jpg",

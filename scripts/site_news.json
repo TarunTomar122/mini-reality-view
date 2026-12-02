@@ -1,5 +1,14 @@
 [
  {
+  "when": "2 Dec, 23:38",
+  "text": "Real-look model after 500 steps on real photos (right column) vs 250 (middle) vs no training (left). The warm colour cast is mostly gone, the junction kerb and the hole under our car are drawn as real kerb and asphalt, and the rain blob is down to light debris. Still: some soft spots and a white patch on the brick-street road. Training continues; our car gets pasted back at the end.",
+  "img": "figs/realook_u500_compare.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "2 Dec, 22:58",
   "text": "First look at the real-look model after training on real photos (only 250 steps, right column). It is learning the real look: the smeared walls, ghost trees and the holes are being redrawn as real-looking street, kerbs and asphalt (see 0396, 0043). Not there yet: a warm colour cast, softer detail, some cars change shape, and our red car is gone (it will be pasted back as a 3D model). Training continues to 3,000 steps with a check every 250-500.",
   "img": "figs/realook_u250_compare.jpg",

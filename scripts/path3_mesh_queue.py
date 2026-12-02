@@ -14,7 +14,8 @@ PREFIX = "mrv-path3-mesh-"
 LEDGER = RUN / "jobs.jsonl"
 SLURM = RUN / "code/slurm/path3_mesh_s2.sh"
 VALIDATION = ("scene-0560", "scene-0098", "scene-0274", "scene-0925", "scene-0346")
-WORK = (AMPERE, MIG, FULL)
+WIDE_MIG = "h200_3g.71gb"
+WORK = (AMPERE, WIDE_MIG, MIG, FULL)
 STEP = 2000
 
 
@@ -32,10 +33,10 @@ def jobs():
 
 def poll(shards, train_scenes):
     live = jobs()
-    resources = available_gpus()
+    resources = available_gpus((*WORK, TURING))
     for _, state, _, gres in live.values():
         if state in ("PD", "CF"):
-            for gpu in (FULL, MIG, AMPERE, TURING):
+            for gpu in (*WORK, TURING):
                 resources[gpu] -= f"gpu:{gpu}:" in gres
     resources[MIG] = min(resources[MIG], 2 - sum(f"gpu:{MIG}:" in row[3] for row in live.values()))
     history = [json.loads(line) for line in LEDGER.read_text().splitlines()] if LEDGER.exists() else []

@@ -44,7 +44,7 @@ def init_validation(scenes):
             destination.symlink_to(source)
 
 
-def available_gpus():
+def available_gpus(gpus=(FULL, MIG, AMPERE, TURING)):
     free = Counter()
     text = slurm("sinfo", "-p", "Teaching", "-N", "-h", "-O",
                  "NodeList:20,StateLong:20,CPUsState:20,Gres:110,GresUsed:220")
@@ -53,8 +53,8 @@ def available_gpus():
         if state not in {"idle", "mixed", "mixed-"}:
             continue
         idle_cpu = int(cpus.split("/")[1]) // 2
-        for gpu in (FULL, MIG, AMPERE, TURING):
-            if (gpu in (FULL, MIG) and node != "saxa") or (gpu == AMPERE and node != "landonia11"):
+        for gpu in gpus:
+            if (gpu.startswith("h200") and node != "saxa") or (gpu == AMPERE and node != "landonia11"):
                 continue
             g = re.escape(gpu)
             g_total = re.search(rf"gpu:{g}:(\d+)", total)

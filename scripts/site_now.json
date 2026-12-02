@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Training reached 4,000 updates. We are checking whether the later checkpoint improves road overlap and keeps the gains in car placement and motion across cuts.",
+ "text": "We are testing the same 4,000-update checkpoint with independent windows and a five-frame road crossfade. We will compare road overlap and transitions across the same five drives.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_empty_s2_2k_0346.png"
+ "img": "figs/path3_empty_s2_4k_0346.png"
 }

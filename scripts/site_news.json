@@ -1,5 +1,15 @@
 [
  {
+  "when": "2 Dec, 11:00",
+  "text": "At 4,000 updates, road overlap fell to 0.659 and car placement fell to 0.589. The model still beat Model A on all five drives, and the transitions between windows were smoother than the earlier hybrid. The clip shows distortion through the intersection.",
+  "img": "figs/path3_empty_s2_4k_0346.png",
+  "video": "videos/path3_empty_s2_4k_0346.mp4",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "2 Dec, 10:53",
   "text": "At 2,000 updates, the empty-road video model scored 0.634 for car placement and beat Model A on all five drives after the aligned traffic was added. Road overlap was 0.708, short of the 0.82 goal. The clip shows the road and lane markings breaking up at an intersection.",
   "img": "figs/path3_empty_s2_2k_0346.png",

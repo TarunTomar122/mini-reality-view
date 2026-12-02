@@ -16,10 +16,25 @@ RAW_MESH = Path("runs/path3_mesh_val")
 TRAIN = Path("runs/path3_s2/train")
 RUN = Path(os.environ.get("PATH3_MESH_ROOT", RAW_MESH))
 W, H = 512, 288
+CHASSIS_HEIGHT = .537
+CHASE_POSITION = (0, -7.5, 2.4)
+CHASE_HPR = (0, -8, 0)
 FOREGROUND = "mrv-visible-foreground"
 ASSET = {"car": "car", "truck": "truck", "trailer": "truck", "construction_vehicle": "truck",
          "bus": "bus", "pedestrian": "pedestrian", "bicycle": "bike", "motorcycle": "bike",
          "traffic_cone": "cone", "barrier": "barrier"}
+VEHICLES = {"car", "truck", "bus"}
+
+
+def vehicle_size(length):
+    # ScenarioTrafficManager selects a fixed-size model when the track first spawns.
+    if length <= 4.0:
+        return "s"
+    if length <= 5.2:
+        return "m"
+    if length <= 6.2:
+        return "l"
+    return "xl"
 
 
 @dataclass
@@ -38,12 +53,13 @@ class Track:
     xy: np.ndarray
     yaw: float
     velocity: np.ndarray
+    model: str
 
     def predict(self, tick):
         return self.xy + self.velocity * ((tick - self.tick) / 10)
 
     def pose(self, xy=None):
-        return [self.detection.asset, *(self.xy if xy is None else xy), self.yaw, *self.detection.size]
+        return [self.model, *(self.xy if xy is None else xy), self.yaw, *self.detection.size]
 
 
 def smooth(ticks, *, hold_missing=True):
@@ -72,9 +88,11 @@ def smooth(ticks, *, hold_missing=True):
                 xy = .85 * d.xy + .15 * forecast[i]
                 angle = (d.yaw - last.yaw + math.pi) % (2 * math.pi) - math.pi
                 yaw = d.yaw if abs(angle) > math.pi / 2 else last.yaw + .8 * angle
+                model = last.model
             else:
                 xy, yaw, velocity = d.xy, d.yaw, d.velocity
-            current.append(Track(tick, d, xy, yaw, velocity))
+                model = vehicle_size(d.size[1]) if d.asset in VEHICLES else d.asset
+            current.append(Track(tick, d, xy, yaw, velocity, model))
         used = set(matches.values())
         held = [p for i, p in enumerate(tracks) if i not in used and tick == p.tick + 1]
         rendered_holds = [p.pose(p.predict(tick)) for p in held] if hold_missing else []
@@ -130,6 +148,11 @@ def self_test():
     assert dict(smooth(stream[:3]))[2] == result[2]
     sealed = dict(smooth(stream, hold_missing=False))
     assert all(len(sealed[t]) == len(detections) for t, detections in stream)
+    assert [vehicle_size(length) for length in (4., 4.01, 5.2, 5.21, 6.2, 6.21)] == [
+        "s", "m", "m", "l", "l", "xl"]
+    longer = sample(32., -3.1)
+    longer.size = (2, 4.1, 1.5)
+    assert dict(smooth([(0, [sample(31., 3.1)]), (1, [longer])]))[1][0][0] == "s"
 
 
 def ground_card(parent, name, extent, z):
@@ -144,17 +167,21 @@ def ground_card(parent, name, extent, z):
     return node
 
 
-def load_models(engine):
+def load_models(engine, chassis):
     from direct.actor.Actor import Actor
     from metadrive.engine.asset_loader import AssetLoader
-    from metadrive.component.vehicle.vehicle_type import DefaultVehicle, MVehicle, XLVehicle
+    from metadrive.component.vehicle.vehicle_type import DefaultVehicle, vehicle_type
+    from types import SimpleNamespace
 
     def asset(path):
         return AssetLoader.file_path("models", *path.split("/"))
 
     def vehicle(cls, *, ego=False):
-        path, scale, offset, hpr = cls.path
-        root = engine.render.attachNewNode(cls.__name__)
+        model_path = cls.path
+        if isinstance(model_path, property):
+            model_path = model_path.__get__(SimpleNamespace(use_render_pipeline=engine.use_render_pipeline))
+        path, scale, offset, hpr = model_path
+        root = (chassis if ego else engine.render).attachNewNode(cls.__name__)
         body = engine.loader.loadModel(asset(path))
         body.reparentTo(root)
         body.setPos(*offset)
@@ -177,12 +204,7 @@ def load_models(engine):
             low, _ = root.getTightBounds()
             for node in root.getChildren():
                 node.setZ(node.getZ() - low.z)
-        return root, (cls.DEFAULT_WIDTH, cls.DEFAULT_LENGTH, cls.DEFAULT_HEIGHT)
-
-    car = vehicle(MVehicle)
-    truck = vehicle(XLVehicle)
-    ego, _ = vehicle(DefaultVehicle, ego=True)
-    ego.setPos(0, 0, 0)
+        return root
 
     def prop(path, scale, heading=0, actor=False):
         root = engine.render.attachNewNode(path)
@@ -195,16 +217,16 @@ def load_models(engine):
         model.setH(heading)
         low, _ = root.getTightBounds()
         model.setZ(-low.z)
-        return root, None
+        return root
 
     models = {
-        "car": car, "truck": truck, "bus": truck,
+        **{size: vehicle(vehicle_type[size]) for size in ("s", "m", "l", "xl")},
         "pedestrian": prop("pedestrian/scene.gltf", (.01, .01, .01), 90, actor=True),
         "bike": prop("bicycle/scene.gltf", (.15, .15, .15)),
         "cone": prop("traffic_cone/scene.gltf", (.02, .02, .025)),
         "barrier": prop("barrier/scene.gltf", (.7, .7, .7), -90),
     }
-    return models, ego
+    return models, vehicle(DefaultVehicle, ego=True)
 
 
 def matte_pass(engine, camera, ego, ego_mask, scale):
@@ -303,7 +325,9 @@ def render(scene, preview_tick, *, hybrid=False, training=False):
         camera = engine.get_sensor("rgb")
         camera.lens.setFov(60, 2 * math.degrees(math.atan(math.tan(math.radians(30)) * H / W)))
         camera.lens.setNear(.2)
-        camera.track(engine.origin, [0, -7.5, 2.4], [0, -8, 0])
+        chassis = engine.render.attachNewNode("level ego chassis")
+        chassis.setZ(CHASSIS_HEIGHT)
+        camera.track(chassis, CHASE_POSITION, CHASE_HPR)
 
         terrain = engine.terrain
         # The road is flat throughout the detector range. Keep the installed terrain heightfield beyond it.
@@ -336,11 +360,11 @@ def render(scene, preview_tick, *, hybrid=False, training=False):
             """), 10)
         road.setShaderInput("road_rgb", tex)
         road.setShaderInput("render_scale", float(scale))
-        models, ego = load_models(engine)
+        models, ego = load_models(engine, chassis)
         # Preserve the key-relative bumper over the ground while depth-testing all ego parts.
         ego_mask = BitMask32.bit(20)
         for node in engine.render.getChildren():
-            if node != ego:
+            if node != chassis:
                 node.hide(ego_mask)
         ego.hide(camera.cam.node().getCameraMask())
         ego_camera = Camera("ego foreground")
@@ -357,7 +381,7 @@ def render(scene, preview_tick, *, hybrid=False, training=False):
         if hybrid:
             matte, tag = matte_pass(engine, camera, ego, ego_mask, scale)
         instances = {asset: [] for asset in models}
-        for model, _ in models.values():
+        for model in models.values():
             model.detachNode()
 
         for i, t in enumerate(requested):
@@ -366,21 +390,19 @@ def render(scene, preview_tick, *, hybrid=False, training=False):
                 for node in pool:
                     node.hide()
             counts = dict.fromkeys(models, 0)
-            for asset, x, y, yaw, width, length, height in poses[t]:
+            for asset, x, y, yaw, _width, length, _height in poses[t]:
+                if asset in VEHICLES:
+                    asset = vehicle_size(length)
                 index = counts[asset]
                 counts[asset] += 1
                 pool = instances[asset]
-                model, size = models[asset]
                 if index == len(pool):
-                    pool.append(model.copyTo(engine.origin))
+                    pool.append(models[asset].copyTo(engine.origin))
                     if hybrid:
                         pool[-1].setTag(tag, FOREGROUND)
                 node = pool[index]
                 node.setPos(-y, x, 0)
                 node.setH(math.degrees(yaw))
-                if size is not None:
-                    vehicle_scale = np.array([width, length, height]) / size
-                    node.setScale(*np.clip(vehicle_scale, [.72, .72, .72], [1.4, 2.4, 1.5]))
                 node.show()
 
             with Image.open(road_input / scene / f"{stem}.png") as canvas:
@@ -392,8 +414,8 @@ def render(scene, preview_tick, *, hybrid=False, training=False):
             tex.setRamImageAs(np.ascontiguousarray(rgba[::-1]).tobytes(), "RGBA")
             if i == 0:
                 engine.graphicsEngine.renderFrame()
-            image = camera.perceive(to_float=False, new_parent_node=engine.origin,
-                                    position=[0, -7.5, 2.4], hpr=[0, -8, 0])
+            image = camera.perceive(to_float=False, new_parent_node=chassis,
+                                    position=CHASE_POSITION, hpr=CHASE_HPR)
             rgb = np.ascontiguousarray(image[..., ::-1])
             outputs = {f"{stem}.png": rgb}
             if hybrid:

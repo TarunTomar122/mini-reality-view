@@ -25,13 +25,14 @@ SHADES = np.array([0.55, 1.08, 0.78, 0.88, 0.69, 0.83])
 VEHICLES = {"car", "truck", "bus", "trailer", "construction_vehicle"}
 ROAD_MODEL = "nvidia/segformer-b5-finetuned-cityscapes-1024-1024"
 H, W = carmap.H, carmap.W
+CHASSIS_HEIGHT = .537
 
 
 def ground_grid():
     v, u = np.indices((H, W), dtype=np.float32) + 0.5
     right, up = (u - W / 2) / carmap._f, (H / 2 - v) / carmap._f
     ray_z = -carmap._sp + up * carmap._cp
-    depth = np.divide(-2.4, ray_z, out=np.full_like(ray_z, np.inf), where=ray_z < -1e-5)
+    depth = np.divide(-(2.4 + CHASSIS_HEIGHT), ray_z, out=np.full_like(ray_z, np.inf), where=ray_z < -1e-5)
     z = np.where(np.isfinite(depth), depth, 0)
     ground = np.stack([-7.5 + z * (carmap._cp + up * carmap._sp), -z * right, np.zeros_like(z)], -1)
     return ground, depth
@@ -40,7 +41,7 @@ def ground_grid():
 GROUND, DEPTH = ground_grid()
 
 
-def road_projection(calib, *, min_incidence=.065, max_distance=30):
+def road_projection(calib, *, min_incidence=.035, max_distance=45):
     """Inverse-map the chase ground pixels into a fixed calibrated rig camera."""
     rel = GROUND - np.asarray(calib["translation"])
     cam = rel @ Quaternion(calib["rotation"]).rotation_matrix
@@ -124,7 +125,8 @@ def check_geometry():
     assert np.min(carmap.chase_coordinates(corners)[:, 2]) < .2
     carmap.paint_box(z, ids, corners, 0, crop=0)
     assert (ids == 0).any() and z[ids == 0].min() >= .2 - 1e-7
-    ground, _ = carmap.project(GROUND[224, 192][None], crop=0)
+    # carmap.project takes chassis coordinates, while the real-camera homographies take road coordinates.
+    ground, _ = carmap.project(GROUND[224, 192][None] - [0, 0, CHASSIS_HEIGHT], crop=0)
     np.testing.assert_allclose(ground[0], [192.5, 224.5], atol=1e-4)
 
 

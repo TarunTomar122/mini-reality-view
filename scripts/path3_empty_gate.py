@@ -8,6 +8,7 @@ from path3_s2_integrity import read, sha256, verify_series
 
 ROOT = Path("runs/path3_empty_s2")
 OUT = ROOT / "gate0"
+ALIGNED = ROOT / "gate0-aligned"
 M1 = Path("runs/path3_m1")
 MESH = Path("runs/path3_mesh_s2")
 TRAIN = Path("runs/path3_train")
@@ -60,21 +61,21 @@ def capture_audit(scene, folder="val", manifest=None, prefix=None):
     return result
 
 
-def gate(scene):
+def pack_gate(scene, *, aligned=False):
     import numpy as np
     from PIL import Image
     import torch
 
     from mrv.carmap import CROP, H, W
-    from path3_mesh_ablation import STILLS, score
+    from path3_mesh_ablation import STILLS
     from path3_mesh_s2 import composite
     from path3_panels import open_rgb, sheet
 
     audit = capture_audit(scene)
-    root = OUT / "parts" / scene
-    rgb_dir = root / "rgb"
-    rgb_dir.mkdir(parents=True, exist_ok=True)
-    mattes = MESH / "val-sealed/controls" / scene
+    output = ALIGNED if aligned else OUT
+    root = output / "parts" / scene
+    root.mkdir(parents=True, exist_ok=True)
+    mattes = (ALIGNED if aligned else MESH) / "val-sealed/controls" / scene
     name = f"{scene}_s0"
     reference = torch.load(M1 / "a-latents" / f"{name}.pt", map_location="cpu", weights_only=True)
     ticks = reference["ticks"].tolist()
@@ -82,25 +83,105 @@ def gate(scene):
     stems = [f"t{tick:04d}" for tick in ticks]
     mesh_digest = verify_series(mattes, [f"{stem}{suffix}.png" for stem in stems for suffix in ("", ".matte")])
     frames = np.empty((len(ticks), H, W, 3), dtype=np.uint8)
-    panels = OUT / "panels"
-    panels.mkdir(exist_ok=True)
+    raw_frames = np.empty_like(frames) if aligned else None
+    panels = output / "panels"
+    panels.mkdir(parents=True, exist_ok=True)
     for i, (tick, stem) in enumerate(zip(ticks, stems, strict=True)):
         raw = open_rgb(mattes / f"{stem}.png")
         empty = open_rgb(OUT / "val/keys" / scene / f"{stem}.png")
         with Image.open(mattes / f"{stem}.matte.png") as matte:
             assert matte.mode == "RGBA"
             frames[i] = composite(np.asarray(raw), np.asarray(matte), np.asarray(empty))
+        if aligned:
+            raw_frames[i] = np.asarray(raw)
         if tick == STILLS[scene]:
             key = open_rgb(M1 / "keys" / scene / f"{stem}.jpg")
             cells = (raw, empty, Image.fromarray(frames[i]), key)
-            sheet(cells, scene, tick, True, ("2x Raw Mesh", "Empty Game Key", "Oracle Composite", "Game Key"), "").save(
-                panels / f"{scene}_{stem}.png")
-    path = rgb_dir / f"{name}.pt"
+            if aligned:
+                def ego_bounds(image):
+                    r, g, b = np.asarray(image)[170:, 180:333].transpose(2, 0, 1)
+                    y, x = np.where((r >= 45) & (r >= 1.5 * g) & (r >= 1.4 * b))
+                    return [int(x.min() + 180), int(y.min() + 170), int(x.max() + 180), int(y.max() + 170)]
+
+                raw_bounds, key_bounds = ego_bounds(raw), ego_bounds(empty)
+                delta = max(abs(a - b) for a, b in zip(raw_bounds, key_bounds, strict=True))
+                assert delta <= 1 and raw_bounds[-1] == H - 1, (scene, tick, raw_bounds, key_bounds)
+                write_json(root / "ego-alignment.json", {"tick": tick, "aligned_2x_raw": raw_bounds,
+                                                        "empty_game_key": key_bounds, "max_delta_px": delta})
+            label = "Aligned 2x Raw Mesh" if aligned else "2x Raw Mesh"
+            still_scene = scene.removeprefix("scene-") if aligned else scene
+            sheet(cells, scene, tick, True, (label, "Empty Game Key", "Oracle Composite", "Game Key"), "").save(
+                panels / f"{still_scene}_{stem}.png")
     metadata = {field: reference[field] for field in ("ticks", "ok", "hard", "restart")}
-    torch.save(metadata | {"rgb": torch.from_numpy(np.ascontiguousarray(frames[:, CROP:].transpose(0, 3, 1, 2))),
-                           "method": "2x mesh over empty game key", "control_sha256": mesh_digest}, path)
-    score(root, scene, path)
+    variants = ((root / "aligned_gate0", frames), (root / "aligned_2x_raw", raw_frames)) if aligned else ((root, frames),)
+    for dest, rgb in variants:
+        path = dest / "rgb" / f"{name}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(metadata | {"rgb": torch.from_numpy(np.ascontiguousarray(rgb[:, CROP:].transpose(0, 3, 1, 2))),
+                               "method": dest.name if aligned else "2x mesh over empty game key",
+                               "control_sha256": mesh_digest}, path)
     write_json(root / "capture-audit.json", audit)
+
+
+def score_gate(scene, variant=None):
+    from path3_mesh_ablation import score
+
+    root = (OUT if variant is None else ALIGNED) / "parts" / scene
+    if variant is not None:
+        root /= variant
+    score(root, scene, root / "rgb" / f"{scene}_s0.pt")
+
+
+def merge_aligned():
+    from mrv.carmap import CROP
+    from path3_mesh_eval import METRICS, RGB_SHA, SCORER_SHA
+
+    old_gate = read(OUT / "summary.json")
+    old_raw = read(MESH / "eval/step-02000-ablation/summary.json")
+    for source in (old_gate, old_raw):
+        assert (source["seed"], source["top_crop_rows"], source["signed_placement_ticks"]) == (0, CROP, 199)
+        assert source["score_rgb_sha256"] == RGB_SHA and source["scorer_sha1_prefix"] == SCORER_SHA
+    baseline = read(M1 / "model_a_signed.json")
+    scenes = read(M1 / "split.json")["scenes"]
+    assert len(scenes) == 5 and set(scenes) == set(old_gate["drives"]) == set(old_raw["drives"])
+    drives = {}
+    for scene in scenes:
+        root = ALIGNED / "parts" / scene
+        name = f"{scene}_s0"
+        base = baseline["drives"][name]
+        entries = {"old_2x_raw": old_raw["drives"][scene]["raw_2x"], "old_gate0": old_gate["drives"][scene],
+                   "model_a": base}
+        for variant in ("aligned_2x_raw", "aligned_gate0"):
+            dest = root / variant
+            score = read(dest / "score.json")
+            binding = score["binding"]
+            assert binding["score_rgb"] == RGB_SHA and binding["temporal_metrics"] == baseline["binding"]["temporal_metrics"]
+            assert binding["weights"] == baseline["binding"]["weights"] and binding["bound_before_scoring"]
+            assert binding["inputs"] == {f"{name}.pt": sha256(dest / "rgb" / f"{name}.pt")}
+            measured = score["drives"][name]
+            assert measured["scorer_sha"] == SCORER_SHA
+            assert all(measured[field] == base[field] for field in ("ticks", "accepted", "placement_ticks"))
+            entries[variant] = measured
+        ticks = base["placement_ticks"]
+        assert ticks == old_raw["drives"][scene]["placement_ticks"] == entries["old_gate0"]["placement_ticks"]
+        assert all(base[m] == old_raw["drives"][scene]["model_a"][m] for m in METRICS)
+        ego = read(root / "ego-alignment.json")
+        assert ego["max_delta_px"] <= 1
+        capture = read(root / "capture-audit.json")
+        assert capture == entries["old_gate0"]["capture"] and capture["traffic_roots_visible_during_empty"] == 0
+        drives[scene] = {"placement_ticks": ticks, "ego_alignment": ego,
+                         **{variant: {m: row[m] for m in METRICS} for variant, row in entries.items()}}
+    count = sum(len(d["placement_ticks"]) for d in drives.values())
+    assert count == 199 and CROP == 32
+    macro = {variant: {m: mean(row[variant][m] for row in drives.values()) for m in METRICS} for variant in entries}
+    oracle = macro["aligned_gate0"]
+    gates = {"car_f1": oracle["car_f1"] >= .53, "road_iou": oracle["road_iou"] >= .85}
+    write_json(ALIGNED / "summary.json", {
+        "seed": 0, "top_crop_rows": CROP, "signed_placement_ticks": count, "scorer_sha1_prefix": SCORER_SHA,
+        "score_rgb_sha256": RGB_SHA, "macro": macro, "numeric_gates": gates, "passed": all(gates.values()),
+        "drives": drives,
+    })
+    print("ALIGNED_EMPTY_ROAD_ORACLE", oracle, gates, flush=True)
 
 
 def merge():
@@ -243,6 +324,11 @@ if __name__ == "__main__":
     audit_command.add_argument("--record", type=Path)
     commands.add_parser("gate").add_argument("scene")
     commands.add_parser("merge")
+    commands.add_parser("aligned-pack").add_argument("scene")
+    cmd = commands.add_parser("aligned-score")
+    cmd.add_argument("scene")
+    cmd.add_argument("variant", choices=("aligned_gate0", "aligned_2x_raw"))
+    commands.add_parser("aligned-merge")
     cmd = commands.add_parser("road")
     cmd.add_argument("shard", type=int)
     cmd.add_argument("shards", type=int)
@@ -257,7 +343,14 @@ if __name__ == "__main__":
         if args.record:
             write_json(args.record, {"scene": args.scene, **audit})
     elif args.mode == "gate":
-        gate(args.scene)
+        pack_gate(args.scene)
+        score_gate(args.scene)
+    elif args.mode == "aligned-pack":
+        pack_gate(args.scene, aligned=True)
+    elif args.mode == "aligned-score":
+        score_gate(args.scene, args.variant)
+    elif args.mode == "aligned-merge":
+        merge_aligned()
     elif args.mode == "road":
         road(args.shard, args.shards)
     elif args.mode == "road-merge":

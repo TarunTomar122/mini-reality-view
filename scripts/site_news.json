@@ -1,5 +1,14 @@
 [
  {
+  "when": "2 Dec, 22:58",
+  "text": "First look at the real-look model after training on real photos (only 250 steps, right column). It is learning the real look: the smeared walls, ghost trees and the holes are being redrawn as real-looking street, kerbs and asphalt (see 0396, 0043). Not there yet: a warm colour cast, softer detail, some cars change shape, and our red car is gone (it will be pasted back as a 3D model). Training continues to 3,000 steps with a check every 250-500.",
+  "img": "figs/realook_u250_compare.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "2 Dec, 19:18",
   "text": "Back to the real-look model (real cameras in, a real-looking chase view out), now chasing quality. Step 1: clean what we feed it. The splatting render used a white background (white lace around every tree), kept 'in-between' points at object edges (the streaks), and turned the car right behind us into a grey glacier in the rain. Fixed all three without retraining: left column before, middle column after. Next: teach it on real photos so it repairs what is left instead of copying it.",
   "img": "figs/realook_step0_compare.jpg",

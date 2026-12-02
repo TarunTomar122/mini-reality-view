@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -135,9 +136,25 @@ def real_inputs(directory, scene):
     if alpha.shape != (len(selected), KH, KW) or full["rgb"].shape != (len(selected), 3, KH, KW):
         raise ValueError(f"{scene}: Expected uncropped FF-GS RGB and opacity")
     delta = (raw["rgb"][selected].float() - full["rgb"][selected, :, CROP:].float()).abs().mean().item()
-    if delta >= 0.5:
+    clean = json.loads((directory / "timing.json").read_text()).get("clean")
+    if delta >= 0.5 and not clean:  # the clean pass changes pixels on purpose
         raise ValueError(f"{scene}: FF-GS rerender RGB MAE {delta:g}/255")
-    return raw, full["rgb"].permute(0, 2, 3, 1).contiguous().numpy(), alpha.numpy() >= ALPHA_THRESHOLD, delta
+    return raw, full["rgb"].permute(0, 2, 3, 1).contiguous().numpy(), real_coverage(alpha.numpy()), delta
+
+
+def coverage_settings():
+    # Real-look quality pass: a stricter opacity and an eroded edge turn soft splat borders into holes to repaint.
+    return float(os.environ.get("MRV_ALPHA_THRESHOLD", ALPHA_THRESHOLD)), int(os.environ.get("MRV_COVER_ERODE", 0))
+
+
+def real_coverage(alpha):
+    threshold, erode = coverage_settings()
+    coverage = alpha >= threshold
+    if erode:
+        from scipy.ndimage import binary_erosion
+
+        coverage = binary_erosion(coverage, structure=np.ones((1, 2 * erode + 1, 2 * erode + 1), bool))
+    return coverage
 
 
 def window_assignment(length):
@@ -203,7 +220,9 @@ def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *,
         paths = [Path("data/nuscenes_full") / name for name in manifest[tick]["files"]]
         with Image.open(KEYS / scene / f"t{tick:04d}.jpg") as key:
             frame = panel(camera_grid(paths), rgb[i], coverage[i], key.convert("RGB"), output[i],
-                          ("Real cameras", "FF-GS control · opacity ≥ 0.10", "Game key",
+                          ("Real cameras", "FF-GS control · opacity ≥ {:.2f}{}".format(
+                               coverage_settings()[0], f" − {coverage_settings()[1]} px" if coverage_settings()[1] else ""),
+                           "Game key",
                            "VACE mixed" if stills_only else "VACE aligned"),
                           f"{scene} | tick {tick:04d}")
         if i in stills:

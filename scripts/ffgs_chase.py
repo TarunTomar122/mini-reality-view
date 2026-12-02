@@ -22,7 +22,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from mrv import carmap
-from mrv.guide import CROP as CROP_TOP, KH, KW, K_CHASE, SceneIndex, chase_cam_to_ego, key_image
+from mrv.guide import CROP as CROP_TOP, EGO_BOX, KH, KW, K_CHASE, SceneIndex, chase_cam_to_ego, key_image
 from mrv.nusc import CAMS, CHASES, chase_camera, ego_to_world, sensor_to_world
 from stage1_preview import font, montage
 
@@ -31,6 +31,14 @@ SOURCE_WH = (640, 352)
 CHASE_WH = (KW, KH)
 PIN = "5d0a2c7d6a6358f55318faac80e351cf75dff032"
 BG = [1.0, 1.0, 1.0]
+# --clean (real-look quality pass): render over black and un-premultiply, and drop splats that cannot belong in
+# the chase view: inside our own car, at the chase lens, nearly transparent, or "flying pixels" whose depth sits
+# between a foreground edge and the background (a big depth jump among 3x3 neighbours), which smear into streaks
+# when seen from behind the car. DrivingForward caps every splat at 1 cm, so size-based culling does not apply.
+CLEAN_BG = [0.0, 0.0, 0.0]
+LENS_CLEARANCE_M = 1.8
+FLYING_RELATIVE_SPREAD = 0.25
+FAINT_OPACITY = 0.05
 MANIFEST = ROOT / "data/temporal_manifest.json"
 KEYS = ROOT / "data/sim/keys_tpv10"
 BASE = ROOT / "runs/troll/A20k_indep_dev"
@@ -70,7 +78,9 @@ def camera_check(scene, tick, out):
 
 
 class SingleFrame:
-    def __init__(self, repo, weights, chase):
+    def __init__(self, repo, weights, chase, clean=False):
+        self.clean = clean
+        self.cull_stats = {}
         sys.path[:0] = [str(repo / sub) for sub in ("", "external/packnet_sfm", "external/dgp")]
         from einops import rearrange
         from models import DrivingForwardModel
@@ -139,13 +149,28 @@ class SingleFrame:
             self.model.get_gaussian_data(inputs, out, cam)
             g = out["cam", cam]
             valid = g["pts_valid", 0, 0][0]
+            if self.clean:
+                valid = valid & ~flying_pixels(g["depth", 0, 0]).reshape(valid.shape)
             xyz = g["xyz", 0, 0][0]
             rotation = g["rot_maps", 0, 0][0].permute(1, 2, 0).reshape(-1, 4)
             scale = g["scale_maps", 0, 0][0].permute(1, 2, 0).reshape(-1, 3)
             opacity = g["opacity_maps", 0, 0][0].permute(1, 2, 0).reshape(-1, 1)
             sh = self.rearrange(g["sh_maps", 0, 0][0], "p s r rgb sh -> (p s r) sh rgb")
             clouds.append(tuple(field[valid] for field in (xyz, rotation, scale, opacity, sh)))
-        return tuple(torch.cat(fields) for fields in zip(*clouds)), out
+        fields = tuple(torch.cat(fields) for fields in zip(*clouds))
+        return (self.cull(fields) if self.clean else fields), out
+
+    def cull(self, fields):
+        xyz, _, _, opacity, _ = fields
+        x, y, z = xyz.unbind(-1)
+        ego = (x > EGO_BOX["x"][0]) & (x < EGO_BOX["x"][1]) & (y.abs() < EGO_BOX["y"]) & (z < EGO_BOX["z"])
+        eye = torch.as_tensor(self.chase[4], dtype=xyz.dtype, device=xyz.device)
+        lens = (xyz - eye).norm(dim=-1) < LENS_CLEARANCE_M
+        faint = opacity.reshape(-1) < FAINT_OPACITY
+        keep = ~(ego | lens | faint)
+        self.cull_stats = {name: int(mask.sum()) for name, mask in
+                           (("kept", keep), ("ego", ego), ("lens", lens), ("faint", faint))}
+        return tuple(field[keep] for field in fields)
 
     def target(self, k, extr, eye, wh):
         w, h = wh
@@ -159,7 +184,7 @@ class SingleFrame:
         w, h = wh
         xyz, rotation, scale, opacity, sh = fields
         return self.render_gaussians(fx, fy, h, w, view, projection, center,
-                                     xyz, None, rotation, scale, opacity, sh, BG)
+                                     xyz, None, rotation, scale, opacity, sh, CLEAN_BG if self.clean else BG)
 
     def coverage(self, fields, target, wh):
         fx, fy, view, projection, center = target
@@ -201,6 +226,8 @@ class SingleFrame:
         torch.cuda.synchronize()
         inferred = time.perf_counter()
         frame = self.render(fields, self.chase, CHASE_WH)[:, crop_top:, :]
+        if self.clean:
+            frame = unpremultiply(frame, self.coverage(fields, self.chase, CHASE_WH)[crop_top:])
         torch.cuda.synchronize()
         rendered = time.perf_counter()
         alpha = None
@@ -209,6 +236,20 @@ class SingleFrame:
             assert torch.isfinite(alpha).all() and 0 <= alpha.min() <= alpha.max() <= 1.00001
             alpha = (alpha.half() if crop_top else alpha).cpu()
         return u8(frame), (inferred - start, rendered - start), alpha
+
+
+def flying_pixels(depth):
+    # Max minus min depth over each 3x3 neighbourhood, relative to the pixel's own depth.
+    d = depth.reshape(depth.shape[-2:]).float()
+    pad = torch.nn.functional.pad(d[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    h, w = d.shape
+    near = torch.stack([pad[dy:dy + h, dx:dx + w] for dy in range(3) for dx in range(3)])
+    return (near.amax(0) - near.amin(0)) / d.clamp(min=1e-3) > FLYING_RELATIVE_SPREAD
+
+
+def unpremultiply(frame, alpha):
+    # Splats drawn over black carry colour times opacity; dividing restores the true colour at soft edges.
+    return torch.where(alpha > .02, frame / alpha.clamp(min=.02), torch.zeros_like(frame)).clamp(0, 1)
 
 
 def u8(tensor):
@@ -280,7 +321,15 @@ def infer(a):
             inputs = batch(tick_geometry(SceneIndex(nusc, a.scene), row))
         fields, outputs = model.predict(inputs)
         model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
-        rgb_image(u8(model.render(fields, model.chase, CHASE_WH)[:, CROP_TOP:])).save(a.out / "chase.png")
+        if a.clean:
+            # The round trip checks the stock renderer, so switch to the clean pass only after it.
+            model.clean = True
+            fields, outputs = model.predict(inputs)
+            print(f"CULL {model.cull_stats}", flush=True)
+        chase = model.render(fields, model.chase, CHASE_WH)[:, CROP_TOP:]
+        if a.clean:
+            chase = unpremultiply(chase, model.coverage(fields, model.chase, CHASE_WH)[CROP_TOP:])
+        rgb_image(u8(chase)).save(a.out / "chase.png")
         if a.alpha:
             alpha = model.coverage(fields, model.chase, CHASE_WH)[CROP_TOP:]
             Image.fromarray(u8(alpha).numpy()).save(a.out / "alpha.png")
@@ -295,12 +344,16 @@ def infer(a):
     fields, outputs = model.predict(inputs)
     smoke = model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
     del fields, outputs, inputs
+    model.clean = a.clean  # after the stock-renderer round trip
     (a.out / "rgb").mkdir(exist_ok=a.full_alpha)
     crop_top = 0 if a.full_alpha else CROP_TOP
     timing = {"device": torch.cuda.get_device_name(0), "torch": torch.__version__, "revision": revision,
               "weights_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in (weights / "depth_net.pth", weights / "gs_net.pth")},
-              "roundtrip": smoke, "chase": a.chase, "crop_top": crop_top, "drives": {}}
+              "roundtrip": smoke, "chase": a.chase, "crop_top": crop_top, "drives": {},
+              "clean": dict(background=CLEAN_BG, lens_clearance_m=LENS_CLEARANCE_M,
+                            flying_relative_spread=FLYING_RELATIVE_SPREAD, faint_opacity=FAINT_OPACITY,
+                            ego_box=EGO_BOX) if a.clean else None}
     for scene in DRIVES:
         path = BASE / f"{scene}_s0.pt"
         if scene in DRIVES[3:] and (not path.exists() or scene not in manifest):
@@ -332,6 +385,8 @@ def infer(a):
             image, elapsed[tick], alpha = model.chase_frame(inputs, a.alpha, crop_top)
             if a.alpha:
                 ref["alpha"][i] = alpha
+            if a.clean and tick % 25 == 0:
+                print(f"CULL {scene} t{tick:04d} {model.cull_stats}", flush=True)
             if scene == DRIVES[0] and len(elapsed) == 1:
                 peak_gib = torch.cuda.max_memory_allocated() / 2**30
                 print(f"CHASE_OK {scene} tick={tick} peak_allocated_gib={peak_gib:.2f}", flush=True)
@@ -419,6 +474,8 @@ def main():
     p.add_argument("--alpha", action="store_true", help="Save accumulated opacity with the RGB")
     p.add_argument("--full-alpha", action="store_true", help="Export uncropped TPV RGB and opacity for VACE")
     p.add_argument("--chase", choices=("tpv", "low"), default="tpv")
+    p.add_argument("--clean", action="store_true",
+                   help="Render over black, un-premultiply, and cull ego / lens / faint / flying-pixel splats")
     p.add_argument("--camera-check", action="store_true", help="Save the TPV ego-hull overlay without running inference")
     a = p.parse_args()
     if a.full_alpha:

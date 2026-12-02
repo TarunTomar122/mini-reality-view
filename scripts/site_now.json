@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "The mesh video polish finished at 2,000 updates. Car placement improved to 0.534 across five held-out drives. Road overlap and stray car detections missed their targets.",
+ "text": "The ground cleanup test is complete. The video polish still leads on car placement. The 8-pixel cleanup scored lower and left road overlap almost unchanged.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_mesh_s2_2k_0098.png"
+ "img": "figs/path3_mesh_ablation_0346.png"
 }

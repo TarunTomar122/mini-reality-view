@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Camera-only view with steadier traffic over the saved road video. On five unseen drives, car placement is 0.678 and road overlap is 0.800.",
+ "text": "Version 1 passed its final exam on 5 never-seen drives: camera-only, beats our old best on car placement on all 5 (0.52 vs 0.31). Now building version 2: real cast shadows, correctly shaped barriers, walking pedestrians, and next a true 3D road drawn from a camera-only map model instead of painted by the video model.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_empty_s2_smooth_0098.png"
+ "img": "figs/virgin5_0905.jpg"
 }

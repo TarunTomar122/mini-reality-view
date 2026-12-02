@@ -2744,3 +2744,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-02 14:38 UTC — Frozen Path 3 comparison blocked by missing causal tick
 - All five dense key renders completed with 985 frames. Scene-0558 has 201 Model A ticks and 200 complete causal rig bundles. Model A accepts tick 0, where four camera exposures arrive after the target timestamp. The frozen tracker and crossfade require an input at tick 0.
 - Stopped the remaining Teaching jobs before signed scoring or VACE rollout. Preserved the five-drive split and pulled the manifest evidence to `pulled/path3_virgin5/compatibility-blocker.json`. Added a manifest preflight that rejects an incomplete tick grid before downstream jobs.
+
+## 2026-12-02 14:43 UTC — Sealed Path 3 comparison resumed
+- Preserved the frozen five-drive split and verified all 985 existing game keys. The approved causal rule uses ticks 1–200 on scene-0558 and 0–195 on the other four. Excludes tick 0 from all three scene-0558 comparison scores and records the original Model A score separately.
+- Submitted Teaching jobs 3766787–3766791. Kept the signed scorer, model weights, smoothing, and stride-12 / five-frame crossfade settings.

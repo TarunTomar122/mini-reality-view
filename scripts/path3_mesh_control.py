@@ -168,7 +168,7 @@ def observation_stream(scene, *, training=False):
     boxes = read((Path("runs/path3_train") if training else M1) / f"{scene}-boxes.json")
 
     ticks = [r["tick"] for r in rows]
-    assert ticks == list(range(ticks[0], ticks[-1] + 1)) and ticks[0] in ((0, 1) if training else (0,))
+    assert ticks == list(range(ticks[0], ticks[-1] + 1)) and ticks[0] in (0, 1)
     for row in rows:
         t = row["tick"]
         frame = boxes[f"{scene}/t{t:04d}"]

@@ -48,7 +48,7 @@ def crossfade(output, generated, start, length):
 
 
 @torch.inference_mode()
-def rollout(scene, part):
+def rollout(scene, part, *, reference_root=None):
     identity = eval_identity(RUN, STEP, scene, check_contents=True)
     road_digest = verify_series(anchored.VAL / "road" / scene)
     identity |= {"road_sha256": road_digest, "method": METHOD, "stride": STRIDE, "overlap": OVERLAP,
@@ -59,10 +59,13 @@ def rollout(scene, part):
         assert all(rgb[key] == value for key, value in identity.items())
         assert rgb["full_sha256"] == sha256(part / "full.pt") and rgb["empty_sha256"] == sha256(part / "empty.pt")
         return rgb["joins"]
-    reference = torch.load(base.M1 / "a-latents" / f"{scene}_s0.pt", map_location="cpu", weights_only=True)
-    length = len(reference["ticks"])
-    assert reference["ticks"].tolist() == list(range(length)) and OVERLAP == 5
-    road = anchored.frames_from(anchored.VAL / "road", scene, range(length))
+    reference = torch.load((reference_root or base.M1 / "a-latents") / f"{scene}_s0.pt",
+                           map_location="cpu", weights_only=True)
+    causal_ticks = reference["ticks"].tolist()
+    length = len(causal_ticks)
+    assert causal_ticks[0] in (0, 1) and causal_ticks == list(range(causal_ticks[0], causal_ticks[0] + length))
+    assert OVERLAP == 5
+    road = anchored.frames_from(anchored.VAL / "road", scene, causal_ticks)
     state = torch.load(anchored.FIT / f"checkpoint-{STEP:05d}.pt", map_location="cpu", weights_only=True)
     assert state["step"] == STEP and all(state["identity"][key] == value for key, value in anchored.sources().items())
     model, params, text, _ = base.model_and_adapter()
@@ -81,15 +84,15 @@ def rollout(scene, part):
         generated = base.vace.sample_rgb(model, vae, condition, text, settings)
         if start:
             assert filled == start + OVERLAP
-            joins.extend([start, start + OVERLAP])
+            joins.extend([causal_ticks[start], causal_ticks[start + OVERLAP]])
         filled = crossfade(empty, generated, start, length)
         print("CROSSFADE", scene, start, filled, length, flush=True)
         if filled == length:
             break
     assert filled == length
-    raw = anchored.frames_from(anchored.VAL / "controls", scene, range(length))
+    raw = anchored.frames_from(anchored.VAL / "controls", scene, causal_ticks)
     matte = []
-    for tick in range(length):
+    for tick in causal_ticks:
         with Image.open(anchored.VAL / "controls" / scene / f"t{tick:04d}.matte.png") as image:
             assert image.mode == "RGBA" and image.size == base.SIZE
             matte.append(np.asarray(image))

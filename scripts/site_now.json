@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "The ground cleanup test is complete. The video polish still leads on car placement. The 8-pixel cleanup scored lower and left road overlap almost unchanged.",
+ "text": "The aligned renders passed the five-drive check. We are exporting empty game roads and camera-only road controls across 144 training drives for the next video model.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_mesh_ablation_0346.png"
+ "img": "figs/path3_gate0_aligned_0560.png"
 }

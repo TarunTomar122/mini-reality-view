@@ -1,5 +1,14 @@
 [
  {
+  "when": "2 Dec, 08:49",
+  "text": "Grounding traffic and using the game's fixed vehicle sizes improved car placement on five validation drives. The raw render scored 0.679. On an empty game road, the same traffic scored 0.681 for car placement and 0.870 for road overlap, clearing both targets. The still shows the corrected truck and cars on drive 0560.",
+  "img": "figs/path3_gate0_aligned_0560.png",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "2 Dec, 07:05",
   "text": "On five held-out drives, the sharper raw mesh scored 0.503 for car placement and the video polish scored 0.534. Restoring camera road and clearing an 8-pixel border dropped the score to 0.471. Road overlap barely changed and stray car detections increased. The still shows the restored road markings and visible seams.",
   "img": "figs/path3_mesh_ablation_0346.png",

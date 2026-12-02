@@ -1,5 +1,14 @@
 [
  {
+  "when": "2 Dec, 18:01",
+  "text": "Found why the road vanished next to big trucks in the 3D version. To ignore pixels hidden by a car, we project its 3D box into each camera, but when the box reached behind a camera the maths blew it up, so the front cameras (which can't even see the truck) were 100% ignored. Cutting the box at the camera fixes it: the truck stays masked, the road comes back (road area 350 m2 -> 830-940 m2, the same as the frames without the truck) and it no longer flickers when the truck detection drops out. Still missing: the crosswalk and the wider junction ahead.",
+  "img": "figs/v2_maskfix_0560_t0040.jpg",
+  "video": "videos/v2_maskfix_0560.mp4",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "2 Dec, 16:02",
   "text": "Final exam passed. We ran the frozen system, with no retraining or tweaks, on 5 brand-new official test drives that had been locked away since the start and never used for training, tuning or picking models (drives chosen by a fixed rule before anything ran). Six real cameras in, game-style chase view out. Car placement: 0.52 for our camera-only video version and 0.50 for the plain 3D drawing, vs 0.31 for our old best model (Model A); ours wins on all 5 drives. About half the made-up cars (1.10 vs 1.99) and less flicker. Road match 0.87 vs Model A's 0.88, about even. This clip is a rainy drive. Honest notes: the video model works in 17-frame clips (1.7 s) that overlap, so inside a clip it sees a little ahead; on one drive the first frame was skipped for all three systems alike because not all six cameras had fired yet. Checked by an independent reviewer before publishing.",
   "img": "figs/virgin5_0905.jpg",

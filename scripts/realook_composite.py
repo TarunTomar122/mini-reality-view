@@ -20,7 +20,12 @@ W, H = 512, 288
 
 def make_sprite(beauty, matte, out):
     rgb = np.asarray(Image.open(beauty).convert("RGB")).astype(np.float32) / 255
-    alpha = 1 - np.asarray(Image.open(matte))[..., 3].astype(np.float32) / 255  # matte alpha 0 = foreground
+    matte_rgba = np.asarray(Image.open(matte)).astype(np.float32) / 255
+    alpha = 1 - matte_rgba[..., 3]  # matte alpha 0 = foreground
+    # At partly covered edge pixels the beauty pass is already mixed with the game background; the matte holds the
+    # car-only edge colour there (Astra review).
+    edge = (alpha > 0) & (alpha < 1)
+    rgb[edge] = matte_rgba[..., :3][edge]  # unmixed mesh colour (resolve_foreground), not premultiplied
     labels, _ = ndimage.label(alpha > .5)
     ours = labels[H - 10, W // 2]
     if not ours:
@@ -43,6 +48,8 @@ def paste(frame, sprite):
 
 def video(sprite_path, panels, out):
     sprite = dict(np.load(sprite_path))
+    if out.resolve() == panels.resolve():
+        raise ValueError("Output folder must differ from the panels folder")
     out.mkdir(parents=True, exist_ok=True)
     for mp4 in sorted(panels.glob("scene-*.mp4")):
         probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
@@ -54,7 +61,7 @@ def video(sprite_path, panels, out):
                                   stdout=subprocess.PIPE)
         writer = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
                                    "-r", "10", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
-                                   str(out / mp4.name)], stdin=subprocess.PIPE)
+                                   str(out / f".{mp4.stem}.partial.mp4")], stdin=subprocess.PIPE)
         frames = 0
         while True:
             raw = reader.stdout.read(W * H * 3)
@@ -63,8 +70,10 @@ def video(sprite_path, panels, out):
             writer.stdin.write(paste(np.frombuffer(raw, np.uint8).reshape(H, W, 3), sprite).tobytes())
             frames += 1
         writer.stdin.close()
-        if reader.wait() or writer.wait():
+        read_status, write_status = reader.wait(), writer.wait()
+        if read_status or write_status or not frames:
             raise RuntimeError(f"ffmpeg failed on {mp4}")
+        (out / f".{mp4.stem}.partial.mp4").replace(out / mp4.name)
         print(f"COMPOSITED {mp4.name} frames={frames}")
 
 

@@ -2,169 +2,165 @@
 
 **Follow it live: https://taruntomar122.github.io/mini-reality-view/**
 
-A home-made, open version of Tesla's FSD v15 "Reality View": six ordinary car cameras go in, and a picture of the car
-and its surroundings, seen from a camera floating behind it, comes out. Drawn by a diffusion model, not a game engine.
+A home-made, open version of Tesla's FSD "Reality View". Six ordinary car cameras go in, sampled 10 times a second.
+A smooth chase view comes out, showing our car and its surroundings from a camera floating behind and above it.
+It is **100% camera-only**: no LiDAR, no HD map, no CAN bus, and no ground-truth position of our own car.
 
-![Top: three of the six real car cameras on a Boston street lined with parked cars. Bottom left: the game-style answer key for the same moment. Bottom right: what our model A draws from the six cameras, on a drive it never saw in training](docs/figs/unseen_drive_A.gif)
+The big change since the early versions: we no longer ask a diffusion model to imagine the cars. We find and track
+every car in 3D from the cameras alone, draw clean 3D models in those spots, and lay them over a separately drawn road.
 
-*Real cameras in (top). Bottom: the answer key, a game render of the same drive (left), and our best model so far, "A",
-drawing from the six cameras (right), on a drive it never saw in training. 8 seconds at 10 frames a second. A draws
-every frame on its own, with no memory, so cars can shift a little between frames. [Full MP4, two drives](docs/media/unseen_drives_A.mp4)*
+![Rainy unseen drive scene-0905 from the sealed final exam: real cameras, the game answer key, Model A and our camera-only V1 chase view](docs/figs/virgin5_0905.jpg)
+
+*Final exam, rainy drive scene-0905, a drive no model had ever seen. Car placement score 0.598 for V1 against 0.189
+for our old best model, Model A. [Full MP4: rainy unseen drive scene-0905](docs/videos/virgin5_0905.mp4)*
+
+![Boston dev-val drive scene-0098 rendered by V1 with the smoothed tracker](docs/figs/path3_empty_s2_smooth_0098.png)
+
+*V1 with the smoothed tracker on development drive scene-0098. [Full MP4: Boston dev-val scene-0098](docs/videos/path3_empty_s2_smooth_0098.mp4)*
 
 ## Where we are
 
 | | Stage | Status |
 |---|---|---|
-| 1 | Make answer keys from real data (lidar points, then 3D reconstructions) and train a small renderer | done |
-| 2 | Start from Stable Diffusion instead: photo-like pictures, cars roughly in place | done |
-| 3 | Practise in a driving simulator first | done: a head start, not a better model |
-| 4 | Real photos in, clean game-style chase view out (single-frame model "A") | **done: our best model** |
-| 5 | Smooth video with a one-frame memory on top of A | closed: smoother, but drift and car mistakes grew |
-| 6 | Live video by bolting small time layers onto the frozen image model | closed: see below |
-| 7 | **Switch to a real pretrained video model (Wan 2.1, 1.3B), made live and camera-conditioned** | **video training paused while we test a camera adapter on still frames** |
+| 1–3 | Build answer keys (LiDAR, then 3D reconstructions, then a driving-game replay); start from Stable Diffusion; practise in a simulator | done |
+| 4 | **Model A**: real photos in, game-style chase view out, one frame at a time (Stable Diffusion 1.5 + camera adapter) | done; our best model until 2 Dec |
+| 5–6 | Add memory or time layers onto Model A for smooth video | closed: smoother, but drift and car mistakes grew |
+| 7 | Pretrained video models: Wan 2.1 (1.3B), then Wan 2.1 VACE fed by feed-forward Gaussian splat (FF-GS) renders | closed: never beat Model A on car placement (best FF-GS → VACE 0.236 vs A 0.442) |
+| 8 | **V1: camera-only 3D meshes + empty-road VACE 4k + causal tracker** | **done: certified win.** About +22 car-F1 points over Model A on both dev-val and the sealed final exam, winning on 5 of 5 final-exam drives |
+| 9 | **V2: true 3D road from MapTRv2, cast shadows, aligned barriers, camera-only odometry and a detector with memory** | **in progress** |
 
-**Now (29 Nov):** we stopped trying to turn an image model into a video model and switched to **Wan 2.1 (1.3B)**, an
-open video model (Apache-2.0) that has already learned motion from millions of videos ([PLAN-video](council/PLAN-video.md)).
-Two overnight runs had added pixel-locked time layers to frozen model A: with shared noise it got 58% jumpier than A;
-with private noise it got smoother (15% fewer car jumps, 7% less wobble) but placed cars worse and left fake cars
-lingering, so the agreed safety rule stopped it.
+**Now (2 Dec):** V1 passed its sealed final exam. V2 replaces the video model's painted road with a real 3D
+MetaDrive road (asphalt, lane markings, zebra crossings) built from a camera-only map model, adds directional shadows
+and walking pedestrians, and gives the 3D detector a memory of earlier frames. The goal is a crisp result with no
+diffusion in the loop.
 
-Where the new **Wan 2.1 (1.3B)** pipeline stands right now:
+## Verified results
 
-- The video codec preserves much of the scene geometry. Reconstructing six unseen drives from their answer keys gives car F1 **0.792** and road IoU **0.920**. On eight training clips the teacher reached car F1 **0.797**, against a codec reference of **0.807**.
-- The teacher has trained past 10,000 updates. In the [10k preview](docs/videos/wan_s1_preview_u10000.mp4), both rows of construction barriers are visible on scene-0285. The near-left car is still missing at the junction on scene-0234. Its student starts from the teacher’s 4,000-update checkpoint and learns to draw the next part of the drive from camera inputs and its own earlier predictions.
-- **First continuous render on an unseen drive.** We ran the teacher and the warm-up student on the same 109 camera frames with two noise seeds. Both used the student’s four-step sampler and started with empty history. At frame 50 the student draws the red ego car and a road with both seeds. Both miss the cars ahead. The teacher produces fields of colour under this sampler. Its usual preview uses 30 sampling steps. Across the 22 scored placement frames per seed, car F1 was **0.000** for both models. Road IoU was **0.653 / 0.641** for the student and **0.057 / 0.044** for the teacher. Neither model matched a traffic car across adjacent frames, so car smoothness could not be scored on this drive. [Watch all 109 frames](docs/videos/wan_s2_warm1000_scene0043.mp4).
+Every number comes from the same signed scorer (`764dd3ec95db`, seed 0, top 32 rows cropped), comparing each output
+with a game replay of the same real drive. **Car F1** measures car placement. **Edge recall** counts cars found near
+the frame edges. **Road IoU** is road overlap. **Ghosts** are made-up cars per frame. **Flips** measure car flicker
+between frames. Lower is better for ghosts and flips.
 
-![The reference at tick 50 beside the teacher and warm-up student for two noise seeds](docs/figs/wan_s2_warm1000_tick50.png)
+### Sealed Virgin-5 final exam
 
-On a second unseen drive, the warm-up student scored **0.086 and 0.000 car F1** across two seeds. Model A scored **0.822 and 0.810** on those same seeds. The student missed the close car on the left and drew increasingly corrupted frames in the middle of this drive. On the first drive, the 4,000-update teacher’s native 30-step sampler drew cars but scored **0.040 and 0.052**. The check tests the teacher’s ability to place cars before distillation. [Matched frames from both drives](docs/figs/wan_s2_traffic_diagnostics.jpg)
+Five untouched official nuScenes `val` drives from our reserved final set: `0558, 0633, 0905 [rain], 0911 [rain], 0923`.
+The drives were chosen by a fixed rule before anything ran, and the systems were frozen with no retraining or tweaks.
+934 accepted frames, 200 placement ticks, independent audit PASS.
 
-With the same 30-step sampler on the first drive, the 10,000-update teacher improved car F1 to **0.059 and 0.234**. Model A scored **0.271 and 0.281**. On the second drive, the newer teacher draws the close left car in the sampled frames and scores **0.187 and 0.194** across the drive, below Model A’s **0.822 and 0.810**. [Same frames at 10,000 updates](docs/figs/wan_teacher10k_placement.jpg) We ran the 4,000-update teacher with the same solver on the second drive and scored **0.043 and 0.073**. Both seeds improve by 10,000, with many traffic errors still visible. [Matched checkpoints on the second drive](docs/figs/wan_teacher_4k_10k_scene0468.jpg)
+| System | Car F1 ↑ | Edge recall ↑ | Road IoU ↑ | Ghosts ↓ | Flips ↓ | Drive wins vs A |
+|---|---:|---:|---:|---:|---:|---:|
+| Model A (old best) | 0.305 | 0.360 | **0.879** | 1.99 | 0.236 | — |
+| Smoothed 2× raw mesh (strictly causal) | 0.498 | 0.557 | 0.859 | **0.97** | **0.161** | 5 / 5 |
+| **Smoothed empty-road VACE 4k** (unanchored crossfade) | **0.523** | **0.580** | 0.866 | 1.10 | 0.181 | 5 / 5 |
 
-The **12,000-update preview** is mixed. The centreline looks clearer in one scene. The right construction barriers disappear in another, and the close left car at the junction is still missing. [Matched preview frames](docs/figs/wan_s1_10k_12k.jpg) · [Watch the 12k preview](docs/videos/wan_s1_preview_u12000.mp4)
+The biggest gap is on rainy `scene-0905`: **0.598 vs 0.189**.
 
-At **14,086 updates**, the teacher scored **0.144 / 0.224** on scene 0043 and **0.317 / 0.212** on scene 0468, using the same frames and seeds as the 10k check. It still trails Model A on both drives. On 0468 seed 0, unmatched car detections fell from **2.91 to 2.09 per accepted frame**. They rose on the other three replays. The still-frame test starts from this checkpoint and uses A’s camera features and viewing rays. [Game reference beside both teacher checkpoints](docs/figs/wan_teacher_10k_14086.jpg)
+The tracker also steadies the traffic over these five drives:
 
-The **1,000-update still-frame fork** used A’s DINOv2 camera features and viewing rays with the depth guide turned off. Its mean car F1 on two held-out drives and two seeds was **0.090**. The unchanged teacher scored **0.224** and Model A **0.546** on the same frames. The still fork dropped the close sedan and drew trucks at frame 50. The fork changed both the camera inputs and the video window. A separate replay tests the effect of restoring the camera-only depth guide. [Matched frame 50](docs/figs/wan_still_1000_frame50.jpg)
+| Tracker stability | Before | After |
+|---|---:|---:|
+| Mid-drive car-model swaps | 46 | 3 |
+| One-frame 180° heading flips | 24 | 0 |
+| Position jitter | 0.601 m | 0.411 m |
+| Heading jitter | 4.59° | 1.90° |
 
-Restoring the **camera-only depth guide** to the same still checkpoint at inference raised car F1 on scene 0468 from **0.101 / 0.177** to **0.229 / 0.209** across two seeds. Recall rose on both seeds. Unmatched cars fell from **2.63 to 2.28** per placement frame on one seed and rose from **1.75 to 2.05** on the other. This check used identical camera features, rays, starting noise and 40 scored frames per seed. [Guide off and on at frame 50](docs/figs/wan_still_guide_frame50.jpg)
+### Five-drive dev-val
 
-Training with the guide for **1,000 updates** raised average car F1 from **0.090 to 0.183** across the two drives and two seeds. Recall improved in every replay and extra detections fell in two of four. The unchanged teacher still averaged **0.224** and Model A **0.546**. On frame 50 the guided fork draws the crosswalk and still drops the near-left sedan. [Matched frame 50](docs/figs/wan_still_guided_1000_frame50.jpg)
+Drives `0560, 0098, 0274, 0925, 0346` (official val, never trained on), 199 placement ticks.
 
-At **2,000 updates**, the guided fork averaged **0.196 car F1** on the same four replays. F1 rose from **0.284 / 0.286** to **0.337 / 0.314** on scene 0468 and fell from **0.080 / 0.084** to **0.068 / 0.063** on scene 0043. It still misses the sedan at frame 50 and adds trucks. These scores measure independently rendered frames. The video test is still pending. [Game reference and all three Wan checkpoints at frame 50](docs/figs/wan_still_guided_2000_frame50.jpg)
+| System | Car F1 ↑ | Edge recall ↑ | Road IoU ↑ | Ghosts ↓ | Flips ↓ |
+|---|---:|---:|---:|---:|---:|
+| Model A | 0.460 | 0.389 | 0.794 | 1.294 | 0.211 |
+| **Smoothed VACE 4k** | **0.678** | **0.543** | **0.800** | **0.531** | **0.062** |
 
-The **untouched Wan teacher** breaks up when asked for one frame at a time with its original camera inputs. Car F1 and recall were **0.000** across both drives and both seeds, with the same starting noise and sampler as the guided still fork. Its usual video-window replay averaged **0.224** on the same frames and drew the close sedan at frame 50. The video replay also uses different noise and a guide encoded over multiple frames. [Original Wan in both modes beside the guided fork](docs/figs/wan_teacher_single_frame50.jpg)
+V1 beats Model A on all five metrics. Car-model swaps fall from 52 to 3, and one-frame heading flips from 16 to 0.
 
-Repeating **one camera instant across five latent planes** lifts the original model's average car F1 to **0.148** and recall to **0.200** across the same 124 frames. It produces **1.86 unmatched detections per frame** and trails the guided still fork at **0.196 F1**. At frame 100 the sedan on the left reappears, with extra traffic farther ahead. This setup generates each frame independently, using just the cameras for that instant. [Matched frame 100](docs/figs/wan_teacher_repeated5_frame100.jpg)
+## How it works
 
-The **2,000-update guided fork with five planes** raises mean car F1 to **0.244** and reduces unmatched detections to **1.30 per frame**. It improves F1 on all four runs against original Wan in the same window. Mean recall falls from **0.200 to 0.194**, and Model A still leads at **0.546 F1** and **0.491 recall**. At frame 50 the guided model draws the nearby sedan and leaves out the crosswalk and right barrier row. [Matched frame 50](docs/figs/wan_guided_repeated5_frame50.jpg)
+The problem: car cameras sit low and look outwards, and nobody films the car from behind and above, so there is no
+"correct" chase picture to learn from. We replay each real drive in a driving game (MetaDrive) and film it from a
+chase camera to make the answer key. The inputs are always the real camera photos.
 
-After **50 distillation updates**, the four-step student still misses the close left car at frame 50 on both seeds. At frame 155 both runs show heavy image corruption. On that drive, car F1 went from **0.086 to 0.050** on the first seed and stayed at **0.000** on the second. Road overlap fell on both seeds. This is an early check on one drive. [Warm-up and 50-update student side by side](docs/figs/wan_s2_ema50_scene0468.jpg)
-
-On that same 200-frame drive, **switching off attention history reduces late image breakup**. We replayed the same checkpoint, camera inputs and noise twice and decoded both full sequences the same way. Over frames 150–169, image distance to the reference (LPIPS) fell by **0.220 and 0.195** for the two seeds. The road and ego car remain recognizable at frame 155. Traffic placement still has errors. [Matched history-on and history-off frames](docs/figs/wan_s2_ema50_attention_history.jpg)
-
-
-
-
-
-
-![First motion from Wan 2.1 1.3B on four memorised training clips after 2,000 updates: model render from the six cameras (left) vs game answer key (right), 10 fps](docs/figs/wan_s1_overfit_clips.gif)
-
-*First motion from **Wan 2.1 (1.3B)** after 2,000 updates on four **memorised training clips** (wiring check only—not
-unseen drives). Model render from the six cameras (left) vs game answer key (right), 10 fps. [Full-size MP4](docs/videos/wan_s1_overfit_clips.mp4) · [Still grid](docs/figs/s1_overfit_gate.jpg)*
-
-To pass S1/S2 it has to beat A on the same signed checks on unseen drives: car accuracy at least as good as A's, and
-more than 9.4% smoother. The target is 10 frames per second with a fixed delay for four-frame groups. End-to-end live speed still needs measurement. A stays as the single-frame reference.
-
-## The problem
-
-A car's cameras sit 1.5 m off the ground and look outwards. Nobody films the car from behind and above, so there is no
-"correct" picture to learn from. We have to make the answer key ourselves, and the model can only be as good as it.
-Our fix: replay each real drive in a driving game (MetaDrive) and film it from a chase camera 7.5 m behind the car. The
-inputs stay real photos; only the answer key is a game picture, which is clean and exact.
-
-## The idea
-
-What works today (model A, one frame at a time):
+**V1 (certified):**
 
 ```
-6 car photos ─► DINOv2 (frozen) ─► camera tokens + viewing rays ─► Stable Diffusion 1.5 + adapter ─► chase view
+6 real cameras (latest exposure at or before each tick, fixed rig calibration)
+   │
+   ├─► BEVFormer 3D boxes ─► causal tracker (locks each car's model, smooths position and heading)
+   │                            └─► 2× sharp 3D game meshes (Panda3D), grounded on the road ─┐
+   │                                                                                         │
+   └─► SegFormer road paint ─► empty-road VACE 4k (Wan 2.1 VACE 1.3B + LoRA)                │
+                                17-frame windows, unanchored crossfade ─► road background ──┴─► composite meshes on top ─► chase view
 ```
 
-Tesla feeds its driving model's vision features to a ~1B diffusion model. We copy the shape at small scale: frozen
-DINOv2 features from each camera replace Stable Diffusion's text prompt, and small trained layers teach it the task.
+The video model only draws the empty road. Cars, trucks and barriers are pasted on top as clean 3D meshes, exactly
+where the camera-only tracker puts them.
 
-What we are building now (a video model that remembers and runs live):
+**V2 (building now):**
 
-```
-6 car photos ─► depth estimate ─► photos painted into the chase camera ──┐
-             └► raw camera tokens + viewing rays ──────────────────────┴► Wan 2.1 1.3B (frozen + small layers)
-                                                                             ─► chase view, streamed 4 frames at a time
-```
-
-Geometry first: a small depth model (Depth Anything V2-Small) guesses how far away each pixel is, so the six photos can
-be painted straight into the chase camera's view as a rough guide. The raw camera tokens are a second path for what the
-guide misses. Wan then turns this into smooth video.
-
-## What we got so far
-
-![Two unseen drives. For each: three of the six real cameras, the game answer key, and model A's chase view](docs/figs/unseen_drives_A.jpg)
-
-*Two drives it never saw in training. A gets the road, kerbs, crossings and the rows of parked cars mostly right, and
-draws the people too, though not always in the right spot (bottom: the key has a spread-out group; A bunches them up).*
-
-- **It reads the cameras.** On unseen drives, A draws the right road shape, crossings and parked rows, mostly in the
-  right places (car score 0.446 against the answer key on our 6 check drives). In an early check, given another
-  drive's cameras, its car score collapsed (0.28 to 0.02), so it is not just guessing a typical street.
-- **Clean answer keys fixed the mess.** Real photos in, game picture out: no more smears copied from
-  rough 3D reconstructions.
-- **Starting from Stable Diffusion** gave photo-quality drawing from day one instead of blobs.
-- **But it is not video yet.** A draws each frame on its own, so cars shift a little from frame to frame, and one
-  frame takes about 3.4 s on our 2080 Ti GPUs. That is why we are moving to a video model.
+- **Phase 1, done:** barriers aligned and scaled to their detected footprint, directional `2048²` cast shadows,
+  and pedestrians who walk at their detected speed. On dev-val, flicker fell
+  (flips 0.062 → 0.047) but car F1 dipped from 0.678 to 0.665, just missing its 0.678 gate.
+- **Phase 2, building:** MapTRv2 reads road edges, lane dividers and crossings from the six cameras alone (about
+  92 ms a frame on an RTX A6000), and MetaDrive draws them as a real 3D road. No diffusion.
+- **Phase 3, building:** camera-only visual odometry, plus a BEVFormer that remembers earlier frames, for steadier
+  detections.
 
 ## What we learned
 
-- **The answer key is everything.** Every flaw in it (gaps, smears, black holes) shows up in the output; switching to
-  clean game keys fixed that.
-- **Pixel scores reward blur.** LPIPS and a car-placement judge track what you see; plain pixel error does not.
-- **A video model must train on its own frames,** or small errors pile up over a drive.
-- **Memory can buy smoothness by holding on to the past.** Both memory designs got smoother partly by keeping old
-  cars around too long and placing cars worse. Our checks now count lingering fake cars and drift, not just jumpiness.
-- **An image model is a poor start for video.** Bolted-on time layers have to learn motion from scratch from 4 hours
-  of driving; a pretrained video model already knows how things move.
-- **A driving game gives a head start, not a better model** (at equal training, real data caught up).
+- **Geometry alignment matters more than model size.** Two fixes gave a large jump in zero-shot car F1, from 0.503 to
+  0.679: putting the chase camera and ego car on the same level chassis at +0.537 m, and keeping each car at a fixed
+  game vehicle size instead of unscaled length classes.
+- **Paste the cars, don't let diffusion draw them.** Crisp 3D meshes over the background beat every diffusion model we
+  tried at placing cars.
+- **Empty-road VACE removes duplicates.** If the video model sees cars, it paints extra bumpers next to the meshes.
+  Giving it an empty road fixes that.
+- **Crossfade, don't chain.** Feeding each 17-frame clip from the previous one made colours drift into neon by the end
+  of a drive. Overlapping clips that fade into each other keep the sky clean.
+- **The answer key is everything.** Every flaw in it shows up in the output; clean game keys fixed the smears of the
+  early reconstruction keys.
+- **Memory can buy smoothness by holding on to the past.** Smoother video models often kept old cars too long, so we
+  count ghosts and drift as well as flicker.
+- **A driving game gives a head start, not a better model.**
 
 Details, numbers and pictures for all of this: [the full write-up](docs/results.md) and [lab notes](PROGRESS.md).
 
 ## What did not work
 
 - Training on rough 3D-reconstruction answer keys (blur scored well, looked worse).
-- Mixing game pictures into every training batch (almost no cars drawn).
-- Distilling to one step too early (smoother but worse).
-- A one-frame memory on top of A (smoother, but drift and car mistakes grew with training).
-- Small time layers on the frozen A, with shared or private noise (jumpier, or smoother with worse cars and lingering
-  fakes).
+- A one-frame memory or small time layers on Model A (smoother, but drift and car mistakes grew).
+- Wan 2.1 asked to draw the whole chase view from camera tokens (best teacher check still well below Model A).
+- Feed-forward Gaussian splats (FF-GS) → VACE: the first version copied the real pixels through, and the mixed
+  real + sim fit peaked at car F1 0.236.
+- Simple box-shaped "Minecraft cuboid" cars as the video model's guide, asking it to draw the cars (car F1 0.186 at
+  2k updates, 0.272 at 4k, against A's 0.460).
+- Post-hoc cleanup: restoring camera road around the meshes and clearing an 8-pixel ring dropped car F1 to 0.471 and
+  left visible seams.
 
 ## Honest limits
 
-- The answer key is a game replay of the real drive, not the real world: the game's cars and people stand in for the
-  real ones, so scores measure agreement with that replay.
-- nuScenes hand labels come only twice a second. Our cameras and game keys run at 10 frames a second, so positions
-  between labels are filled in and can be slightly off.
-- Small scale: about 4 hours of driving and models far smaller than Tesla's. A is not live; the video model is not
-  trained yet.
+- **Lookahead:** the raw-mesh system is strictly causal, but VACE works in overlapping 17-frame windows, so inside a
+  window it sees up to 1.7 s ahead. It is not yet a live, frame-by-frame system.
+- **One skipped frame:** on `scene-0558`, tick 0 was skipped for all three systems alike because not all six cameras
+  had fired yet. Model A scores 0.343 with that frame and 0.344 without it.
+- **Road overlap:** on Virgin-5, V1's road IoU (0.866) still trails Model A (0.879). V2's MapTRv2 3D road is aimed
+  squarely at this.
+- **Speed later:** we are fixing V2's picture quality first; speed and frame rate come after.
+- **Game answer key:** scores measure agreement with a MetaDrive replay of the real drive, not with the real world.
+- **2 Hz labels:** nuScenes hand labels come only twice a second, so positions between labels in the 10 Hz answer key
+  are filled in and can be slightly off.
 
 ## Follow along
 
 - **[Live page](https://taruntomar122.github.io/mini-reality-view/):** status, latest checks and videos.
 - **[docs/results.md](docs/results.md):** the full write-up, section by section.
-- **[PROGRESS.md](PROGRESS.md):** lab notes, newest first: every run, number and decision.
-- **[council/](council/):** the research plans behind each experiment (current: [PLAN-video](council/PLAN-video.md)).
+- **[PROGRESS.md](PROGRESS.md):** lab notes with every run, number and decision.
+- **[council/](council/):** the research plans and independent reviews behind each experiment.
 - **[docs/explainer.html](docs/explainer.html):** what goes in and comes out at each stage (open in a browser).
 
 ## Code
 
-`mrv/` models and geometry · `scripts/` data, training (`train_sd.py`), rendering, judging, simulator
-(`sim_render.py`) · `slurm/` cluster jobs · `scripts/try_my_photos.py` six photos in, one picture out.
+`mrv/` models and geometry · `scripts/` data, training, rendering, judging, simulator (`sim_render.py`), site
+(`build_site.py`) · `slurm/` cluster jobs · `scripts/try_my_photos.py` six photos in, one Model A picture out.
 
 nuScenes is free for non-commercial use; this is a non-commercial learning project.

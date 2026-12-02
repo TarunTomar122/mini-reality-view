@@ -3,6 +3,52 @@
 Everything we tried, with numbers and pictures. The short version is in the [README](../README.md); lab notes with
 every job and number are in [PROGRESS.md](../PROGRESS.md). Newest results are near the end of each section.
 
+## Current direction: the real-look chase view (from 2 Dec)
+
+On 1 Dec the first real-camera test of the VACE video model came out looking like the real street, not the game,
+because the model copied its real-looking splat input. The owner liked that look best, so from 2 Dec it is the main
+line. The aim is quality: sharp, clean, smooth, real-looking video.
+
+![The 1 Dec real-camera run that started it](figs/vace_aligned_real_0285.jpg)
+
+*1 Dec, scene-0285. Top right: the DrivingForward splat render from the six real cameras. Bottom right: the VACE
+output. [Video](videos/vace_aligned_real_0285.mp4)*
+
+**Step 0: clean the input (no training).** The splat render had three self-inflicted problems:
+- A white background made white lace around every edge.
+- Points at object edges got in-between depths ("flying pixels") and smeared into streaks.
+- In the rain, the car right behind us (seen by the back camera 4–6 m away) became a grey glacier in front of the
+  chase camera.
+
+The fixes, in `scripts/ffgs_chase.py --clean`:
+- render on black and un-premultiply;
+- drop points with a 3×3 relative depth jump above 0.25;
+- drop points inside our car, near the lens, nearly transparent, or in the corridor between the chase camera and our
+  rear bumper.
+
+Same model, cleaner input: better on all five drives.
+
+![Step 0 comparison](figs/realook_step0_compare.jpg)
+
+*Columns: before, cleaned input, cleaned input with a stricter keep rule. The stricter rule is worse: the model fills
+the extra holes with flat game-like patches, because it only learned hole-filling from the game.*
+
+**Step 1: train on real photos** (running 2–3 Dec).
+- **Pairs:** for a clip of real front-camera photos, rebuild the scene 4–14 m further along the road, at least 1.45 s
+  later so no photo is used twice. Render it from where the front camera was.
+- **The answer:** the real photo that camera took. Moving road users (from the dataset labels, training only) are left
+  out of the loss.
+- **Hole practice:** half the clips also get the chase camera's hole shape from the same drive, so the model learns to
+  fill the big hole under and behind our car.
+- **Training:** starts from the 1 Dec checkpoint, gentle learning rate with warm-up, checkpoints every 250 steps, each
+  judged by eye against step 0.
+
+**Next:**
+- our car pasted as a clean 3D model with a contact shadow;
+- overlapping-window blending, for no jumps between 17-frame clips;
+- native 832×480;
+- NVIDIA ArtiFixer as a repair pass.
+
 ## The problem
 
 A car's cameras sit about 1.5 m off the ground and look outwards. Nobody films the car from 8 m above and behind, so

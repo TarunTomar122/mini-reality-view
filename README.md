@@ -6,6 +6,50 @@ A home-made, open version of Tesla's FSD "Reality View". Six ordinary car camera
 A smooth chase view comes out, showing our car and its surroundings from a camera floating behind and above it.
 It is **100% camera-only**: no LiDAR, no HD map, no CAN bus, and no ground-truth position of our own car.
 
+## Now: the real-look chase view (locked in, 2 Dec)
+
+The owner's pick is the **real-look** chase view: the real street seen from a camera floating behind our car, not a
+game rendering. This is the main line of work from 2 Dec on.
+
+```
+6 real cameras ─► DrivingForward (feed-forward Gaussian splatting, one pass, ~0.25 s/frame)
+                     └─► cleaned render from the virtual chase camera (7.5 m behind, 2.4 m up) + hole mask
+                           └─► Wan 2.1 VACE 1.3B + LoRA: repairs smears, fills holes, smooth 17-frame video
+                                 └─► (next) our car pasted on as a clean 3D model
+```
+
+![Before and after cleaning the splat input, five real drives](docs/figs/realook_step0_compare.jpg)
+
+*Left: 1 Dec, the first real-camera run. Middle: the same model fed the cleaned splat render. The cleanup:
+- black background, so no white lace around trees;
+- edge "flying" pixels removed, so fewer streaks;
+- the car right behind us removed, so no rain glacier.
+
+Right: a stricter keep rule, which was rejected. Videos: [rain, scene-0468](docs/videos/realook_step0_0468.mp4) ·
+[brick street, scene-0396](docs/videos/realook_step0_0396.mp4), before | after.*
+
+**The plan**, reviewed by Neon (plan) and Astra (code):
+1. **Done: clean the splat input** (`scripts/ffgs_chase.py --clean`).
+2. **Running: teach the video model on real photos.**
+   - No real camera ever sat behind the car. But the car's front camera sat a few metres back a moment ago, looking
+     forward: almost exactly the chase view.
+   - So we rebuild the 3D scene now and render it from where the front camera was. The answer is the real photo that
+     camera took.
+   - Moving cars are left out of the loss.
+   - Code: `scripts/realook_pairs.py`, `scripts/realook_encode.py`, `scripts/train_vace_sim.py --photo-cache`, `slurm/realook.sh`.
+3. **Next:**
+   - paste our car as a clean 3D model with a soft shadow;
+   - blend overlapping video windows so there are no jumps;
+   - move to the video model's native 832×480;
+   - test NVIDIA's ArtiFixer as a repair pass.
+
+The honest limit: there is no real chase-view answer key, so quality is judged by eye. We also use a stand-in check
+on real photos: render a view a real camera actually took, and compare.
+
+Earlier work (V1 and V2, game-style output scored against a driving-game replay) is below.
+
+## Earlier: game-style output
+
 The big change since the early versions: we no longer ask a diffusion model to imagine the cars. We find and track
 every car in 3D from the cameras alone, draw clean 3D models in those spots, and lay them over a separately drawn road.
 
@@ -27,7 +71,8 @@ for our old best model, Model A. [Full MP4: rainy unseen drive scene-0905](docs/
 | 5–6 | Add memory or time layers onto Model A for smooth video | closed: smoother, but drift and car mistakes grew |
 | 7 | Pretrained video models: Wan 2.1 (1.3B), then Wan 2.1 VACE fed by feed-forward Gaussian splat (FF-GS) renders | closed: never beat Model A on car placement (best FF-GS → VACE 0.236 vs A 0.442) |
 | 8 | **V1: camera-only 3D meshes + empty-road VACE 4k + causal tracker** | **done: certified win.** About +22 car-F1 points over Model A on both dev-val and the sealed final exam, winning on 5 of 5 final-exam drives |
-| 9 | **V2: true 3D road from MapTRv2, cast shadows, aligned barriers, camera-only odometry and a detector with memory** | **in progress** |
+| 9 | **V2: true 3D road from MapTRv2, cast shadows, aligned barriers, camera-only odometry and a detector with memory** | paused (truck-mask bug found and fixed in a test, 2 Dec) |
+| 10 | **Real-look chase view: cleaned DrivingForward splats → VACE trained on real photos** | **main line from 2 Dec: input cleanup done, real-photo training running** |
 
 **Now (2 Dec):** V1 passed its sealed final exam. V2 replaces the video model's painted road with a real 3D
 MetaDrive road (asphalt, lane markings, zebra crossings) built from a camera-only map model, adds directional shadows

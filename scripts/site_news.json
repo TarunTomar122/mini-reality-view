@@ -1,5 +1,15 @@
 [
  {
+  "when": "2 Dec, 12:23",
+  "text": "Video model, fixed. Chaining 17-frame clips made the colours drift into neon by the end of each drive, so now the clips overlap and fade into each other instead. The sky stays clean the whole drive and the video model paints a proper game road, lanes and hills around our camera-only cars. On 5 drives no model has seen: car placement 0.68 (Model A 0.46), beats Model A on 4 of 5 drives, less than half the invented cars, much less flicker. Road match 0.78, still just short of Model A's 0.79.",
+  "img": "figs/empty4k_0098.jpg",
+  "video": "videos/empty4k_0098.mp4",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "2 Dec, 11:00",
   "text": "At 4,000 updates, road overlap fell to 0.659 and car placement fell to 0.589. The model still beat Model A on all five drives, and the transitions between windows were smoother than the earlier hybrid. The clip shows distortion through the intersection.",
   "img": "figs/path3_empty_s2_4k_0346.png",

@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "We are testing the same 4,000-update checkpoint with independent windows and a five-frame road crossfade. We will compare road overlap and transitions across the same five drives.",
+ "text": "Camera-only pipeline: 3D detector + game models + a video model that paints the empty game road around them. Now 0.68 car placement vs Model A's 0.46 on unseen drives, smooth and drift-free. Last gap: road match 0.78 vs 0.79.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_empty_s2_4k_0346.png"
+ "img": "figs/empty4k_0098.jpg"
 }

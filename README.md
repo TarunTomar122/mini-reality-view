@@ -109,8 +109,8 @@ where the camera-only tracker puts them.
 ## What we learned
 
 - **Geometry alignment matters more than model size.** Two fixes gave a large jump in zero-shot car F1, from 0.503 to
-  0.679: putting the chase camera and ego car on the same level chassis at +0.537 m, and keeping each car at a fixed
-  game vehicle size instead of unscaled length classes.
+  0.679: putting the chase camera and ego car on the same level chassis at +0.537 m, and using MetaDrive's unscaled
+  vehicle length classes instead of stretching each mesh to the raw detector box.
 - **Paste the cars, don't let diffusion draw them.** Crisp 3D meshes over the background beat every diffusion model we
   tried at placing cars.
 - **Empty-road VACE removes duplicates.** If the video model sees cars, it paints extra bumpers next to the meshes.

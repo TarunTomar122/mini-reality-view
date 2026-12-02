@@ -82,10 +82,19 @@ def attempt(shards, val, train):
             submit("eval", f"{step:05d}-{scene[-4:]}", (step, scene))
         if not remaining:
             submit("merge", f"{step:05d}", (step,), ())
+    crossfade = ROOT / "unanchored/eval/step-04000"
+    crossfade_ready = (crossfade / "summary.json").is_file()
     write_json(ROOT / "v2-status.json", {"empty_train_keys": len(keys), "train_road_controls": len(roads),
                                         "validation_controls": len(val_ready), "cached_drives": len(cached),
                                         "conditioning_proved": proof, "checkpoint_steps": completed,
-                                        "evaluated_steps": list(evaluated)})
+                                        "evaluated_steps": list(evaluated), "unanchored_4k_ready": crossfade_ready})
+    if 4000 in evaluated and not crossfade_ready:
+        remaining = [s for s in val if not (crossfade / "parts" / s / "receipt.json").is_file()]
+        for scene in remaining:
+            submit("crossfade-eval", scene[-4:], (scene,))
+        if not remaining:
+            submit("crossfade-merge", "", (), ())
+        return False
     if 6000 in evaluated:
         return True
     if 2000 in evaluated and 4000 in evaluated:

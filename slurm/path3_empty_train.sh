@@ -38,5 +38,8 @@ case "$mode" in
   prove|cache|merge|eval)
     exec "$python" "$code/path3_empty_fit.py" "$mode" "$@"
     ;;
+  crossfade-eval|crossfade-merge)
+    exec "$python" "$code/path3_empty_crossfade.py" "$@"
+    ;;
   *) exit 2 ;;
 esac

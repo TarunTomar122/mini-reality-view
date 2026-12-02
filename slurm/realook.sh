@@ -44,6 +44,7 @@ case "$1" in
     wait "$pid"
     ;;
   eval)
+    [[ -n "${4:-}" ]] && export MRV_DRIVES="$4"
     exec .venv/bin/python -u scripts_realook/train_vace_sim.py render --aligned-sim runs/vace_aligned/sim --first 22 \
       --seed 0 --revision "$rev" --checkpoint "$3" --out "$run/eval-$2" --ffgs-control "$run/ffgs-clean"
     ;;

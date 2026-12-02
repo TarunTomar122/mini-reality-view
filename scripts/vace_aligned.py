@@ -260,7 +260,8 @@ def render_real(args, vae, sample, atomic_save, stopped):
         raise ValueError("Expected full TPV DrivingForward control")
     stills_only = getattr(args, "stills_only", False)
     drive = getattr(args, "real_drive", None)
-    for scene in (drive,) if drive else DRIVES:
+    only = os.environ.get("MRV_DRIVES")  # e.g. "scene-0234,scene-0468": render a subset (one per eval job)
+    for scene in (drive,) if drive else (only.split(",") if only else DRIVES):
         path = rgb_dir / f"{scene}_s0.pt"
         video = args.out / "panels" / f"{scene}.mp4"
         if path.exists() and scene in timing and (stills_only or video.exists()):

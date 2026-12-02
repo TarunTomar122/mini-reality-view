@@ -2687,3 +2687,8 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - Replayed the three geometry checks with full-range causal BEVFormer detections, grounded MetaDrive traffic meshes, regenerated SegFormer road-only paint and a dedicated ego depth pass. Five parallel Teaching jobs 3765380–3765384 rendered all 975 validation ticks.
 - Unchanged signed RGB scorer and the 32-row crop matched 199 Model A placement ticks in merge job 3765385. Mesh macro car F1 / edge recall / road IoU / ghosts / flips 0.492 / 0.297 / 0.768 / 1.218 / 0.076; Model A 0.460 / 0.389 / 0.794 / 1.294 / 0.211. Mesh cleared 0.42 and scored higher on 3/5 drives.
 - Pulled and verified summary, 15 four-panel stills and five decoded 1024×578 MP4s at 10 fps (19.1–19.6 s) under `pulled/path3_mesh_val/`. Sent the result to the orchestrator. No train renders or VACE training.
+
+## 2026-12-02 04:59 UTC — Hybrid mesh video polish started
+- Pulled the five individual raw-mesh signed scores from the ego depth-pass run and verified every metric and placement tick against the published summary.
+- Verified the existing ego placement on scene-0098 tick 95 and scene-0560 tick 100. The red body reaches the last row and its bounds agree with the key within one pixel. Teaching preview 3765390 confirmed the new depth-tested matte on 0098 tick 95, with antialiased silhouettes and editable ground.
+- Started validation renders 3765391–3765395 and the first native-box training shards in runs/path3_mesh_s2. The dispatcher gates cache jobs on the background-only GPU proof and hard-stops the fresh fit at 2,000 updates for the five-drive signed evaluation.

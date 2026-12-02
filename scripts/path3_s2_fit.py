@@ -170,8 +170,6 @@ def model_and_adapter():
 def fit(last_step):
     assert last_step in STEPS
     assert next_stage(RUN, val_scenes())[0] == last_step
-    signal.signal(signal.SIGUSR1, vace.request_stop)
-    signal.signal(signal.SIGTERM, vace.request_stop)
     stage_index = STEPS.index(last_step)
     first_step = STEPS[stage_index - 1] if stage_index else 0
     ordered = windows()
@@ -187,8 +185,14 @@ def fit(last_step):
                          "cache_sha256": json_sha(receipts)}
     assert (RUN / "val-sealed" / "phase-gate.json").is_file() and read(RUN / "val-sealed" / "phase-gate.json")["pass"]
     assert read(RUN / "conditioning-proof-sealed.json")["format"] == json.loads(json.dumps(FORMAT))
-    FIT.mkdir(exist_ok=True)
-    checkpoints = sorted(FIT.glob("checkpoint-*.pt"))
+    fit_cached(FIT, first_step, last_step, clips, identity)
+
+
+def fit_cached(directory, first_step, last_step, clips, identity):
+    signal.signal(signal.SIGUSR1, vace.request_stop)
+    signal.signal(signal.SIGTERM, vace.request_stop)
+    directory.mkdir(exist_ok=True)
+    checkpoints = sorted(directory.glob("checkpoint-*.pt"))
     rng = random.Random(0)
     torch.manual_seed(0)
     generator = torch.Generator(device=DEVICE).manual_seed(0)
@@ -212,8 +216,8 @@ def fit(last_step):
         rng.setstate(state["rng"])
         generator.set_state(state["generator"])
         del state
-    step1 = FIT / "step-1-proof.json"
-    proof_path = FIT / "preflight.json"
+    step1 = directory / "step-1-proof.json"
+    proof_path = directory / "preflight.json"
     if start >= 20:
         assert step1.is_file() and proof_path.is_file()
     torch.cuda.reset_peak_memory_stats()
@@ -223,7 +227,7 @@ def fit(last_step):
     print(f"FIT_STAGE {first_step}->{last_step}, resumed at {start} on {torch.cuda.get_device_name()}", flush=True)
 
     def save(step):
-        path = FIT / f"checkpoint-{step:05d}.pt"
+        path = directory / f"checkpoint-{step:05d}.pt"
         vace.save_checkpoint(path, parameters, optimizer, step, identity, rng, generator)
         seal_file(path)
 
@@ -355,16 +359,16 @@ def signed_score(path, part, rgb_path):
     return payload
 
 
-def score(step, part):
-    cwd = RUN / "signed"
-    target = (RUN / "eval" / f"step-{step:05d}" / "parts" / part).absolute()
+def score(step, part, *, run=RUN):
+    cwd = run / "signed"
+    target = (run / "eval" / f"step-{step:05d}" / "parts" / part).absolute()
     repo = Path.cwd()
     assert sha256(repo / "scripts/score_rgb.py") == SCORE_RGB_SHA
     assert hashlib.sha1((repo / "scripts/temporal_metrics.py").read_bytes()).hexdigest()[:12] == SCORER_SHA
     scene = SWAP_RECEIVER if part == "swap" else part
     rgb_path = target / "rgb" / f"{scene}_s0.pt"
     rgb = torch.load(rgb_path, map_location="cpu", weights_only=True)
-    identity = eval_identity(RUN, step, part)
+    identity = eval_identity(run, step, part)
     assert all(rgb[key] == value for key, value in identity.items())
     cwd.mkdir(exist_ok=True)
     (cwd / "data/sim").mkdir(parents=True, exist_ok=True)
@@ -425,17 +429,17 @@ def merge(step):
     print("EVAL", step, json.dumps(summary | {"drives": list(drives)}), flush=True)
 
 
-def panels_and_receipt(step, part):
+def panels_and_receipt(step, part, *, run=RUN, labels=None):
     from path3_panels import montage, open_rgb, sheet
 
     scene = SWAP_RECEIVER if part == "swap" else part
-    root = RUN / "eval" / f"step-{step:05d}"
+    root = run / "eval" / f"step-{step:05d}"
     target = root / "parts" / part
     rgb_path = target / "rgb" / f"{scene}_s0.pt"
     rgb = torch.load(rgb_path, map_location="cpu", weights_only=True)
     summary = signed_score(target / "score.json", part, rgb_path)
     result = summary["drives"][f"{scene}_s0"]
-    identity = eval_identity(RUN, step, part)
+    identity = eval_identity(run, step, part)
     assert summary["path3_s2_input"] == identity
     assert all(rgb[key] == value for key, value in identity.items())
     if part != "swap":
@@ -460,10 +464,10 @@ def panels_and_receipt(step, part):
                     tick = row["tick"]
                     stem = f"t{tick:04d}"
                     cells = (montage(Path("data/nuscenes_full"), row["files"]),
-                             open_rgb(RUN / "val-sealed" / "controls" / scene / f"{stem}.png"),
+                             open_rgb(run / "val-sealed" / "controls" / scene / f"{stem}.png"),
                              open_rgb(M1 / "keys" / scene / f"{stem}.jpg"), Image.fromarray(image))
                     panel = sheet(cells, scene, tick, True,
-                                  ("6 Real Cameras", "Stage-1 3D Chase Control", "MetaDrive Ground Truth Key", "Stage-2 VACE"),
+                                  labels or ("6 Real Cameras", "Stage-1 3D Chase Control", "MetaDrive Ground Truth Key", "Stage-2 VACE"),
                                   f" · {step // 1000}k, seed 0")
                     process.stdin.write(panel.tobytes())
                     if tick in stills:

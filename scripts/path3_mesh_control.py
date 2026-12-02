@@ -12,8 +12,11 @@ from scipy.spatial.distance import cdist
 
 M1 = Path("runs/path3_m1")
 SEALED = Path("runs/path3_s2/val-sealed")
-RUN = Path(os.environ.get("PATH3_MESH_ROOT", "runs/path3_mesh_val"))
+RAW_MESH = Path("runs/path3_mesh_val")
+TRAIN = Path("runs/path3_s2/train")
+RUN = Path(os.environ.get("PATH3_MESH_ROOT", RAW_MESH))
 W, H = 512, 288
+FOREGROUND = "mrv-visible-foreground"
 ASSET = {"car": "car", "truck": "truck", "trailer": "truck", "construction_vehicle": "truck",
          "bus": "bus", "pedestrian": "pedestrian", "bicycle": "bike", "motorcycle": "bike",
          "traffic_cone": "cone", "barrier": "barrier"}
@@ -43,7 +46,7 @@ class Track:
         return [self.detection.asset, *(self.xy if xy is None else xy), self.yaw, *self.detection.size]
 
 
-def smooth(ticks):
+def smooth(ticks, *, hold_missing=True):
     """Associate in the moving ego frame, using observed relative motion after association."""
     tracks = []
     for tick, detections in ticks:
@@ -74,18 +77,19 @@ def smooth(ticks):
             current.append(Track(tick, d, xy, yaw, velocity))
         used = set(matches.values())
         held = [p for i, p in enumerate(tracks) if i not in used and tick == p.tick + 1]
-        yield tick, [p.pose() for p in current] + [p.pose(p.predict(tick)) for p in held]
+        rendered_holds = [p.pose(p.predict(tick)) for p in held] if hold_missing else []
+        yield tick, [p.pose() for p in current] + rendered_holds
         tracks = current + held
 
 
-def prepare(scene):
+def prepare(scene, *, training=False):
     from pyquaternion import Quaternion
     from mrv.carmap import box_corners_ego
     from path3_control import detections
     from path3_metrics import write_json
 
-    rows = read(SEALED / "stage1_manifest.json")[scene]
-    boxes = read(M1 / f"{scene}-boxes.json")
+    rows = read((TRAIN if training else SEALED) / "stage1_manifest.json")[scene]
+    boxes = read((Path("runs/path3_train") if training else M1) / f"{scene}-boxes.json")
 
     def observations():
         for row in rows:
@@ -105,8 +109,9 @@ def prepare(scene):
                 items.append(Observation(ASSET[label], corners[:4, :2].mean(0), yaw, tuple(box[3:6]), velocity))
             yield t, items
 
-    assert [r["tick"] for r in rows] == list(range(len(rows)))
-    write_json(RUN / "poses" / f"{scene}.json", dict(smooth(observations())))
+    ticks = [r["tick"] for r in rows]
+    assert ticks == list(range(ticks[0], ticks[-1] + 1)) and ticks[0] in ((0, 1) if training else (0,))
+    write_json(RUN / "poses" / f"{scene}.json", dict(smooth(observations(), hold_missing=not training)))
 
 
 def read(path):
@@ -123,6 +128,8 @@ def self_test():
     assert abs(result[1][0][3] - math.pi) < .05
     assert result[2][0][1] == 33 and not result[3]
     assert dict(smooth(stream[:3]))[2] == result[2]
+    sealed = dict(smooth(stream, hold_missing=False))
+    assert all(len(sealed[t]) == len(detections) for t, detections in stream)
 
 
 def ground_card(parent, name, extent, z):
@@ -200,16 +207,94 @@ def load_models(engine):
     return models, ego
 
 
-def render(scene, preview_tick):
+def matte_pass(engine, camera, ego, ego_mask, scale):
+    """Replay the beauty pass's visibility with a binary foreground color at each sample."""
+    from metadrive.constants import Semantics
+    from panda3d.core import Camera, ColorWriteAttrib, CullBinAttrib, RenderState, Shader, ShaderAttrib, Texture
+
+    width, height = W * scale, H * scale
+    tex = Texture("foreground coverage")
+    buffer = engine.win.makeTextureBuffer("foreground coverage", width, height, tex, to_ram=True)
+    buffer.setClearColor((0, 0, 0, 1))
+    buffer.setClearColorActive(True)
+    buffer.setClearDepthActive(True)
+    shader = Shader.make(Shader.SL_GLSL, vertex="""#version 130
+        uniform mat4 p3d_ModelViewProjectionMatrix;
+        in vec4 p3d_Vertex;
+        void main() { gl_Position = p3d_ModelViewProjectionMatrix * p3d_Vertex; }
+        """, fragment="""#version 130
+        out vec4 color;
+        void main() { color = vec4(1); }
+        """)
+    # Background geometry populates depth first, including the terrain shader's displaced surface.
+    background = RenderState.make(ColorWriteAttrib.make(ColorWriteAttrib.C_off),
+                                  CullBinAttrib.make("fixed", 0), 1000)
+    foreground = RenderState.make(ColorWriteAttrib.make(ColorWriteAttrib.C_all),
+                                  CullBinAttrib.make("fixed", 1), ShaderAttrib.make(shader), 1001)
+    original = camera.cam.node()
+    tag = original.getTagStateKey()
+    ego.setTag(tag, FOREGROUND)
+    for order, mask in enumerate((original.getCameraMask(), ego_mask)):
+        view = Camera("mesh coverage")
+        view.setLens(camera.lens)
+        view.setScene(engine.render)
+        view.setCameraMask(mask)
+        view.setInitialState(background)
+        view.setTagStateKey(tag)
+        view.setTagState(Semantics.TERRAIN.label, original.getTagState(Semantics.TERRAIN.label))
+        view.setTagState(FOREGROUND, foreground)
+        region = buffer.makeDisplayRegion()
+        region.setSort(order)
+        region.setClearDepthActive(True)
+        region.setClearDepth(1)
+        region.setCamera(camera.cam.attachNewNode(view))
+    return tex, tag
+
+
+def resolve_foreground(rgb, coverage, scale):
+    pixels = rgb.reshape(H, scale, W, scale, 3).astype(np.uint16)
+    visible = coverage.reshape(H, scale, W, scale)
+    samples = scale ** 2
+    counts = visible.sum(axis=(1, 3), dtype=np.uint16)
+    totals = pixels.sum(axis=(1, 3), dtype=np.uint16)
+    raw = ((totals + samples // 2) // samples).astype(np.uint8)
+    # Store unmixed mesh RGB at partially covered pixels for a clean later composite.
+    foreground = (pixels * visible[..., None]).sum(axis=(1, 3), dtype=np.uint16)
+    divisor = counts[..., None].clip(1)
+    edge = ((foreground + divisor // 2) // divisor).astype(np.uint8)
+    edge[(counts == 0) | (counts == samples)] = 0
+    editable = 255 - ((255 * counts + samples // 2) // samples).astype(np.uint8)
+    assert np.any(editable[-1, W // 2 - 10:W // 2 + 10] == 0), "Ego must reach bottom edge"
+    return raw, np.dstack((edge, editable))
+
+
+def render(scene, preview_tick, *, hybrid=False, training=False):
     from metadrive.component.sensors.rgb_camera import RGBCamera
     from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
     from metadrive.envs.scenario_env import ScenarioEnv
     from panda3d.core import BitMask32, Camera, Shader, Texture, loadPrcFileData
     from PIL import Image
+    from path3_s2_integrity import bind, seal, sha256, verify_series
 
     loadPrcFileData("", "load-display p3headlessgl")
+    scale = 2 if hybrid else 1
+    road_input = (TRAIN / "road-sealed" if training else RAW_MESH / "road") if hybrid else RUN / "road"
+    poses_path = RUN / "poses" / f"{scene}.json"
+    poses = read(poses_path)
+    requested = [str(preview_tick)] if preview_tick is not None else list(poses)
+    controls = RUN / ("train" if training else "val-sealed") / "controls" if hybrid else RUN / "controls"
+    out = (RUN / "geometry" if preview_tick is not None else controls) / scene
+    stems = [f"t{int(t):04d}" for t in requested]
+    files = [out / f"{stem}{suffix}.png" for stem in stems for suffix in ("", ".matte")]
+    if hybrid and preview_tick is None:
+        bind(out, {"renderer": sha256(Path(__file__)), "poses": sha256(poses_path), "training": training,
+                   "road": [sha256(road_input / scene / f"{stem}.png") for stem in stems]})
+        if (out / "ready.json").is_file():
+            verify_series(out, [p.name for p in files])
+            return
+    out.mkdir(parents=True, exist_ok=True)
     env = ScenarioEnv(dict(use_render=False, image_observation=True, norm_pixel=False,
-                           sensors={"rgb": (RGBCamera, W, H)}, vehicle_config=dict(image_source="rgb"),
+                           sensors={"rgb": (RGBCamera, W * scale, H * scale)}, vehicle_config=dict(image_source="rgb"),
                            use_mesh_terrain=False, log_level=50))
     # Initialize the key renderer's engine and sensor without creating scenario managers or stepping physics.
     initialize_engine(env.config)
@@ -241,14 +326,16 @@ def render(scene, preview_tick):
             """,
             fragment="""#version 130
                 uniform sampler2D road_rgb;
+                uniform float render_scale;
                 out vec4 color;
                 void main() {
-                    vec4 sample_rgb = texelFetch(road_rgb, ivec2(gl_FragCoord.xy), 0);
+                    vec4 sample_rgb = texelFetch(road_rgb, ivec2(gl_FragCoord.xy / render_scale), 0);
                     if (sample_rgb.a < 0.5) discard;
                     color = vec4(sample_rgb.rgb, 1);
                 }
             """), 10)
         road.setShaderInput("road_rgb", tex)
+        road.setShaderInput("render_scale", float(scale))
         models, ego = load_models(engine)
         # Preserve the key-relative bumper over the ground while depth-testing all ego parts.
         ego_mask = BitMask32.bit(20)
@@ -267,16 +354,14 @@ def render(scene, preview_tick):
         ego_region.setClearDepth(1)
         ego_region.setCamera(camera.cam.attachNewNode(ego_camera))
         ego_region.setActive(True)
+        if hybrid:
+            matte, tag = matte_pass(engine, camera, ego, ego_mask, scale)
         instances = {asset: [] for asset in models}
         for model, _ in models.values():
             model.detachNode()
 
-        poses = read(RUN / "poses" / f"{scene}.json")
-        requested = [str(preview_tick)] if preview_tick is not None else list(poses)
-        out = RUN / ("geometry" if preview_tick is not None else "controls") / scene
-        out.mkdir(parents=True, exist_ok=True)
         for i, t in enumerate(requested):
-            stem = f"t{int(t):04d}"
+            stem = stems[i]
             for pool in instances.values():
                 for node in pool:
                     node.hide()
@@ -288,15 +373,17 @@ def render(scene, preview_tick):
                 model, size = models[asset]
                 if index == len(pool):
                     pool.append(model.copyTo(engine.origin))
+                    if hybrid:
+                        pool[-1].setTag(tag, FOREGROUND)
                 node = pool[index]
                 node.setPos(-y, x, 0)
                 node.setH(math.degrees(yaw))
                 if size is not None:
-                    scale = np.array([width, length, height]) / size
-                    node.setScale(*np.clip(scale, [.72, .72, .72], [1.4, 2.4, 1.5]))
+                    vehicle_scale = np.array([width, length, height]) / size
+                    node.setScale(*np.clip(vehicle_scale, [.72, .72, .72], [1.4, 2.4, 1.5]))
                 node.show()
 
-            with Image.open(RUN / "road" / scene / f"{stem}.png") as canvas:
+            with Image.open(road_input / scene / f"{stem}.png") as canvas:
                 rgb = np.asarray(canvas.convert("RGB"))
             assert rgb.shape == (H, W, 3)
             # The saved canvas uses fixed RGB sentinels for uncovered ground and sky.
@@ -307,12 +394,21 @@ def render(scene, preview_tick):
                 engine.graphicsEngine.renderFrame()
             image = camera.perceive(to_float=False, new_parent_node=engine.origin,
                                     position=[0, -7.5, 2.4], hpr=[0, -8, 0])
-            path = out / f"{stem}.png"
-            pending = path.with_suffix(".partial")
-            Image.fromarray(np.ascontiguousarray(image[..., ::-1])).save(pending, format="PNG")
-            pending.replace(path)
+            rgb = np.ascontiguousarray(image[..., ::-1])
+            outputs = {f"{stem}.png": rgb}
+            if hybrid:
+                samples = np.frombuffer(matte.getRamImageAs("R"), dtype=np.uint8).reshape(H * scale, W * scale)[::-1]
+                raw, coverage = resolve_foreground(rgb, samples > 127, scale)
+                outputs = {f"{stem}.png": raw, f"{stem}.matte.png": coverage}
+            for name, frame in outputs.items():
+                path = out / name
+                pending = path.with_suffix(".partial")
+                Image.fromarray(frame).save(pending, format="PNG")
+                pending.replace(path)
             if int(t) % 25 == 0 or preview_tick is not None:
                 print(f"MESH {scene} {stem}", flush=True)
+        if hybrid and preview_tick is None:
+            seal(out, files)
     finally:
         close_engine()
 
@@ -322,10 +418,12 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=["prepare", "render", "self-test"])
     parser.add_argument("scene", nargs="?")
     parser.add_argument("--tick", type=int)
+    parser.add_argument("--hybrid", action="store_true", help="Export RGB and foreground pixels with editable mask M in alpha")
+    parser.add_argument("--train", action="store_true", help="Use native training detections and sealed training road canvases")
     args = parser.parse_args()
     self_test()
     if args.mode == "prepare":
         (RUN / "poses").mkdir(parents=True, exist_ok=True)
-        prepare(args.scene)
+        prepare(args.scene, training=args.train)
     elif args.mode == "render":
-        render(args.scene, args.tick)
+        render(args.scene, args.tick, hybrid=args.hybrid, training=args.train)

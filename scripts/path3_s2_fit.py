@@ -24,6 +24,7 @@ from mrv.vace_windows import FRAMES
 from path3_metrics import write_json
 from path3_s2_integrity import (SWAP_DONOR, SWAP_RECEIVER, bind, eval_identity, json_sha, seal, seal_file,
                                sha256, verified_summary, verify_file, verify_series)
+from path3_s2_stages import STEPS, next_stage, stage_gate
 
 RUN = Path("runs/path3_s2")
 M1 = Path("runs/path3_m1")
@@ -42,7 +43,6 @@ FORMAT = {"conditioning": "path3-grounded-track-reactive-v3", "revision": REVISI
           "dtype": str(DTYPE), "target_modules": TARGETS}
 SCORE_RGB_SHA = "a99309e3d39ae08f9bc8d567a3c318974f9b4bfd14638e2ccfeea52b714a6d7f"
 SCORER_SHA = "764dd3ec95db"
-STEPS = (2000, 4000, 6000, 8000)
 METRICS = ("car_f1", "recall", "road_iou", "ghosts", "flips")
 
 
@@ -168,13 +168,12 @@ def model_and_adapter():
 
 
 def fit(last_step):
-    assert last_step in (2000, 8000)
+    assert last_step in STEPS
+    assert next_stage(RUN, val_scenes())[0] == last_step
     signal.signal(signal.SIGUSR1, vace.request_stop)
     signal.signal(signal.SIGTERM, vace.request_stop)
-    if last_step == 8000:
-        prior = RUN / "eval/step-02000/summary.json"
-        assert not read(prior)["kill_switch"] and read(prior)["macro"]["car_f1"] >= .42
-        assert read(prior)["swap"]["passed"] and verified_summary(RUN, 2000, val_scenes())
+    stage_index = STEPS.index(last_step)
+    first_step = STEPS[stage_index - 1] if stage_index else 0
     ordered = windows()
     clips = [cache_path(scene, first) for scene, first in ordered]
     assert len(clips) == 3208
@@ -209,6 +208,7 @@ def fit(last_step):
                 p.copy_(state["lora"][name])
         optimizer.load_state_dict(state["optimizer"])
         start = state["step"]
+        assert checkpoints[-1].stem == f"checkpoint-{start:05d}"
         rng.setstate(state["rng"])
         generator.set_state(state["generator"])
         del state
@@ -219,7 +219,8 @@ def fit(last_step):
     torch.cuda.reset_peak_memory_stats()
     started = perf_counter()
     complete = saved = start
-    assert start <= last_step
+    assert first_step <= start <= last_step
+    print(f"FIT_STAGE {first_step}->{last_step}, resumed at {start} on {torch.cuda.get_device_name()}", flush=True)
 
     def save(step):
         path = FIT / f"checkpoint-{step:05d}.pt"
@@ -415,8 +416,11 @@ def merge(step):
                "signed_placement_ticks": count,
                "drives": drives, "macro": macro, "model_a_macro": model_a, "drive_wins": wins, "swap": swap,
                "kill_switch": step == 2000 and (macro["car_f1"] < .42 or not swap["passed"]),
-               "win_bar": step >= 4000 and macro["car_f1"] > .460 and wins >= 3 and
-               macro["flips"] <= .211 and macro["road_iou"] >= .794}
+               "win_bar": False}
+    if step > 2000:
+        assert verified_summary(RUN, 2000, val_scenes())
+        summary["stage_gate"] = stage_gate(summary, read(RUN / "eval/step-02000/summary.json"))
+        summary["win_bar"] = summary["stage_gate"]["verdict"] == "win"
     write_json(root / "summary.json", summary)
     print("EVAL", step, json.dumps(summary | {"drives": list(drives)}), flush=True)
 

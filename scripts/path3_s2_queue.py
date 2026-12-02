@@ -8,7 +8,8 @@ import subprocess
 import time
 
 from path3_metrics import phases, ratios, write_json
-from path3_s2_integrity import eval_identity, verified_summary
+from path3_s2_integrity import eval_identity
+from path3_s2_stages import next_stage
 from vace_aligned_big_queue import CAP, slurm
 
 RUN = Path("runs/path3_s2")
@@ -22,7 +23,6 @@ MIG = "h200_1g.18gb"
 AMPERE = "nvidia_rtx_a6000"
 TURING = "nvidia_geforce_rtx_2080_ti"
 HELD = {"JobHeldUser", "JobHeldAdmin"}
-STEPS = (2000, 4000, 6000, 8000)
 LEDGER = RUN / "jobs.jsonl"
 
 
@@ -137,8 +137,8 @@ def poll(scenes):
                       "eval": "02:00:00"}.get(mode, "01:00:00")
         if mode == "panels":
             extra.extend(("--cpus-per-task=3", "--mem=8G"))
-        if mode == "fit" and gpu == FULL:
-            extra.append("--nodelist=saxa")
+        if mode == "fit":
+            extra.append("--nodelist=saxa" if gpu == FULL else "--nodelist=landonia11")
         result = slurm("sbatch", "--parsable", f"--job-name={name}", f"--time={time_limit}", *extra,
                        str(RUN / "code-sealed/slurm/path3_s2.sh"), mode, *map(str, args)).split(";")[0]
         entry = {"id": result, "name": name, "mode": mode, "gpu": gpu, "scenes": list(members)}
@@ -198,16 +198,16 @@ def poll(scenes):
     gate = phase_gate(scenes)
     if not (VAL / "keyframe-oracle.json").is_file() and gate:
         job("oracle")
-    finished = {step for step in STEPS if verified_summary(RUN, step, scenes)}
-    if 2000 in finished and read(RUN / "eval/step-02000/summary.json")["kill_switch"]:
-        print("STOPPED_AT_2000: signed eval did not clear the launch gate", flush=True)
+    fit_step, terminal = next_stage(RUN, scenes)
+    if terminal:
+        print("STAGED_FIT_COMPLETE", json.dumps(terminal), flush=True)
         return True
-    if len(finished) == len(STEPS):
-        return True
-    for step in STEPS:
+    step = fit_step
+    fit_name = f"{PREFIX}fit-{step:05d}"
+    if (RUN / "fit" / f"checkpoint-{step:05d}.sha256.json").is_file():
+        if any(row[0] == fit_name for row in live.values()):
+            return False
         root = RUN / "eval" / f"step-{step:05d}"
-        if not (RUN / "fit" / f"checkpoint-{step:05d}.sha256.json").is_file() or step in finished:
-            continue
         parts = scenes + (["swap"] if step == 2000 else [])
         if all((root / "parts" / part / "receipt.json").is_file() for part in parts):
             job("merge", f"{step:05d}", (step,))
@@ -224,6 +224,7 @@ def poll(scenes):
                 job("panels", suffix, (step, part))
             elif gpu := next((g for g in (AMPERE, MIG) if resources[g] > 0), None):
                 job("eval", suffix, (step, part), gpu)
+        return False
 
     if not (RAW / "stage1_manifest.json").is_file():
         return False
@@ -247,14 +248,16 @@ def poll(scenes):
         })
         print("TRAIN_AUGMENTATION", json.dumps({"bins": bins, "drops": drops}), flush=True)
 
-    fit_step = 8000 if 2000 in finished else 2000
     if cached == names and gate and gate["pass"]:
-        if not (RUN / "fit" / f"checkpoint-{fit_step:05d}.sha256.json").is_file():
-            # Orchestrator 1 Dec 23:35: never idle behind another user's h200 job. Take the full h200 if free,
-            # else an RTX A6000 only if one is actually free; otherwise wait for whichever frees first.
-            gpu = FULL if resources[FULL] > 0 else AMPERE if resources[AMPERE] > 0 else None
-            if gpu:
-                job("fit", f"{fit_step:05d}", (fit_step,), gpu=gpu)
+        gpu = FULL if resources[FULL] > 0 else AMPERE if resources[AMPERE] > 0 else None
+        for job_id, (name, state, _, gres) in active.items():
+            if gpu == FULL and name == fit_name and state == "PD" and f"gpu:{AMPERE}:" in gres:
+                # Filter at cancellation time so a fit that just started keeps running.
+                if subprocess.run(["scancel", "--state=PENDING", job_id]).returncode == 0:
+                    print(f"REPLACE_PENDING {job_id} {fit_name} with {FULL}", flush=True)
+                return False
+        if gpu:
+            job("fit", f"{fit_step:05d}", (fit_step,), gpu=gpu)
     elif control and not (RUN / "conditioning-proof-sealed.json").is_file():
         gpu = next((g for g in (AMPERE, MIG, FULL) if resources[g] > 0), None)
         if gpu:

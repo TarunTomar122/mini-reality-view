@@ -61,6 +61,7 @@ def attempt(shards, val, train):
         slots -= 1
         if gpu:
             resources[gpu] -= 1
+        return True
 
     keys = {s for s in train if (ROOT / "train/keys" / s / "DONE").is_file()}
     roads = {s for s in train if (ROOT / "train/road" / s / "ready.json").is_file()}
@@ -103,13 +104,28 @@ def attempt(shards, val, train):
     for scene in val:
         if scene not in val_ready:
             submit("val-road", scene[-4:], (shards["val", scene],), (TURING,))
+    if proof:
+        batches = {row["name"]: Path(row["args"][0]) for row in ledger if row["name"].startswith(PREFIX + "cache-")}
+        pending = (keys & roads) - cached
+        for name, batch in batches.items():
+            members = set(batch.read_text().split())
+            if pending.intersection(members):
+                submit("cache", name.removeprefix(PREFIX + "cache-"), (batch,))
+                pending.difference_update(members)
+        while slots > 0 and (len(pending) >= 4 or (roads == train and pending)):
+            suffix = f"{len(batches):03d}"
+            batch = ROOT / "batches" / f"cache-{suffix}.txt"
+            members = sorted(pending)[:6]
+            batch.write_text("\n".join(members) + "\n")
+            if not submit("cache", suffix, (batch,)):
+                break
+            batches[PREFIX + f"cache-{suffix}"] = batch
+            pending.difference_update(members)
     for index in range(12):
         batch = shards["train", index]
         members = set(batch.read_text().split())
         if members - roads:
             submit("train-road", f"{index:02d}", (batch,), (TURING,))
-        if proof and members <= (keys & roads) and members - cached:
-            submit("cache", f"{index:02d}", (batch,))
     if keys != train and PREFIX + "train-keys" not in active:
         original = (ROOT / "train/replay-job-id").read_text().strip()
         states = slurm("sacct", "-X", "-n", "-P", "-j", original, "-o", "JobID,State")

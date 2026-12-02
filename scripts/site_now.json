@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Version 1 passed its final exam on 5 never-seen drives: camera-only, beats our old best on car placement on all 5 (0.52 vs 0.31). Now building version 2: real cast shadows, correctly shaped barriers, walking pedestrians, and next a true 3D road drawn from a camera-only map model instead of painted by the video model.",
+ "text": "Real-look chase view: real cameras -> 3D splatting -> VACE video model, aiming for clean, real-looking video. Cleaning the splat input already removed the white halos, edge streaks and the rain blob. Next: train the model on real photos (a camera from a moment ago gives real answers for chase-like views) at 832x480, then paste our car as a clean 3D model.",
  "tags": [
   "video",
-  "other"
+  "splat"
  ],
- "img": "figs/virgin5_0905.jpg"
+ "img": "figs/realook_step0_compare.jpg"
 }

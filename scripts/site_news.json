@@ -1,5 +1,15 @@
 [
  {
+  "when": "2 Dec, 19:18",
+  "text": "Back to the real-look model (real cameras in, a real-looking chase view out), now chasing quality. Step 1: clean what we feed it. The splatting render used a white background (white lace around every tree), kept 'in-between' points at object edges (the streaks), and turned the car right behind us into a grey glacier in the rain. Fixed all three without retraining: left column before, middle column after. Next: teach it on real photos so it repairs what is left instead of copying it.",
+  "img": "figs/realook_step0_compare.jpg",
+  "video": "videos/realook_step0_0468.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "2 Dec, 18:01",
   "text": "Found why the road vanished next to big trucks in the 3D version. To ignore pixels hidden by a car, we project its 3D box into each camera, but when the box reached behind a camera the maths blew it up, so the front cameras (which can't even see the truck) were 100% ignored. Cutting the box at the camera fixes it: the truck stays masked, the road comes back (road area 350 m2 -> 830-940 m2, the same as the frames without the truck) and it no longer flickers when the truck detection drops out. Still missing: the crosswalk and the wider junction ahead.",
   "img": "figs/v2_maskfix_0560_t0040.jpg",

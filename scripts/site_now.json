@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "The aligned renders passed the five-drive check. We are exporting empty game roads and camera-only road controls across 144 training drives for the next video model.",
+ "text": "Training reached 4,000 updates. We are checking whether the later checkpoint improves road overlap and keeps the gains in car placement and motion across cuts.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_gate0_aligned_0560.png"
+ "img": "figs/path3_empty_s2_2k_0346.png"
 }

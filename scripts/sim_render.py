@@ -35,10 +35,21 @@ p.add_argument("--resume_aligned", action="store_true", help="Resume a full dens
 p.add_argument("--lit", action="store_true", help="keyframe mode: render each key twice and keep the second (same lighting and shadows as --dense)")
 p.add_argument("--only_file", default="", help="file with scene names (one per line): render just these")
 p.add_argument("--keys_name", default="keys", help="sub-folder for the answer keys (e.g. keys_tpv)")
+p.add_argument("--empty_ticks", help="Export lossless empty TPV keys for scene ticks in this JSON manifest")
+p.add_argument("--empty_archive", help="Directory of archived normal TPV JPEGs to verify during empty export")
 p.add_argument("--keys_only", action="store_true", help="do not render the 6 rig cameras (already rendered)")
 p.add_argument("--full_replay", action="store_true", help="run to the final sample even if navigation reports arrival")
 p.add_argument("--only", default="", help="comma list of scenes: render just these (any train scene in sdir)")
 a = p.parse_args()
+if a.empty_ticks:
+    if not (a.full_replay and a.dense and a.keys_only and a.view == "tpv") or a.aligned_ticks:
+        p.error("--empty_ticks requires --full_replay --dense --keys_only --view tpv")
+    from sim_empty_capture import EmptyCapture
+    empty_ticks = json.load(open(a.empty_ticks))
+    if not empty_ticks or any(not ticks or ticks != sorted(set(ticks)) or ticks[0] < 0 for ticks in empty_ticks.values()):
+        p.error("--empty_ticks must contain nonempty sorted unique nonnegative ticks per scene")
+elif a.empty_archive:
+    p.error("--empty_archive requires --empty_ticks")
 if a.aligned_ticks and (not a.dense or a.view != "tpv" or a.keys_only):
     p.error("--aligned_ticks requires --dense with --view tpv and rig cameras enabled")
 aligned_ticks = json.load(open(a.aligned_ticks)) if a.aligned_ticks else {}
@@ -106,6 +117,10 @@ if a.aligned_ticks:
     chosen = [item for item in cands if item[1] in aligned_ticks]
     if {name for _, name in chosen} != aligned_ticks.keys():
         raise ValueError("Aligned tick manifest contains a scene outside the sim split")
+if a.empty_ticks:
+    chosen = [item for item in cands if item[1] in empty_ticks]
+    if {name for _, name in chosen} != empty_ticks.keys():
+        raise ValueError("Empty tick manifest contains a scene outside the sim split")
 si, sn = map(int, a.shard.split("/"))
 chosen = chosen[si::sn]
 print("scenarios", len(names), "train candidates", len(cands), "this shard", len(chosen), flush=True)
@@ -155,6 +170,12 @@ for idx, sc_name in chosen:
     if a.dense:  # every sim tick from the first to the last keyframe
         hid = [ch for ch in env.agent.origin.getChildren() if "camera" not in ch.getName().lower()] if VIEW["hide_ego"] else []
         last, done, ticks = (len(toks) - 1) * 5, False, {}
+        if a.empty_ticks:
+            empty = EmptyCapture(env, drone, VIEW, od_k, sc_name, a.empty_archive)
+            requested = set(empty_ticks[sc_name])
+            if max(requested) > last:
+                raise ValueError(f"{sc_name}: empty tick manifest exceeds the replay length")
+            last = max(requested)
         if a.aligned_ticks:
             last = min(last, max(requested))
         while cur <= last and not done:
@@ -184,7 +205,10 @@ for idx, sc_name in chosen:
                 for ch in hid:
                     ch.show()
                 image = Image.fromarray(np.ascontiguousarray(im[..., ::-1]))
-                if a.resume_aligned:
+                if a.empty_ticks:
+                    if cur in requested:
+                        empty.save(cur, np.asarray(image))
+                elif a.resume_aligned:
                     image.save(key + ".partial", format="JPEG", quality=95)
                     os.replace(key + ".partial", key)
                 else:
@@ -198,6 +222,9 @@ for idx, sc_name in chosen:
             raise ValueError(f"{sc_name} missing requested ticks: {sorted(requested - ticks.keys())}")
         if a.full_replay and len(ticks) != last + 1:
             raise ValueError(f"{sc_name} replay ended at tick {cur}, expected {last}")
+        if a.empty_ticks:
+            empty.seal(requested)
+            ticks = {tick: ticks[tick] for tick in sorted(requested)}
         json.dump({"ticks": ticks, "last_tick": cur, "complete": not done}, open(f"{od_k}/ticks.json", "w"))
         faulthandler.cancel_dump_traceback_later()
         open(f"{od_k}/DONE", "w").close()

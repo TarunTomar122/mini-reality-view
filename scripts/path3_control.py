@@ -40,7 +40,7 @@ def ground_grid():
 GROUND, DEPTH = ground_grid()
 
 
-def road_projection(calib):
+def road_projection(calib, *, min_incidence=.065, max_distance=30):
     """Inverse-map the chase ground pixels into a fixed calibrated rig camera."""
     rel = GROUND - np.asarray(calib["translation"])
     cam = rel @ Quaternion(calib["rotation"]).rotation_matrix
@@ -49,7 +49,7 @@ def road_projection(calib):
     uv = uvd[..., :2] / np.maximum(z[..., None], 0.1)
     distance = np.maximum(np.linalg.norm(rel, axis=-1), .01)
     incidence = -rel[..., 2] / distance
-    weight = np.where((z > 0.2) & (incidence >= .065) & (distance <= 30) & np.isfinite(DEPTH),
+    weight = np.where((z > 0.2) & (incidence >= min_incidence) & (distance <= max_distance) & np.isfinite(DEPTH),
                       (np.maximum(z, 0) / distance) ** 5, 0)
     return uv.astype(np.float32), weight.astype(np.float32)
 

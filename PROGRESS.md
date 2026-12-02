@@ -2694,3 +2694,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - Started validation renders 3765391–3765395 and the first native-box training shards in runs/path3_mesh_s2. The dispatcher gates cache jobs on the background-only GPU proof and hard-stops the fresh fit at 2,000 updates for the five-drive signed evaluation.
 
 - 2026-12-02 05:17 UTC — GPU proof 3765407 passed on scene-0098 ticks 95–111. The encoder packed [1,96,5,36,64]. Changing 2,176,674 fully editable RGB pixels gave max reactive delta 3.8984375, with channels 0:16 and 32:96 byte-identical. All five validation controls are sealed. The first two training caches verified 22 windows each. Free 3g H200 slices can accelerate caching and evaluation alongside the two 1g slots.
+
+- 2026-12-02 05:45 UTC — Verified all 28,299 train and 975 validation RGB+matte pairs against their manifests. All 3,208 frozen train windows are cached and sealed. The full H200 and all eight A6000s are occupied. The dispatcher is live and will start the fit when an eligible GPU is free.

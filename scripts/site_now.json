@@ -1,6 +1,6 @@
 {
  "title": "Currently trying",
- "text": "Path 3: the clean chase-view input from the real cameras works on 5 unseen drives (cars as crisp 3D boxes, real road paint, no blind spot). Waiting for the check, then training the video model to turn it into the smooth game view. Best model to beat on these drives: 0.46.",
+ "text": "Path 3 training is running: the video model learns to turn the clean camera-only 3D chase-view input into the smooth game view. First scores at 2,000 steps on 5 unseen drives; the best model to beat there scores 0.46.",
  "tags": [
   "video",
   "other"

@@ -1,5 +1,14 @@
 [
  {
+  "when": "2 Dec, 01:00",
+  "text": "Path 3 training has started. All 144 training drives now have their clean chase-view input (camera-only 3D boxes with front/back shading, sitting on the ground, plus the real road surface), with realistic detector mistakes mixed in so the model copes with a detector that sometimes misses cars. The video model (with the two bugs that held the last run back now fixed) is learning to turn that input into the smooth game view. First check at 2,000 steps on 5 drives it has never seen; to beat: 0.46.",
+  "img": "figs/path3_m1_0098.jpg",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "1 Dec, 21:20",
   "text": "Path 3, first milestone done on 5 drives no model has seen. The new clean chase-view input (top right) is built only from the 6 real cameras: a 3D detector draws every car (blue), person and cone as a crisp box, our car in red, and the real road surface with its crosswalks and lane lines is painted underneath, with no walls or ghosts smeared in and no blind spot beside us. It finds about 4 in 5 cars, and it stays steady between video frames. Next, once it is checked: teach the video model to turn this input into the smooth game view. Best model to beat on these drives: 0.46.",
   "img": "figs/path3_m1_0098.jpg",

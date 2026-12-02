@@ -30,118 +30,21 @@ now = json.load(open(P("scripts", "site_now.json"))) if os.path.exists(P("script
 if now and now.get("img") and not os.path.exists(P("docs", now["img"])):
     now.pop("img")
 first = min((key(x["when"]) for x in news), default=(11, 24, 0, 0))
-# ---- "How the pipeline works" (diagram + numbered stages; each stage states its input and output) ----
-# Specs follow scripts/path3_mesh_control.py (Stage 1) and scripts/path3_mesh_s2.py (Stage 2). Keep them in sync.
-STAGES = [
-    {"k": "cams", "n": "In", "name": "Six surround cameras",
-     "what": "Six calibrated nuScenes cameras at 10 Hz. Only the current and earlier frames are used, and nothing but "
-             "cameras: no LiDAR, no HD map, no CAN bus.",
-     "in": "One nuScenes drive", "out": "6 RGB camera images per tick <i>t</i>"},
-    {"k": "det", "n": "1A", "name": "3D detection &amp; causal tracking",
-     "what": "BEVFormer (R101-DCN, fixed rig calibration, CAN bus zeroed) predicts metric 3D boxes standing on the ground "
-             "(<i>z</i>&nbsp;=&nbsp;0). A forward-only Hungarian tracker in the ego frame lightly smooths them "
-             "(0.85/0.15 position blend, 0.80 yaw blend, one-tick hold when a track misses a single frame at eval).",
-     "in": "6 camera images at tick <i>t</i>",
-     "out": "Smoothed ego-frame 3D poses &amp; sizes (cars, trucks, buses, pedestrians, bikes, cones, barriers)"},
-    {"k": "road", "n": "1B", "name": "Road surface projection",
-     "what": "SegFormer-B5 keeps only the Cityscapes <i>road</i> class, and fixed calibrated homographies paint it onto "
-             "the <i>z</i>&nbsp;=&nbsp;0 ground up to 30&nbsp;m, so buildings and walls never smear into ghosts.",
-     "in": "6 camera images at tick <i>t</i>",
-     "out": "Partial chase-view road canvas with the real crosswalks and lane lines"},
-    {"k": "mesh", "n": "1C", "name": "Ego-local 3D mesh render (MetaDrive / Panda3D)",
-     "what": "Places real MetaDrive 3D models and our red car over the road canvas and green hills. On its own it already "
-             "beats Model A zero-shot on 5 held-out official nuScenes val drives (Car F1 0.492 vs 0.460, 3 of 5 wins); "
-             "what is left is grass gaps around our car and beyond 30&nbsp;m.",
-     "in": "Tracked 3D poses + projected road canvas",
-     "out": "512×288 raw mesh image <b>X</b> + soft foreground matte <b>M</b> "
-            "(0 = locked traffic and our car, 255 = editable road, grass, sky)"},
-    {"k": "vace", "n": "2A", "name": "Hybrid VACE road polish (training now)",
-     "what": "Wan&nbsp;2.1 VACE-1.3B with a rank-16 LoRA on both <code>blocks</code> and <code>vace_blocks</code> reads "
-             "the locked meshes next to the partial road paint, 17 frames at a time (24 denoising steps), and paints "
-             "continuous MetaDrive asphalt, lane lines, crosswalks, shadows and horizon.",
-     "in": "17 frames packed as native 96-channel VACE latents "
-           "<code>[E(X·(1−M)), E(X·M), prepare_masks(M)]</code>",
-     "out": "17-frame polished chase video <b>G</b>"},
-    {"k": "comp", "n": "2B", "name": "Exact foreground composite → chase view",
-     "what": "A fixed per-pixel blend after decoding: <b>M</b>&nbsp;=&nbsp;0 copies the raw mesh <b>X</b> exactly, "
-             "<b>M</b>&nbsp;=&nbsp;255 takes VACE's <b>G</b>, and edge pixels in between are alpha-blended. Cars and "
-             "pedestrians physically cannot melt or disappear.",
-     "in": "Raw mesh <b>X</b>, matte <b>M</b>, polished video <b>G</b>",
-     "out": "Final 512×288, 10 fps chase view (top 32 sky rows cropped to 512×256 for the unchanged scorer)"},
-]
-STAGES.append({"k": "out", "n": "Out", "name": "Chase view", "what": STAGES[-1]["out"] + ".",
-               "in": "Composite of <b>X</b>, <b>M</b> and <b>G</b>", "out": "512×288 chase view; its 512×256 crop goes to the unchanged signed scorer"})
-
-
-def svg_node(k, cls, x, y, w, h, title, subs=()):
-    lines = [(title, "")] + [(s, "s") for s in subs]
-    y0 = y + h / 2 - (len(lines) - 1) * 10
-    text = "".join(f'<text{" class=" + chr(34) + c + chr(34) if c else ""} x="{x + w / 2:g}" y="{y0 + 20 * i:g}">{t}</text>'
-                   for i, (t, c) in enumerate(lines))
-    name = next(s["name"] for s in STAGES if s["k"] == k)
-    return (f'<g class="b" tabindex="0" role="button" aria-label="{re.sub("<[^>]+>", "", name)}" data-k="{k}">'
-            f'<rect class="{cls}" x="{x}" y="{y}" width="{w}" height="{h}" rx="4"/>{text}</g>')
-
-
-def svg(cls, vw, vh, groups, edges, labels, nodes):
-    defs = ('<defs><marker id="ah-{0}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" '
-            'orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3f3a35"/></marker></defs>').format(cls)
-    g = "".join(f'<rect class="grp" x="{x}" y="{y}" width="{w}" height="{h}" rx="6"/>'
-                f'<text class="glbl" x="{tx}" y="{ty}">{t}</text>' for x, y, w, h, tx, ty, t in groups)
-    e = "".join(f'<path class="conn{" flow" if f else ""}" d="{d}"{"" if not a else f" marker-end={chr(34)}url(#ah-{cls}){chr(34)}"}/>'
-                for d, f, a in edges)
-    lab = "".join(f'<text class="elbl" x="{x}" y="{y}" text-anchor="{a}">{t}</text>' for x, y, a, t in labels)
-    return (f'<svg class="fig {cls}" viewBox="0 0 {vw} {vh}" role="img" aria-label="Pipeline diagram: six cameras, '
-            f'3D detection and tracking, road projection, 3D mesh render, VACE road polish, exact composite, chase view">'
-            f'{defs}{g}{e}{lab}{"".join(svg_node(*n) for n in nodes)}</svg>')
-
-
-S1, S2 = "Stage 1 · every frame, causal", "Stage 2 · 17-frame windows (1.7 s)"
-WIDE = svg("wide", 760, 470,
-           [(6, 8, 748, 222, 18, 32, S1), (6, 262, 748, 200, 18, 450, S2)],
-           [("M142,130 H168", 1, 0), ("M168,130 V84 H194", 0, 1), ("M168,130 V180 H194", 0, 1),
-            ("M406,84 H434 V112 H460", 0, 1), ("M406,180 H434 V148 H460", 0, 1),
-            ("M520,180 V252 H301 V298", 0, 1), ("M572,180 V298", 0, 1),
-            ("M406,350 H460", 0, 1), ("M602,350 H630", 1, 1)],
-           [(410, 245, "middle", "X, M · 17 frames"), (580, 245, "start", "X, M (exact)"), (433, 340, "middle", "G")],
-           [("cams", "io", 18, 90, 124, 80, "6 cameras", ["nuScenes · 10 Hz"]),
-            ("det", "per", 196, 46, 210, 76, "1A · 3D boxes + tracking", ["BEVFormer · causal tracker"]),
-            ("road", "per", 196, 142, 210, 76, "1B · road projection", ["SegFormer-B5 → ground, ≤ 30 m"]),
-            ("mesh", "ren", 462, 80, 200, 100, "1C · 3D mesh render", ["MetaDrive / Panda3D", "mesh X + matte M"]),
-            ("vace", "gen", 196, 300, 210, 100, "2A · VACE road polish", ["Wan 2.1 VACE-1.3B", "rank-16 LoRA · 24 steps"]),
-            ("comp", "exa", 462, 300, 140, 100, "2B · composite", ["M = 0 → exact X", "else blend with G"]),
-            ("out", "io", 632, 300, 112, 100, "chase view", ["512×288", "10 fps"])])
-TALL = svg("tall", 360, 792,
-           [(4, 4, 352, 366, 14, 26, S1), (4, 404, 352, 382, 14, 776, S2)],
-           [("M180,104 V122", 1, 0), ("M180,122 H93 V138", 0, 1), ("M180,122 H267 V138", 0, 1),
-            ("M93,216 V236 H150 V254", 0, 1), ("M267,216 V236 H210 V254", 0, 1),
-            ("M130,346 V444", 0, 1), ("M250,346 V588", 0, 1), ("M112,542 V588", 0, 1), ("M180,666 V698", 1, 1)],
-           [(138, 392, "start", "X, M · 17 frames"), (258, 470, "start", "X, M (exact)"), (120, 570, "start", "G")],
-           [("cams", "io", 110, 40, 140, 64, "6 cameras", ["nuScenes · 10 Hz"]),
-            ("det", "per", 12, 140, 162, 76, "1A · detect + track", ["BEVFormer + tracker"]),
-            ("road", "per", 186, 140, 162, 76, "1B · road paint", ["SegFormer → ground"]),
-            ("mesh", "ren", 90, 256, 180, 90, "1C · 3D mesh render", ["MetaDrive / Panda3D", "mesh X + matte M"]),
-            ("vace", "gen", 12, 446, 200, 96, "2A · VACE polish", ["Wan 2.1 VACE-1.3B", "LoRA r16 · 24 steps"]),
-            ("comp", "exa", 90, 590, 180, 76, "2B · composite", ["M = 0 → exact X"]),
-            ("out", "io", 110, 700, 140, 56, "chase view", ["512×288 · 10 fps"])])
-LEGEND = "".join(f'<span><i class="sw {c}"></i>{t}</span>' for c, t in (
-    ("io", "camera input / final output"), ("per", "perception, per frame"), ("ren", "3D renderer"),
-    ("gen", "video model (learned)"), ("exa", "exact pixel math")))
-STEPS = "".join(
-    f'<li><span class="num">{s["n"]}</span><div><b>{s["name"]}.</b> {s["what"]}'
-    f'<div class="iorow"><span class="k">in</span><span>{s["in"]}</span><span class="k">out</span><span>{s["out"]}</span></div></div></li>'
-    for s in STAGES if s["k"] != "out")
-HOW = f"""<section class="how" id="how">
-<h2 class="sec">How the pipeline works</h2>
-<p class="lede">Six car cameras in, a chase view of our car out, in two stages: first rebuild the scene in 3D, then let a video model paint the road around it.</p>
-<div class="fig-wrap">{WIDE}{TALL}</div>
-<div class="legendrow">{LEGEND}</div>
-<div class="insp hint" id="insp" aria-live="polite">Click any block to see what goes in and what comes out.</div>
-<ol class="steps">{STEPS}</ol>
-<p class="note"><b>Causality, honestly:</b> Stage 1 is strictly frame by frame and causal (each tick sees only its own and earlier camera frames). Stage 2 works on 17-frame windows (1.7&nbsp;s), so inside a window it sees a little ahead and is not frame-by-frame causal.</p>
-</section>"""
-HOWDATA = {s["k"]: {k: s[k] for k in ("n", "name", "what", "in", "out")} for s in STAGES}
-data = json.dumps({"news": news, "now": now, "tags": TAGS, "day0": [first[0], first[1]], "how": HOWDATA}).replace("</", "<\\/")
+# ---- "How the pipeline works": one real frame (scene-0098, 9.5 s), the actual image in and out of every step ----
+def _card(img, tag, label, cls):
+    return (f'<figure class="hc {cls}"><img src="figs/how_{img}.jpg" alt="{label}" data-zoom loading="lazy">'
+            f'<figcaption><b>{tag}</b> {label}</figcaption></figure>')
+_A = '<div class="ha" aria-hidden="true">&rarr;</div>'
+HOW = (f'<section class="how" id="how"><h2 class="sec">How the pipeline works</h2>'
+       f'<p class="lede">One real frame, every step: six cameras in, chase view out.</p>'
+       f'<div class="hflow">'
+       f'<div class="hcol">{_card("cams", "In", "6 real cameras", "io")}</div>{_A}'
+       f'<div class="hcol two">{_card("boxes", "1A", "3D boxes (BEVFormer)", "per")}{_card("road", "1B", "road paint (SegFormer)", "per")}</div>{_A}'
+       f'<div class="hcol two">{_card("meshX", "1C", "game 3D models", "ren")}{_card("matteM", "1C", "lock mask (white = kept)", "ren")}</div>{_A}'
+       f'<div class="hcol">{_card("final", "2", "VACE paints the rest &rarr; chase view", "gen")}</div>'
+       f'<div class="hcol ref">{_card("key", "Target", "game answer key", "exa")}</div>'
+       f'</div></section>')
+data = json.dumps({"news": news, "now": now, "tags": TAGS, "day0": [first[0], first[1]]}).replace("</", "<\\/")
 
 page = r"""<!doctype html>
 <html lang="en">
@@ -214,47 +117,24 @@ dialog{border:0;padding:0;background:transparent;max-width:96vw}
 dialog::backdrop{background:rgba(26,26,26,.82)}
 dialog img{max-width:96vw;max-height:90vh;display:block;border-radius:3px}
 .jump{margin-top:.6rem;font-size:.95rem}
-/* how the pipeline works */
-.how{margin:0 0 3rem}
-.how .lede{text-align:center;color:#3a342d;max-width:640px;margin:0 auto 1.2rem;background:rgba(253,251,247,.9);box-shadow:0 0 0 .5rem rgba(253,251,247,.9)}
-.fig-wrap{background:rgba(253,251,247,.92);border:1px solid var(--border);border-radius:3px;padding:.8rem .6rem .4rem}
-svg.fig{display:block;width:100%;height:auto;font-family:var(--serif);font-variant-numeric:lining-nums}
-svg.fig.tall{display:none;max-width:420px;margin:0 auto}
-.b rect{stroke-width:1.6;transition:stroke .25s ease,stroke-width .25s ease}
-.b text{font-size:16px;font-weight:600;fill:#2f2c28;text-anchor:middle;dominant-baseline:central;pointer-events:none}
-.b text.s{font-size:13.5px;font-weight:400;fill:#6b6258;font-style:italic}
-.b{cursor:pointer;outline:none}
-.b:hover rect,.b:focus-visible rect{stroke:#9a5b2e}
-.b.sel rect{stroke:#9a5b2e;stroke-width:3}
-rect.io,.sw.io{fill:var(--splat);background:var(--splat);stroke:var(--splat-b);border-color:var(--splat-b)}
-rect.per,.sw.per{fill:var(--image);background:var(--image);stroke:var(--image-b);border-color:var(--image-b)}
-rect.ren,.sw.ren{fill:var(--other);background:var(--other);stroke:var(--other-b);border-color:var(--other-b)}
-rect.gen,.sw.gen{fill:var(--video);background:var(--video);stroke:var(--video-b);border-color:var(--video-b)}
-rect.exa,.sw.exa{fill:#f3f1ec;background:#f3f1ec;stroke:#b8b2a8;border-color:#b8b2a8}
-.conn{fill:none;stroke:#3f3a35;stroke-width:1.6}
-.conn.flow{stroke:#9a5b2e;stroke-width:2.4;stroke-dasharray:8 6;animation:flow .9s linear infinite}
-@keyframes flow{to{stroke-dashoffset:-14}}
-@media (prefers-reduced-motion:reduce){.conn.flow{animation:none;stroke-dasharray:none}}
-.grp{fill:none;stroke:#8f897f;stroke-width:1.4;stroke-dasharray:2.5 4}
-.glbl{font-size:14px;font-style:italic;fill:#5a534b}
-.elbl{font-family:var(--mono);font-size:11.5px;fill:#7a4022}
-.legendrow{display:flex;flex-wrap:wrap;justify-content:center;gap:.3rem 1.1rem;margin:.7rem 0 0;font-size:.9rem;color:#4a443d;line-height:1.5}
-.legendrow span{display:inline-flex;align-items:center;gap:.4rem}
-.sw{display:inline-block;width:13px;height:13px;border-radius:2px;border:1.5px solid}
-.insp{margin:.9rem 0 1.6rem;padding:.8rem 1rem;border:1px solid var(--border);border-left:3px solid var(--accent-light);border-radius:3px;
-  background:rgba(253,251,247,.95);font-size:1rem;line-height:1.65;min-height:5.2em}
-.insp.hint{font-style:italic;color:var(--muted);display:flex;align-items:center;justify-content:center;text-align:center;border-left-width:1px}
-.insp .t{font-variant-numeric:lining-nums;font-family:var(--display);font-weight:600;font-size:1.15rem;color:#5a4a38;display:block;margin-bottom:.15rem}
-.insp .iorow{margin-top:.55rem}
-.iorow{display:grid;grid-template-columns:auto 1fr;gap:.15rem .7rem;margin-top:.35rem;font-size:.92rem;line-height:1.5;color:#3a342d}
-.iorow .k{font-family:var(--mono);font-size:.7rem;text-transform:uppercase;letter-spacing:.06em;color:var(--accent);padding-top:.2rem}
-.iorow .k+span{border-left:1px solid var(--border);padding-left:.7rem}
-code{font-family:var(--mono);font-size:.82em;background:var(--panel);padding:0 .25em;border-radius:2px;overflow-wrap:anywhere}
-ol.steps{list-style:none;margin:0;padding:0}
-ol.steps li{display:grid;grid-template-columns:2.6rem 1fr;gap:.6rem;margin:0 0 1.1rem;background:rgba(253,251,247,.9);box-shadow:0 0 0 .5rem rgba(253,251,247,.9);line-height:1.7}
-ol.steps .num{font-variant-numeric:lining-nums;font-family:var(--display);font-weight:600;font-size:1.2rem;color:var(--accent);text-align:right;line-height:1.5}
-.how .note{font-size:.95rem;color:#3a342d;border-top:1px solid var(--border);padding-top:.8rem;margin-top:.4rem;background:rgba(253,251,247,.9)}
-@media (max-width:600px){svg.fig.wide{display:none} svg.fig.tall{display:block} ol.steps li{grid-template-columns:2.1rem 1fr;gap:.45rem} .fig-wrap{padding:.5rem .3rem .2rem}}
+/* how the pipeline works: wide picture flow */
+.how{margin:0 0 3rem;width:min(1500px,96vw);position:relative;left:50%;transform:translateX(-50%)}
+.how .sec,.how .lede{text-align:center}
+.how .lede{color:#3a342d;margin:0 auto 1rem}
+.hflow{display:flex;align-items:center;gap:.6rem;background:rgba(253,251,247,.94);border:1px solid var(--border);border-radius:4px;padding:1rem}
+.hcol{flex:1 1 0;display:flex;flex-direction:column;gap:.6rem;min-width:0}
+.hcol.ref{flex:.8 1 0;border-left:2px dashed var(--border);padding-left:.8rem}
+.ha{font-size:1.8rem;color:#9a5b2e;flex:0 0 auto}
+.hc{margin:0;border:2px solid;border-radius:4px;overflow:hidden;background:#fff}
+.hc img{display:block;width:100%;height:auto;cursor:zoom-in}
+.hc figcaption{font-size:.85rem;padding:.25rem .45rem;line-height:1.3}
+.hc figcaption b{font-family:var(--mono);font-size:.75rem;margin-right:.3rem}
+.hc.io{border-color:var(--splat-b)} .hc.io figcaption{background:var(--splat)}
+.hc.per{border-color:var(--image-b)} .hc.per figcaption{background:var(--image)}
+.hc.ren{border-color:var(--other-b)} .hc.ren figcaption{background:var(--other)}
+.hc.gen{border-color:var(--video-b)} .hc.gen figcaption{background:var(--video)}
+.hc.exa{border-color:#b8b2a8} .hc.exa figcaption{background:#f3f1ec}
+@media (max-width:800px){.hflow{flex-direction:column;align-items:stretch} .ha{transform:rotate(90deg);text-align:center} .hcol.two{flex-direction:row} .hcol.ref{border-left:0;padding-left:0;border-top:2px dashed var(--border);padding-top:.6rem}}
 @media (max-width:560px){body{font-size:17px} header.top{margin-top:2rem} header.top h1{font-size:2rem} .card{padding:1.1rem}}
 </style>
 </head>
@@ -319,15 +199,6 @@ document.getElementById("pager").addEventListener("click", e => { const b = e.ta
 document.addEventListener("click", e => { const i = e.target.closest("img[data-zoom]"); if (!i) return; const z = document.getElementById("zoom"); z.querySelector("img").src = i.src; z.showModal(); });
 document.getElementById("zoom").addEventListener("click", e => e.currentTarget.close());
 window.addEventListener("hashchange", render);
-const HOWB = document.querySelectorAll("#how .b"), INSP = document.getElementById("insp");
-function pick(k){
-  HOWB.forEach(g => g.classList.toggle("sel", g.dataset.k === k));
-  const s = D.how[k]; INSP.classList.remove("hint");
-  INSP.innerHTML = `<span class="t">${s.n === "In" || s.n === "Out" ? "" : s.n + " · "}${s.name}</span>${s.what}` +
-    `<div class="iorow"><span class="k">in</span><span>${s.in}</span><span class="k">out</span><span>${s.out}</span></div>`;
-}
-HOWB.forEach(g => { g.addEventListener("click", () => pick(g.dataset.k));
-  g.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); pick(g.dataset.k); } }); });
 renderNow(); render();
 </script>
 </body>

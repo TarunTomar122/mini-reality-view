@@ -47,7 +47,7 @@ RECEIVER = """#version 150
 
 
 class ShadowPass:
-    def __init__(self, engine, chase, scale, sun_direction):
+    def __init__(self, engine, chase, scale, sun_direction, *, native=False):
         from panda3d.core import (BitMask32, Camera, FrameBufferProperties, GraphicsOutput,
                                   OrthographicLens, PandaNode, RenderState, Shader, ShaderAttrib, Texture)
 
@@ -71,6 +71,7 @@ class ShadowPass:
         depth.setWrapU(Texture.WM_clamp)
         depth.setWrapV(Texture.WM_clamp)
         depth_buffer.addRenderTexture(depth, GraphicsOutput.RTMBindOrCopy, GraphicsOutput.RTPDepth)
+        self.depth = depth
         self.lens = OrthographicLens()
         self.lens.setFilmSize(SPAN, SPAN)
         self.lens.setNearFar(1, DEPTH_RANGE + 1)
@@ -81,6 +82,9 @@ class ShadowPass:
         self.light_view = self.world.attachNewNode(light)
         depth_buffer.makeDisplayRegion().setCamera(self.light_view)
 
+        self.receiver = None
+        if native:
+            return
         receiver_scene = self.world.attachNewNode("isolated receiver")
         receiver_mask = BitMask32.bit(22)
         receiver_scene.hide(PandaNode.getAllCameraMask() ^ receiver_mask)
@@ -123,7 +127,9 @@ class ShadowPass:
                      anchor.z - round(anchor.z / step) * step)
         self.light_view.setPos(self.light_view, shift)
         world_to_light = self.world.getMat(self.light_view) * self.lens.getProjectionMat()
-        self.receiver.setShaderInput("world_to_light", world_to_light)
+        if self.receiver is not None:
+            self.receiver.setShaderInput("world_to_light", world_to_light)
+        return world_to_light, sun
 
     def resolved_ratio(self):
         scale = self.scale

@@ -140,11 +140,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--scene")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     cv2.setNumThreads(2)
     m1 = args.root / "runs/path3_m1"
     manifest = json.loads((m1 / "stage1_manifest.json").read_text())
-    out = args.root / "runs/v2_phase2_prep"
+    if bool(args.scene) != bool(args.output):
+        parser.error("--scene and --output must be supplied together")
+    out = args.output or args.root / "runs/v2_phase2_prep"
     out.mkdir(parents=True, exist_ok=True)
 
     cfg = Config.fromfile(str(CONFIG))
@@ -191,14 +195,27 @@ def main():
         "manifest_sha256": hashlib.sha256((m1 / "stage1_manifest.json").read_bytes()).hexdigest(),
         "frames": {},
     }
-    for scene, tick in FRAMES:
-        tag = f"{scene}_t{tick:04d}"
-        row, = [record for record in manifest[scene] if record["tick"] == tick]
+    frames = FRAMES if args.scene is None else [
+        (args.scene, row["tick"]) for row in manifest[args.scene]]
+    inputs = {}
+    for scene in {scene for scene, _ in frames}:
         calib = json.loads((m1 / f"{scene}_calib.json").read_text())
         road_source = json.loads((args.root / TPV_ROAD / scene / "input.json").read_text())
         for key, value in (("rows", manifest[scene]), ("calibration", calib)):
             digest = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
             assert road_source[key] == digest, (scene, key)
+        rows = {row["tick"]: row for row in manifest[scene]}
+        assert len(rows) == len(manifest[scene])
+        inputs[scene] = rows, calib
+    if args.scene:
+        assert "RTX A6000" in notes["hardware"]["gpu"]
+        assert notes["checkpoint_sha256"] == "f143106dd60da13af9f1462aec0006ebd834fec6da9a2571b9a7a414e305a1dc"
+        assert notes["upstream_commit"] == "e03f097abef19e1ba3fed5f471a8d80fbfa0a064"
+        (out / "notes.json").unlink(missing_ok=True)
+    for scene, tick in frames:
+        tag = f"{scene}_t{tick:04d}"
+        rows, calib = inputs[scene]
+        row = rows[tick]
         start = perf_counter()
         record, paths, camera_to_ego, intrinsics = rig_record(args.root / "data/nuscenes_full", scene, row, calib)
         check_axes(record["lidar2ego"], camera_to_ego)
@@ -222,10 +239,14 @@ def main():
         assert vectors
         counts = Counter(vector["class"] for vector in vectors)
         visible = Counter(vector["class"] for vector in vectors if vector["score"] >= SCORE_THRESHOLD)
-        (out / f"{tag}_vectors.json").write_text(json.dumps(vectors) + "\n")
+        path = out / f"{tag}_vectors.json"
+        pending = path.with_suffix(".partial")
+        pending.write_text(json.dumps(vectors) + "\n")
+        pending.replace(path)
         road_path = TPV_ROAD / f"{scene}/t{tick:04d}.png"
-        save_overlays(out, tag, args.root / road_path,
-                      vectors, paths, camera_to_ego, intrinsics)
+        if args.scene is None:
+            save_overlays(out, tag, args.root / road_path,
+                          vectors, paths, camera_to_ego, intrinsics)
         notes["frames"][tag] = {
             "input_ms": input_ms, "forward_and_decode_ms": elapsed,
             "decoded_counts": {name: counts[name] for name in COLORS},
@@ -234,7 +255,8 @@ def main():
             "camera_files": dict(zip(CAMS, row["files"])),
             "camera_offsets_ms": dict(zip(CAMS, row["off_ms"])),
         }
-        print(tag, notes["frames"][tag], flush=True)
+        if args.scene is None or tick % 25 == 0:
+            print(tag, input_ms, elapsed, counts, flush=True)
     (out / "notes.json").write_text(json.dumps(notes, indent=2) + "\n")
 
 

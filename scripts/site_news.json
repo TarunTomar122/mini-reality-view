@@ -1,5 +1,15 @@
 [
  {
+  "when": "2 Dec, 06:35",
+  "text": "The 17-frame windowed video polish reached 0.534 for car placement across five held-out drives, up from 0.492 for the raw meshes and 0.460 for Model A. Road overlap fell from 0.768 to 0.741, short of the 0.82 goal. The clip shows the road extending around the red car and extra fragments under parked cars. Stray car detections exceeded the limit, and the fit ended at 2,000 updates.",
+  "img": "figs/path3_mesh_s2_2k_0098.png",
+  "video": "videos/path3_mesh_s2_2k_0098.mp4",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "2 Dec, 04:46",
   "text": "The six real cameras now drive a game view with 3D cars, pedestrians and bikes. The raw meshes scored 0.492 for car placement across five held-out drives, compared with 0.460 for Model A. They scored higher on 3 of the five drives. They found 30% of edge cars, compared with 39% for Model A. In the clip, the crosswalk and both pedestrians carry through from the real cameras, and the grass fills gaps in the camera-derived road paint.",
   "img": "figs/path3_mesh_0925.png",

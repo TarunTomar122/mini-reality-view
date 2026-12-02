@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "The camera-only 3D mesh test cleared the 0.42 car placement threshold with 0.492 across five held-out drives. Edge-car recall was 30%. Reviewing the result before any new video training.",
+ "text": "The mesh video polish finished at 2,000 updates. Car placement improved to 0.534 across five held-out drives. Road overlap and stray car detections missed their targets.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_mesh_0925.png"
+ "img": "figs/path3_mesh_s2_2k_0098.png"
 }

@@ -2698,3 +2698,8 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-02 05:45 UTC — Verified all 28,299 train and 975 validation RGB+matte pairs against their manifests. All 3,208 frozen train windows are cached and sealed. The full H200 and all eight A6000s are occupied. The dispatcher is live and will start the fit when an eligible GPU is free.
 
 - 2026-12-02 06:02 UTC — Fresh fit 3765466 launched on one 3g H200 slice with orchestrator approval. It verified all sealed inputs and started at update 0. Step-1 blocks/vace_blocks gradient norms 0.00103276/0.02226584 with nonzero updates in both families (300/166 matched modules). By step 20 peak reserved VRAM was 6.0703 GiB of 69.75. At step 60 the rate reached 0.941 s/update. Hard stop at update 2,000.
+
+## 2026-12-02 06:35 UTC — Hybrid mesh polish at 2,000 updates
+- Fit 3765466 completed at 06:20 UTC on a 3g H200 slice, with 0.583 s/update and 6.07 GiB peak reserved. Evaluation jobs 3765472, 3765474–3765476 and 3765483 scored the composited output with the unchanged signer. Merge 3765488 matched 199 placement ticks with seed 0 and a 32-row crop.
+- Macro F1 / edge recall / road IoU / ghosts / flips were 0.533859 / 0.347486 / 0.741397 / 1.245391 / 0.095371. The result beat Model A on 3/5 drives and raw mesh F1 by 0.041758. It missed the road and ghost gates. Visual inspection found warped road edges, traffic fragments, and visible changes across some 17-frame window boundaries. Fit stopped at 2,000.
+- Pulled summary, signed per-drive scores, 15 labelled stills and five fully decoded 10 fps panel MP4s under pulled/path3_mesh_s2/step-02000/. Updated the live page with the scene-0098 still and clip.

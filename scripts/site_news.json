@@ -1,5 +1,15 @@
 [
  {
+  "when": "2 Dec, 04:46",
+  "text": "The six real cameras now drive a game view with 3D cars, pedestrians and bikes. The raw meshes scored 0.492 for car placement across five held-out drives, compared with 0.460 for Model A. They scored higher on 3 of the five drives. They found 30% of edge cars, compared with 39% for Model A. In the clip, the crosswalk and both pedestrians carry through from the real cameras, and the grass fills gaps in the camera-derived road paint.",
+  "img": "figs/path3_mesh_0925.png",
+  "video": "videos/path3_mesh_0925.mp4",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "2 Dec, 04:08",
   "text": "At 4,000 steps, car placement improved from 0.186 to 0.272 across five unseen drives. Three drives improved, but the model found only 16% of cars near the frame edges, down from 20% at 2,000 steps. It missed both targets for continuing, 0.28 for car placement and 25% for edge recall, so training stopped. The clip shows a recognizable car on the left and truck on the right, with another car near the truck missing.",
   "img": "figs/path3_s2_4k_0560.png",
@@ -181,7 +191,7 @@
  },
  {
   "when": "29 Nov, 16:50",
-  "text": "On the same 200-frame drive and 50-update student, switching off attention history reduces late image breakup on both seeds. Image distance to the reference falls by 0.220 and 0.195 in frames 150\u2013169. Traffic placement still has errors.",
+  "text": "On the same 200-frame drive and 50-update student, switching off attention history reduces late image breakup on both seeds. Image distance to the reference falls by 0.220 and 0.195 in frames 150–169. Traffic placement still has errors.",
   "img": "figs/wan_s2_ema50_attention_history.jpg",
   "tags": [
    "video"
@@ -222,7 +232,7 @@
  },
  {
   "when": "29 Nov, 15:20",
-  "text": "On a second unseen drive, the warm-up student scored 0.086 and 0.000 for car placement over two seeds. Model A scored 0.822 and 0.810 on the same drive. The 4,000-update teacher at its usual 30 rendering steps also placed few cars on the first drive. We\u2019re checking the newer teacher with the same inputs.",
+  "text": "On a second unseen drive, the warm-up student scored 0.086 and 0.000 for car placement over two seeds. Model A scored 0.822 and 0.810 on the same drive. The 4,000-update teacher at its usual 30 rendering steps also placed few cars on the first drive. We’re checking the newer teacher with the same inputs.",
   "img": "figs/wan_s2_traffic_diagnostics.jpg",
   "tags": [
    "video"
@@ -239,7 +249,7 @@
  },
  {
   "when": "29 Nov, 14:30",
-  "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher\u2019s usual preview uses 30 steps.",
+  "text": "First whole-drive warm-up student comparison. Over 109 frames the student draws the ego car and road, but neither model matches a traffic car on the scored frames in either seed. Road overlap: student 0.653 and 0.641, teacher 0.057 and 0.044. Both use the four-step causal sampler. The teacher’s usual preview uses 30 steps.",
   "img": "figs/wan_s2_warm1000_tick50.png",
   "video": "videos/wan_s2_warm1000_scene0043.mp4",
   "tags": [

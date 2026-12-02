@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Path 3 training stopped at 4,000 steps. The five-drive car placement score reached 0.272 and edge-car recall fell to 16%. Model A still leads with a car placement score of 0.460 on the same drives.",
+ "text": "The camera-only 3D mesh test cleared the 0.42 car placement threshold with 0.492 across five held-out drives. Edge-car recall was 30%. Reviewing the result before any new video training.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_s2_4k_0560.png"
+ "img": "figs/path3_mesh_0925.png"
 }

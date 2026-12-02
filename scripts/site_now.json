@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Path 3 training is running: the video model learns to turn the clean camera-only 3D chase-view input into the smooth game view. First scores at 2,000 steps on 5 unseen drives; the best model to beat there scores 0.46.",
+ "text": "Path 3 training stopped at 4,000 steps. The five-drive car placement score reached 0.272 and edge-car recall fell to 16%. Model A still leads with a car placement score of 0.460 on the same drives.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/path3_m1_0098.jpg"
+ "img": "figs/path3_s2_4k_0560.png"
 }

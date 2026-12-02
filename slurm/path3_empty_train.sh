@@ -12,7 +12,7 @@ code="$run/code-v2"
 mesh="$PWD/runs/path3_mesh_s2/code"
 sealed="$PWD/runs/path3_s2/code-sealed"
 export PATH3_MESH_ROOT="$run" TMPDIR="$run/tmp"
-export PYTHONPATH="$code:$mesh/scripts:$sealed/scripts:$mesh:$sealed:$PWD:$PWD/scripts"
+export PYTHONPATH="$code:$run/code:$mesh/scripts:$sealed/scripts:$mesh:$sealed:$PWD:$PWD/scripts"
 export HF_HOME="$PWD/hf" HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 mkdir -p "$TMPDIR"

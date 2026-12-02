@@ -2771,6 +2771,6 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 
 ## 2026-12-02 17:28 UTC — V2 Phase 3 camera-only temporal BEVFormer evaluated
 
-- Teaching A6000 array 3767215 emitted 975 ticks per regime from causal six-camera RGB and fixed rig calibration in an inference directory without pose or CAN tables. Offline job 3767248 verified  resets and measured VO against nuScenes ego poses.
+- Teaching A6000 array 3767215 emitted 975 ticks per regime from causal six-camera RGB and fixed rig calibration in an inference directory without pose or CAN tables. Offline job 3767248 verified `prev_bev` resets and measured VO against nuScenes ego poses.
 - Signed jobs 3767220, 3767238 and 3767247 matched 199 placement ticks, seed 0 and the 32-row crop. Single frame / 0.1 s / 0.5 s car F1 was 0.66724 / 0.65347 / 0.65261, edge recall 0.54757 / 0.53520 / 0.53053, ghosts 0.57471 / 0.59565 / 0.61180, and flips 0.04852 / 0.06024 / 0.06367.
-- VO accepted 573/970 steps. Accepted 0.1 s translation/yaw RMSE was 0.172 m/0.111 degrees. Scene-0098 accepted 23/190 steps and ended 195.6 m from the GT-aligned position. Pulled  and five VO reports to .
+- VO accepted 573/970 steps. Accepted 0.1 s translation/yaw RMSE was 0.172 m/0.111 degrees. Scene-0098 accepted 23/190 steps and ended 195.6 m from the GT-aligned position. Pulled `summary.json` and five VO reports to `pulled/v2_phase3_bevformer/`.

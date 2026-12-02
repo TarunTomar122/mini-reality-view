@@ -1,10 +1,11 @@
 """Render uncropped ego-local TPV meshes from causal camera detections and road paint."""
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -24,17 +25,23 @@ ASSET = {"car": "car", "truck": "truck", "trailer": "truck", "construction_vehic
          "bus": "bus", "pedestrian": "pedestrian", "bicycle": "bike", "motorcycle": "bike",
          "traffic_cone": "cone", "barrier": "barrier"}
 VEHICLES = {"car", "truck", "bus"}
+VEHICLE_SIZES = ("s", "m", "l", "xl")
+SIZE_BOUNDARIES = (4.0, 5.2, 6.2)
+MAX_AGE = 6
+RENDER_AGE = 2
 
 
 def vehicle_size(length):
-    # ScenarioTrafficManager selects a fixed-size model when the track first spawns.
-    if length <= 4.0:
-        return "s"
-    if length <= 5.2:
-        return "m"
-    if length <= 6.2:
-        return "l"
-    return "xl"
+    return VEHICLE_SIZES[sum(length > boundary for boundary in SIZE_BOUNDARIES)]
+
+
+def angle_delta(angle, reference):
+    return (angle - reference + math.pi) % (2 * math.pi) - math.pi
+
+
+def adaptive_gain(residual, low, high, minimum, maximum):
+    weight = float(np.clip((residual - low) / (high - low), 0., 1.))
+    return minimum + (maximum - minimum) * weight ** 2 * (3 - 2 * weight)
 
 
 @dataclass
@@ -48,25 +55,74 @@ class Observation:
 
 @dataclass
 class Track:
+    id: int
     tick: int
     detection: Observation
     xy: np.ndarray
     yaw: float
     velocity: np.ndarray
     model: str
+    hits: int = 1
+    lengths: list[float] = field(default_factory=list)
+    pending_model: str | None = None
+    model_hits: int = 0
+    pending_yaw: float | None = None
 
     def predict(self, tick):
-        return self.xy + self.velocity * ((tick - self.tick) / 10)
+        # Keep the one-tick forecast at full speed, then damp each extra step in an occlusion.
+        horizon = (1 - .8 ** (tick - self.tick)) / (1 - .8)
+        return self.xy + self.velocity * (horizon / 10)
 
     def pose(self, xy=None):
         return [self.model, *(self.xy if xy is None else xy), self.yaw, *self.detection.size]
 
+    def update(self, tick, detection, forecast):
+        gap = tick - self.tick
+        relative_velocity = (detection.xy - self.detection.xy) * (10 / gap)
+        speed = np.linalg.norm(relative_velocity)
+        observation_velocity = relative_velocity * min(1., 45 / max(speed, 1e-6))
+        self.velocity = .5 * observation_velocity + .5 * self.velocity
+        residual = detection.xy - forecast
+        self.xy = forecast + adaptive_gain(np.linalg.norm(residual), .5, 1.8, .45, .85) * residual
 
-def smooth(ticks, *, hold_missing=True):
+        angle = angle_delta(detection.yaw, self.yaw)
+        if self.hits >= 2 and abs(angle) > math.radians(120):
+            if gap == 1 and self.pending_yaw is not None and abs(
+                    angle_delta(detection.yaw, self.pending_yaw)) <= math.radians(30):
+                self.yaw = detection.yaw
+                self.pending_yaw = None
+            else:
+                self.pending_yaw = detection.yaw
+        else:
+            self.yaw += adaptive_gain(abs(angle), math.radians(12), math.radians(30), .22, .75) * angle
+            self.pending_yaw = None
+
+        if self.lengths:
+            self.lengths.append(detection.size[1])
+            length = median(self.lengths)
+            index = VEHICLE_SIZES.index(self.model)
+            lower = sum(length > boundary - .45 for boundary in SIZE_BOUNDARIES)
+            upper = sum(length >= boundary + .45 for boundary in SIZE_BOUNDARIES)
+            candidate = VEHICLE_SIZES[min(lower, max(index, upper))]
+            if candidate == self.model:
+                self.pending_model, self.model_hits = None, 0
+            else:
+                consecutive = gap == 1 and candidate == self.pending_model
+                self.model_hits = self.model_hits + 1 if consecutive else 1
+                self.pending_model = candidate
+                if self.hits >= 2 and self.model_hits >= 3:
+                    self.model, self.pending_model, self.model_hits = candidate, None, 0
+
+        self.tick, self.detection = tick, detection
+        self.hits += 1
+
+
+def track_frames(ticks):
     """Associate in the moving ego frame, using observed relative motion after association."""
     tracks = []
+    next_id = 0
     for tick, detections in ticks:
-        tracks = [p for p in tracks if 0 < tick - p.tick <= 2]
+        tracks = [p for p in tracks if 0 < tick - p.tick <= MAX_AGE + 1]
         forecast = [p.predict(tick) for p in tracks]
         matches = {}
         if tracks and detections:
@@ -78,58 +134,64 @@ def smooth(ticks, *, hold_missing=True):
                 if eligible[i, j]:
                     matches[j] = i
         current = []
-        for j, d in enumerate(detections):
+        for j, detection in enumerate(detections):
             if j in matches:
                 i = matches[j]
-                last = tracks[i]
-                relative_velocity = (d.xy - last.detection.xy) * (10 / (tick - last.tick))
-                speed = np.linalg.norm(relative_velocity)
-                velocity = relative_velocity * min(1., 45 / max(speed, 1e-6))
-                xy = .85 * d.xy + .15 * forecast[i]
-                angle = (d.yaw - last.yaw + math.pi) % (2 * math.pi) - math.pi
-                yaw = d.yaw if abs(angle) > math.pi / 2 else last.yaw + .8 * angle
-                model = last.model
+                track = tracks[i]
+                track.update(tick, detection, forecast[i])
             else:
-                xy, yaw, velocity = d.xy, d.yaw, d.velocity
-                model = vehicle_size(d.size[1]) if d.asset in VEHICLES else d.asset
-            current.append(Track(tick, d, xy, yaw, velocity, model))
+                lengths = [detection.size[1]] if detection.asset in VEHICLES else []
+                model = vehicle_size(lengths[0]) if lengths else detection.asset
+                track = Track(next_id, tick, detection, detection.xy, detection.yaw, detection.velocity,
+                              model, lengths=lengths)
+                next_id += 1
+            current.append(track)
         used = set(matches.values())
-        held = [p for i, p in enumerate(tracks) if i not in used and tick == p.tick + 1]
-        rendered_holds = [p.pose(p.predict(tick)) for p in held] if hold_missing else []
-        yield tick, [p.pose() for p in current] + rendered_holds
-        tracks = current + held
+        missing = [p for i, p in enumerate(tracks) if i not in used and tick - p.tick <= MAX_AGE]
+        yield tick, current, missing
+        tracks = current + missing
 
 
-def prepare(scene, *, training=False):
+def smooth(ticks, *, hold_missing=True):
+    for tick, current, missing in track_frames(ticks):
+        holds = [p.pose(p.predict(tick)) for p in missing
+                 if hold_missing and p.hits >= 2 and tick - p.tick <= RENDER_AGE]
+        yield tick, [p.pose() for p in current] + holds
+
+
+def observation_stream(scene, *, training=False):
     from pyquaternion import Quaternion
     from mrv.carmap import box_corners_ego
     from path3_control import detections
-    from path3_metrics import write_json
 
     rows = read((TRAIN if training else SEALED) / "stage1_manifest.json")[scene]
     boxes = read((Path("runs/path3_train") if training else M1) / f"{scene}-boxes.json")
 
-    def observations():
-        for row in rows:
-            t = row["tick"]
-            frame = boxes[f"{scene}/t{t:04d}"]
-            assert frame["t_us"] == row["t_us"]
-            r, trans = frame["lidar2ego_r"], frame["lidar2ego_t"]
-            rotation = Quaternion(r).rotation_matrix
-            items = []
-            for box, _, label in detections(frame):
-                if label not in ASSET:
-                    raise ValueError(f"Unknown BEVFormer class {label}")
-                corners, yaw, _ = box_corners_ego(box, r, trans, conv=frame.get("yaw_conv", "mmdet3d"))
-                velocity = (rotation @ np.r_[box[7:9], 0])[:2]
-                speed = np.linalg.norm(velocity)
-                velocity *= min(1., 40 / max(speed, 1e-6))
-                items.append(Observation(ASSET[label], corners[:4, :2].mean(0), yaw, tuple(box[3:6]), velocity))
-            yield t, items
-
     ticks = [r["tick"] for r in rows]
     assert ticks == list(range(ticks[0], ticks[-1] + 1)) and ticks[0] in ((0, 1) if training else (0,))
-    write_json(RUN / "poses" / f"{scene}.json", dict(smooth(observations(), hold_missing=not training)))
+    for row in rows:
+        t = row["tick"]
+        frame = boxes[f"{scene}/t{t:04d}"]
+        assert frame["t_us"] == row["t_us"]
+        r, trans = frame["lidar2ego_r"], frame["lidar2ego_t"]
+        rotation = Quaternion(r).rotation_matrix
+        items = []
+        for box, _, label in detections(frame):
+            if label not in ASSET:
+                raise ValueError(f"Unknown BEVFormer class {label}")
+            corners, yaw, _ = box_corners_ego(box, r, trans, conv=frame.get("yaw_conv", "mmdet3d"))
+            velocity = (rotation @ np.r_[box[7:9], 0])[:2]
+            speed = np.linalg.norm(velocity)
+            velocity *= min(1., 40 / max(speed, 1e-6))
+            items.append(Observation(ASSET[label], corners[:4, :2].mean(0), yaw, tuple(box[3:6]), velocity))
+        yield t, items
+
+
+def prepare(scene, *, training=False):
+    from path3_metrics import write_json
+
+    observations = observation_stream(scene, training=training)
+    write_json(RUN / "poses" / f"{scene}.json", dict(smooth(observations, hold_missing=not training)))
 
 
 def read(path):
@@ -137,22 +199,33 @@ def read(path):
 
 
 def self_test():
-    def sample(x, yaw):
-        return Observation("car", np.array([x, 0]), yaw, (2, 4, 1.5), np.array([10., 0.]))
+    def sample(x, yaw=0., length=5.15):
+        return Observation("car", np.array([x, 0]), yaw, (2, length, 1.5), np.array([10., 0.]))
 
-    stream = [(0, [sample(31., 3.1)]), (1, [sample(32., -3.1)]), (2, []), (3, []), (4, [sample(35., 0.)])]
+    stream = [(0, [sample(31., 3.1)]), (1, [sample(32., -3.1)])]
+    stream += [(tick, []) for tick in range(2, 6)]
+    stream += [(6, [sample(37., -3.1, 6.4)])]
     result = dict(smooth(stream))
-    assert result[1][0][1] == 32
-    assert abs(result[1][0][3] - math.pi) < .05
-    assert result[2][0][1] == 33 and not result[3]
-    assert dict(smooth(stream[:3]))[2] == result[2]
+    for i, (tick, _) in enumerate(stream, 1):
+        assert dict(smooth(stream[:i]))[tick] == result[tick]
+    assert result[1][0][1] == 32 and abs(angle_delta(result[1][0][3], math.pi)) < .05
+    assert result[2][0][1] == 33 and result[3] and not result[4] and not result[5]
+    ids = [(tracks[0].id, tracks[0].model, tracks[0].hits) for _, tracks, _ in track_frames(stream) if tracks]
+    assert ids == [(0, "m", 1), (0, "m", 2), (0, "m", 3)]
     sealed = dict(smooth(stream, hold_missing=False))
     assert all(len(sealed[t]) == len(detections) for t, detections in stream)
+    assert not dict(smooth([(0, [sample(31.)]), (1, [])]))[1]
+
+    oscillating = [(t, [sample(30. + t, length=5.15 + .10 * (t % 2))]) for t in range(20)]
+    assert {poses[0][0] for _, poses in smooth(oscillating)} == {"m"}
+    sustained = [(t, [sample(30. + t, length=5.15 if t < 2 else 5.9)]) for t in range(8)]
+    assert [poses[0][0] for _, poses in smooth(sustained)] == ["m"] * 6 + ["l"] * 2
+
+    headings = (0., 0., math.pi, 0., math.pi, math.pi, math.pi)
+    turns = [(t, [sample(30. + t, yaw)]) for t, yaw in enumerate(headings)]
+    assert [poses[0][3] for _, poses in smooth(turns)] == [0.] * 5 + [math.pi] * 2
     assert [vehicle_size(length) for length in (4., 4.01, 5.2, 5.21, 6.2, 6.21)] == [
         "s", "m", "m", "l", "l", "xl"]
-    longer = sample(32., -3.1)
-    longer.size = (2, 4.1, 1.5)
-    assert dict(smooth([(0, [sample(31., 3.1)]), (1, [longer])]))[1][0][0] == "s"
 
 
 def ground_card(parent, name, extent, z):

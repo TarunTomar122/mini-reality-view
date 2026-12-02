@@ -36,7 +36,10 @@ def stability(scene):
         old, new = before[str(tick)], after[str(tick)]
         assert len(old) >= len(tracks) and len(new) >= len(tracks)
         for j, track in enumerate(tracks):
-            assert new[j] == track.pose()
+            pose = track.pose()
+            assert new[j][0] == pose[0] and new[j][4:] == pose[4:]
+            assert np.allclose(new[j][1:3], pose[1:3], atol=1e-9, rtol=0), (scene, tick, j, new[j], pose)
+            assert abs(angle_delta(new[j][3], pose[3])) <= 1e-9, (scene, tick, j, new[j], pose)
             assert old[j][4:] == new[j][4:]
             if track.detection.asset in VEHICLES:
                 histories.setdefault(track.id, []).append((tick, old[j], new[j]))
@@ -72,10 +75,8 @@ def stability(scene):
     return stats
 
 
-def evaluate(scene):
+def build_composite(scene, part, name):
     original = BEFORE / EVAL / "parts" / scene
-    part = OUT / "parts" / scene
-    name = f"{scene}_s0"
     old = torch.load(original / "rgb" / f"{name}.pt", map_location="cpu", weights_only=True)
     old_identity = eval_identity(BEFORE, STEP, scene)
     assert all(old[key] == value for key, value in old_identity.items())
@@ -109,8 +110,20 @@ def evaluate(scene):
                               {"rgb": frames[:, base.CROP:].permute(0, 3, 1, 2).contiguous()}, rgb)
     base.score(STEP, scene, run=RUN)
     base.panels_and_receipt(STEP, scene, run=RUN, labels=LABELS)
+
+
+def evaluate(scene):
+    part = OUT / "parts" / scene
+    name = f"{scene}_s0"
+    if (part / "receipt.json").is_file():
+        receipt = read(part / "receipt.json")
+        assert receipt["input_binding"] == eval_identity(RUN, STEP, scene)
+        base.signed_score(part / "score.json", scene, part / "rgb" / f"{name}.pt")
+    else:
+        build_composite(scene, part, name)
     write_json(part / "stability.json", stability(scene))
-    score_raw(part / "raw", scene, part / "raw/rgb" / f"{name}.pt")
+    if not (part / "raw/score.json").is_file():
+        score_raw(part / "raw", scene, part / "raw/rgb" / f"{name}.pt")
 
 
 def summarize_stability(rows):

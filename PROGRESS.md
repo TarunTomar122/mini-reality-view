@@ -2748,3 +2748,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-02 14:43 UTC — Sealed Path 3 comparison resumed
 - Preserved the frozen five-drive split and verified all 985 existing game keys. The approved causal rule uses ticks 1–200 on scene-0558 and 0–195 on the other four. Excludes tick 0 from all three scene-0558 comparison scores and records the original Model A score separately.
 - Submitted Teaching jobs 3766787–3766791. Kept the signed scorer, model weights, smoothing, and stride-12 / five-frame crossfade settings.
+
+## 2026-12-02 15:58 UTC — Sealed Path 3 comparison complete
+- All three systems matched 934 accepted ticks and 200 placement ticks across the five frozen drives. Macro car F1 was 0.3045 for Model A, 0.4983 for the smoothed raw mesh, and 0.5232 for the smoothed VACE composite. The two smoothed systems beat Model A on all five drives.
+- The scene-0558 Model A F1 was 0.3443 on the common grid and 0.3433 unmasked. Asset swaps went from 46 to 3, and one-frame yaw flips went from 24 to 0. Pulled and verified the summary, stability stats, 15 signed receipts, 15 stills and five decoded 10 fps videos under `pulled/path3_virgin5/`.

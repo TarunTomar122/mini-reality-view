@@ -2732,3 +2732,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-02 13:23 UTC — Sealed Path 3 confirmation blocked at split selection
 - Checked cluster replay filenames against the nuScenes devkit splits. All 600 scene replays in the required `data/scn_8k` are official train, with zero official val. The separate `data/scn_val` has 150 official val replays. The eligibility intersection is empty before any prior-use exclusions.
 - Stopped before writing a split, opening frames, or submitting jobs. Both local scorer hashes match the signed versions.
+
+## 2026-12-02 14:10 UTC — Sealed Path 3 confirmation blocked on official validation
+- Verified all 150 official validation replay files in `data/scn_val`. The 84 detector-calibration drives, 12 earlier car-map calibration drives, and 54 prior temporal decision/final drives are disjoint and cover all 150. The 144 VACE training drives contain no official validation drives.
+- Recorded the empty eligible set and exclusion evidence in `pulled/path3_virgin5/split.json`. Both scorer hashes match. Stopped before choosing a drive, opening frames, running models, or submitting jobs.

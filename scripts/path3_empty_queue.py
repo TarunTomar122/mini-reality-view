@@ -15,6 +15,7 @@ CODE = ROOT / "code-v2"
 PREFIX = "mrv-path3-empty-"
 FIT_GPUS = (FULL, WIDE_MIG, AMPERE)
 WORK_GPUS = (*FIT_GPUS, MIG)
+CACHE_GPUS = (*WORK_GPUS, TURING)
 LEDGER = ROOT / "v2-jobs.jsonl"
 
 
@@ -110,14 +111,14 @@ def attempt(shards, val, train):
         for name, batch in batches.items():
             members = set(batch.read_text().split())
             if pending.intersection(members):
-                submit("cache", name.removeprefix(PREFIX + "cache-"), (batch,))
+                submit("cache", name.removeprefix(PREFIX + "cache-"), (batch,), CACHE_GPUS)
                 pending.difference_update(members)
         while slots > 0 and (len(pending) >= 4 or (roads == train and pending)):
             suffix = f"{len(batches):03d}"
             batch = ROOT / "batches" / f"cache-{suffix}.txt"
             members = sorted(pending)[:6]
             batch.write_text("\n".join(members) + "\n")
-            if not submit("cache", suffix, (batch,)):
+            if not submit("cache", suffix, (batch,), CACHE_GPUS):
                 break
             batches[PREFIX + f"cache-{suffix}"] = batch
             pending.difference_update(members)

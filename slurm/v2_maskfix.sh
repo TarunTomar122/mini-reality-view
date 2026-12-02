@@ -1,7 +1,7 @@
 #!/bin/bash
 # Truck-mask experiment (scene-0560 ticks 39-46). Submit from ~/mini-reality-view:
 #   e=$(sbatch --parsable --gres=gpu:nvidia_geforce_rtx_2080_ti:1 slurm/v2_maskfix.sh evidence)
-#   r=$(sbatch --parsable --dependency=afterok:$e --array=0-15 slurm/v2_maskfix.sh render)
+#   r=$(sbatch --parsable --dependency=afterok:$e --gres=gpu:nvidia_geforce_rtx_2080_ti:1 --array=0-15%8 slurm/v2_maskfix.sh render)
 #   sbatch --dependency=afterok:$r slurm/v2_maskfix.sh sheets
 #SBATCH --partition=Teaching
 #SBATCH --job-name=mrv-v2-maskfix

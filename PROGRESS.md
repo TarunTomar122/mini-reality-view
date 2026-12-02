@@ -2728,3 +2728,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-02 12:50 UTC — Causal traffic smoothing over the saved 4k road video
 - Re-rendered five 2x meshes and mattes in Teaching array 3765970 and reused the saved unanchored crossfade frames. The unchanged signed scorer matched all 199 placement ticks, seed 0, 32-row crop. Composite car F1 / edge recall / road IoU / ghosts / flips went from 0.67820 / 0.52403 / 0.78077 / 0.52792 / 0.07604 to 0.67791 / 0.54262 / 0.80005 / 0.53083 / 0.06232. Car F1 cleared 0.67.
 - On paired vehicle observations, model swaps fell from 52 to 3 and one-frame heading flips from 16 to 0. Mean XY / yaw jitter fell from 0.473 m / 4.62 degrees to 0.318 m / 2.02 degrees. Pulled and decoded five four-panel 10 fps clips under `pulled/path3_empty_s2/step-04000-unanchored-smooth/`. No training or VACE reruns.
+
+## 2026-12-02 13:23 UTC — Sealed Path 3 confirmation blocked at split selection
+- Checked cluster replay filenames against the nuScenes devkit splits. All 600 scene replays in the required `data/scn_8k` are official train, with zero official val. The separate `data/scn_val` has 150 official val replays. The eligibility intersection is empty before any prior-use exclusions.
+- Stopped before writing a split, opening frames, or submitting jobs. Both local scorer hashes match the signed versions.

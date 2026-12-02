@@ -37,6 +37,10 @@ BG = [1.0, 1.0, 1.0]
 # when seen from behind the car. DrivingForward caps every splat at 1 cm, so size-based culling does not apply.
 CLEAN_BG = [0.0, 0.0, 0.0]
 LENS_CLEARANCE_M = 1.8
+# Above the road between the chase lens (x = -7.5) and our rear bumper: in the rain a car right behind us, seen by
+# CAM_BACK 4-6 m away, becomes a grey sheet filling the bottom of the chase view (scene-0468). A car that close would
+# sit where the chase camera is, so nothing there can be drawn sensibly.
+TAIL_CORRIDOR = dict(x=(-7.5, -2.6), y=2.0, z=0.25)
 FLYING_RELATIVE_SPREAD = 0.25
 FAINT_OPACITY = 0.05
 MANIFEST = ROOT / "data/temporal_manifest.json"
@@ -167,9 +171,11 @@ class SingleFrame:
         eye = torch.as_tensor(self.chase[4], dtype=xyz.dtype, device=xyz.device)
         lens = (xyz - eye).norm(dim=-1) < LENS_CLEARANCE_M
         faint = opacity.reshape(-1) < FAINT_OPACITY
-        keep = ~(ego | lens | faint)
+        c = TAIL_CORRIDOR
+        tail = (x > c["x"][0]) & (x < c["x"][1]) & (y.abs() < c["y"]) & (z > c["z"])
+        keep = ~(ego | lens | faint | tail)
         self.cull_stats = {name: int(mask.sum()) for name, mask in
-                           (("kept", keep), ("ego", ego), ("lens", lens), ("faint", faint))}
+                           (("kept", keep), ("ego", ego), ("lens", lens), ("faint", faint), ("tail", tail))}
         return tuple(field[keep] for field in fields)
 
     def target(self, k, extr, eye, wh):
@@ -351,7 +357,7 @@ def infer(a):
               "weights_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in (weights / "depth_net.pth", weights / "gs_net.pth")},
               "roundtrip": smoke, "chase": a.chase, "crop_top": crop_top, "drives": {},
-              "clean": dict(background=CLEAN_BG, lens_clearance_m=LENS_CLEARANCE_M,
+              "clean": dict(background=CLEAN_BG, lens_clearance_m=LENS_CLEARANCE_M, tail_corridor=TAIL_CORRIDOR,
                             flying_relative_spread=FLYING_RELATIVE_SPREAD, faint_opacity=FAINT_OPACITY,
                             ego_box=EGO_BOX) if a.clean else None}
     for scene in DRIVES:

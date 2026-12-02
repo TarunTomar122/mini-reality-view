@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Camera-only pipeline: 3D detector + game models + a video model that paints the empty game road around them. Now 0.68 car placement vs Model A's 0.46 on unseen drives, smooth and drift-free. Last gap: road match 0.78 vs 0.79.",
+ "text": "Camera-only view with steadier traffic over the saved road video. On five unseen drives, car placement is 0.678 and road overlap is 0.800.",
  "tags": [
   "video",
   "other"
  ],
- "img": "figs/empty4k_0098.jpg"
+ "img": "figs/path3_empty_s2_smooth_0098.png"
 }

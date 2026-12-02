@@ -1,5 +1,15 @@
 [
  {
+  "when": "2 Dec, 12:50",
+  "text": "Traffic keeps its model through brief gaps and moves more steadily. Across five unseen drives, model swaps fell from 52 to 3 and one-frame spins from 16 to zero. Car placement held at 0.678 and road overlap rose from 0.781 to 0.800.",
+  "img": "figs/path3_empty_s2_smooth_0098.png",
+  "video": "videos/path3_empty_s2_smooth_0098.mp4",
+  "tags": [
+   "video",
+   "other"
+  ]
+ },
+ {
   "when": "2 Dec, 12:23",
   "text": "Video model, fixed. Chaining 17-frame clips made the colours drift into neon by the end of each drive, so now the clips overlap and fade into each other instead. The sky stays clean the whole drive and the video model paints a proper game road, lanes and hills around our camera-only cars. On 5 drives no model has seen: car placement 0.68 (Model A 0.46), beats Model A on 4 of 5 drives, less than half the invented cars, much less flicker. Road match 0.78, still just short of Model A's 0.79.",
   "img": "figs/empty4k_0098.jpg",

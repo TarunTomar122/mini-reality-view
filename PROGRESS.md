@@ -2736,3 +2736,7 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 ## 2026-12-02 14:10 UTC — Sealed Path 3 confirmation blocked on official validation
 - Verified all 150 official validation replay files in `data/scn_val`. The 84 detector-calibration drives, 12 earlier car-map calibration drives, and 54 prior temporal decision/final drives are disjoint and cover all 150. The 144 VACE training drives contain no official validation drives.
 - Recorded the empty eligible set and exclusion evidence in `pulled/path3_virgin5/split.json`. Both scorer hashes match. Stopped before choosing a drive, opening frames, running models, or submitting jobs.
+
+## 2026-12-02 14:21 UTC — Reserved-final Path 3 confirmation frozen
+- The updated rule starts from 24 reserved final drives. Seven had prior use in the permitted audit sources, leaving 17. Froze five at sorted indices 0, 3, 6, 9 and 12 with zero overlap against both training lists and the detector, car-map, decision and Path 3 development panels.
+- Submitted Teaching jobs 3766738–3766743 for the frozen three-system comparison. The score uses seed 0, the signed scorer and a 32-row crop.

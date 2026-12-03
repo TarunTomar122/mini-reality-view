@@ -10,10 +10,14 @@ composited with a sprite of their own size only; a 512 sprite is never enlarged 
 
   python scripts/realook_composite.py sprite BEAUTY.png MATTE.png OUT.npz
   python scripts/realook_composite.py video SPRITE.npz PANELS_DIR OUT_DIR   (bottom-right panel of each 2x2 sheet MP4)
-  python scripts/realook_composite.py check SPRITE_832.npz SPRITE_512.npz   (same car, same place, after letterbox)
+  python scripts/realook_composite.py check SPRITE_832.npz SPRITE_512.npz [--stamp OUT.json --lens EGO.json ...]
+      (same car, same place, after letterbox; --stamp records the pass, with the Panda lens checks, only on success)
+  python scripts/realook_composite.py verify-stamp OUT.json   (the stamp still matches the sprites on disk)
   python scripts/realook_composite.py self-test
 """
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -27,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mrv.chase_wh import BASE_WH, letterbox  # noqa: E402
 
 HEADER = 22  # ffgs_chase.sheet() label rows
+MIN_IOU, MAX_SHIFT_PX, MAX_LENS_PX = .9, 1.0, .05  # sprite regression and Panda-lens-vs-splat limits
 
 
 def make_sprite(beauty, matte, out):
@@ -99,7 +104,7 @@ def video(sprite_path, panels, out):
         print(f"COMPOSITED {mp4.name} {W}x{H} frames={frames}")
 
 
-def check(big_path, base_path, min_iou=.9, max_shift_px=1.0):
+def check(big_path, base_path, min_iou=MIN_IOU, max_shift_px=MAX_SHIFT_PX):
     """The native sprite, mapped back through the letterbox, must cover the 512 sprite's car in the same place."""
     big, base = np.load(big_path)["alpha"], np.load(base_path)["alpha"]
     (bh, bw), (h, w) = big.shape, base.shape
@@ -113,6 +118,45 @@ def check(big_path, base_path, min_iou=.9, max_shift_px=1.0):
     if iou < min_iou or shift > max_shift_px:
         raise ValueError(f"Native sprite disagrees with the {w}x{h} sprite: iou {iou:.3f}, shift {shift:.2f} px")
     return iou, shift
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def stamp(big_path, base_path, out, lens_files):
+    """Pass stamp, written only after check() and every Panda-lens-vs-splat probe passed."""
+    iou, shift = check(big_path, base_path)
+    lens = {}
+    for path in lens_files:
+        record = json.loads(Path(path).read_text())
+        error = record["probe_max_error_px"]["panda_vs_splat"]
+        if error > MAX_LENS_PX:
+            raise ValueError(f"{path}: Panda lens and splat camera disagree by {error:.3f} px")
+        lens["x".join(map(str, record["wh"]))] = {"file": str(path), "sha256": sha256(path), "panda_vs_splat_px": error,
+                                                  "lens_height_above_road": record["lens_height_above_road"]}
+    if len(lens) < 2:
+        raise ValueError("Need the Panda lens records of both sizes")
+    record = {"passed": True, "big": {"file": str(big_path), "sha256": sha256(big_path)},
+              "base": {"file": str(base_path), "sha256": sha256(base_path)}, "iou": float(iou),
+              "centroid_shift_px": float(shift), "limits": {"min_iou": MIN_IOU, "max_shift_px": MAX_SHIFT_PX,
+                                                            "max_lens_px": MAX_LENS_PX}, "lens": lens}
+    staged = Path(out).with_suffix(".partial")
+    staged.write_text(json.dumps(record, indent=2) + "\n")
+    staged.replace(out)
+    print(f"SPRITE_STAMP {out}")
+
+
+def verify_stamp(path):
+    record = json.loads(Path(path).read_text())
+    ok = (record.get("passed") is True and record["iou"] >= MIN_IOU and record["centroid_shift_px"] <= MAX_SHIFT_PX
+          and all(sha256(record[k]["file"]) == record[k]["sha256"] for k in ("big", "base"))
+          and len(record["lens"]) >= 2
+          and all(v["panda_vs_splat_px"] <= MAX_LENS_PX and sha256(v["file"]) == v["sha256"]
+                  for v in record["lens"].values()))
+    if not ok:
+        raise ValueError(f"{path}: sprite stamp invalid or the sprites changed since the check")
+    print(f"SPRITE_STAMP_OK {path} iou={record['iou']:.4f} shift={record['centroid_shift_px']:.3f}")
 
 
 def self_test():
@@ -148,6 +192,28 @@ def self_test():
             paths[wh] = root / f"{tag}.npz"
         iou, shift = check(paths[(832, 480)], paths[BASE_WH])
         assert iou > .95 and shift < .75  # box resampling by 1.625 moves edges by under a pixel
+        lens = []
+        for wh in (BASE_WH, (832, 480)):
+            lens.append(root / f"ego_{wh[0]}.json")
+            lens[-1].write_text(json.dumps({"wh": list(wh), "lens_height_above_road": 2.4,
+                                            "probe_max_error_px": {"panda_vs_splat": 3.0 if wh != BASE_WH else .001}}))
+        try:  # no stamp when the Panda lens disagrees with the splat camera, even if the silhouettes agree
+            stamp(paths[(832, 480)], paths[BASE_WH], root / "stamp.json", lens)
+        except ValueError as error:
+            assert "Panda lens" in str(error) and not (root / "stamp.json").exists()
+        else:
+            raise AssertionError("lens disagreement stamped")
+        lens[1].write_text(json.dumps({"wh": [832, 480], "lens_height_above_road": 2.4,
+                                       "probe_max_error_px": {"panda_vs_splat": .002}}))
+        stamp(paths[(832, 480)], paths[BASE_WH], root / "stamp.json", lens)
+        verify_stamp(root / "stamp.json")
+        np.savez_compressed(paths[BASE_WH], **dict(np.load(paths[BASE_WH])) | {"alpha": np.zeros((288, 512))})
+        try:  # a sprite changed after the check invalidates the stamp
+            verify_stamp(root / "stamp.json")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("stale stamp accepted")
         try:  # a 512 sprite never goes onto an 832 frame
             paste(np.zeros((480, 832, 3), np.uint8), dict(np.load(paths[BASE_WH])))
         except ValueError:
@@ -171,6 +237,10 @@ if __name__ == "__main__":
     c = sub.add_parser("check")
     c.add_argument("big", type=Path)
     c.add_argument("base", type=Path)
+    c.add_argument("--stamp", type=Path, help="Write a pass stamp (needs --lens for both sizes)")
+    c.add_argument("--lens", type=Path, nargs="+", default=[], help="ego_WxH.json files from path3_mesh_control.py")
+    vs = sub.add_parser("verify-stamp")
+    vs.add_argument("stamp", type=Path)
     sub.add_parser("self-test")
     a = p.parse_args()
     if a.mode == "sprite":
@@ -178,6 +248,8 @@ if __name__ == "__main__":
     elif a.mode == "video":
         video(a.sprite, a.panels, a.out)
     elif a.mode == "check":
-        check(a.big, a.base)
+        stamp(a.big, a.base, a.stamp, a.lens) if a.stamp else check(a.big, a.base)
+    elif a.mode == "verify-stamp":
+        verify_stamp(a.stamp)
     else:
         self_test()

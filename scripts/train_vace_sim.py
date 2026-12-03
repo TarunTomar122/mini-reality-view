@@ -834,8 +834,17 @@ def run_on_device(args, device, rank):
         if args.aligned_sim:
             torch.cuda.reset_peak_memory_stats(device)
             render_aligned(args, model, vae, text, partitions["dev"])
-            print(f"RENDER_PEAK_GIB allocated={torch.cuda.max_memory_allocated(device) / 2**30:.2f} "
-                  f"reserved={torch.cuda.max_memory_reserved(device) / 2**30:.2f}", flush=True)
+            peak = {"allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30,
+                    "reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30,
+                    "total_gib": torch.cuda.get_device_properties(device).total_memory / 2**30,
+                    "device": torch.cuda.get_device_name(device), "render_wh": list(args.render_wh),
+                    "drives": os.environ.get("MRV_DRIVES"), "stopped": STOP}
+            print(f"RENDER_PEAK_GIB allocated={peak['allocated_gib']:.2f} reserved={peak['reserved_gib']:.2f} "
+                  f"of {peak['total_gib']:.1f} on {peak['device']}", flush=True)
+            if args.ffgs_control:  # evidence for releasing more 832 drives after a pilot (slurm/realook_832.sh)
+                staged = args.out / "peak_memory.json.partial"
+                staged.write_text(json.dumps(peak, indent=2) + "\n")
+                staged.replace(args.out / "peak_memory.json")
         elif projection is not None:
             nusc = load_nusc()
             for scene in (args.scene,) if args.scene != "both" else ("scene-0468", "scene-0043"):

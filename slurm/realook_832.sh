@@ -41,6 +41,9 @@ noise832=$run/noise_seed0_$wh.pt
 sprite_old=$run/composite/sprite.npz  # in use today (key camera, 0.537 m higher): reported against, never used here
 sprite512=$out/sprite_512x288.npz
 sprite832=$out/sprite_$wh.npz
+# Written only when the sprite regression and Panda lens checks pass; it holds the sprites' SHA-256, so re-rendered
+# sprites invalidate an older stamp.
+sprite_stamp=$out/sprite_check.json
 ckpt=$run/fit-warm3e5/checkpoint-03000.pt
 rev=ec4d2cb062b548996b179d493fdd05340de702a1
 manifest=slurm/realook_832.sha256
@@ -96,12 +99,23 @@ arm_args() {  # arm -> train_vace_sim.py arguments
     native832) echo "--ffgs-control $ffgs832 --render-wh $wh --control-mode native --noise-file $noise832" ;;
   esac
 }
-arm_verify() {  # arm scene -> vace_aligned.py --verify arguments
+arm_verify() {  # arm scene -> vace_aligned.py --verify arguments, including today's inputs (stale renders fail)
+  local common="--expect-checkpoint $ckpt --expect-revision $rev --seed 0 --expect-steps 24"
   case "$1" in
-    base512) echo "$out/eval-$1-$2 $2 512x288 native" ;;
-    upscaled832) echo "$out/eval-$1-$2 $2 $wh upscaled512" ;;
-    native832) echo "$out/eval-$1-$2 $2 $wh native" ;;
+    base512) echo "$out/eval-$1-$2 $2 512x288 native --expect-control $ffgs512 --expect-noise $noise512 $common" ;;
+    upscaled832) echo "$out/eval-$1-$2 $2 $wh upscaled512 --expect-control $ffgs512 --expect-noise $noise832 $common" ;;
+    native832) echo "$out/eval-$1-$2 $2 $wh native --expect-control $ffgs832 --expect-noise $noise832 $common" ;;
   esac
+}
+verify_peak() {  # the pilot's 832 renders finished on the GPU and recorded their peak memory
+  .venv/bin/python - "$@" <<'EOF'
+import json, sys
+for path in sys.argv[1:]:
+    peak = json.load(open(path))
+    assert not peak["stopped"] and peak["render_wh"] == [832, 480], path
+    assert 0 < peak["reserved_gib"] < peak["total_gib"], path
+    print(f"PILOT_PEAK {path} reserved={peak['reserved_gib']:.2f}/{peak['total_gib']:.1f} GiB on {peak['device']}")
+EOF
 }
 
 case "${1:-}" in
@@ -135,7 +149,8 @@ case "${1:-}" in
     .venv/bin/python -m mrv.chase_wh
     .venv/bin/python "$code/realook_composite.py" self-test
     # Regression: the native 832 sprite is the 512 sprite's car, same place, after the letterbox (IoU >= 0.90, <= 1 px).
-    .venv/bin/python "$code/realook_composite.py" check "$sprite832" "$sprite512"
+    .venv/bin/python "$code/realook_composite.py" check "$sprite832" "$sprite512" --stamp "$sprite_stamp" \
+      --lens "$out/sprite/ego_512x288.json" "$out/sprite/ego_$wh.json"
     # Report only: today's sprite came from the key camera 0.537 m higher, so it is expected to differ.
     .venv/bin/python "$code/realook_composite.py" check "$sprite512" "$sprite_old" || echo "OLD_SPRITE_DIFFERS (expected)"
     ;;
@@ -160,6 +175,7 @@ case "${1:-}" in
     done
     ;;
   compare)  # our car per size, then side-by-side MP4s and detail crops
+    .venv/bin/python "$code/realook_composite.py" verify-stamp "$sprite_stamp"
     for scene in "${scenes[@]}"; do
       for arm in "${arms[@]}"; do
         # shellcheck disable=SC2046
@@ -199,8 +215,9 @@ EOF
     pilot_only=0
     [[ "${2:-}" == --pilot-one-drive ]] && pilot_only=1
     [[ "$mode" == submit-rest && $pilot_only == 1 ]] && { echo "submit-rest has no --pilot-one-drive" >&2; exit 2; }
-    exec 9>"$run/.realook_832.submit.lock"
-    flock -n 9 || { echo "another realook_832 submission is running" >&2; exit 1; }
+    mkdir -p "$HOME/.cache"
+    exec 9>"$HOME/.cache/mrv-slurm-submit.lock"  # one lock for every checkout and launcher of this user
+    flock -n 9 || { echo "another Slurm submission holds $HOME/.cache/mrv-slurm-submit.lock" >&2; exit 1; }
     for path in "$ckpt" "$noise512" "$sprite_old"; do
       [[ -f "$path" ]] || { echo "missing $path" >&2; exit 1; }
     done
@@ -218,17 +235,15 @@ EOF
         # shellcheck disable=SC2046
         .venv/bin/python "$code/vace_aligned.py" --verify $(arm_verify "$arm" "$pilot")
       done
-      for path in "$sprite512" "$sprite832" "$noise832"; do
-        [[ -f "$path" ]] || { echo "missing $path (sprite / ffgs jobs)" >&2; exit 1; }
-      done
-      grep -h RENDER_PEAK_GIB logs/mrv-realook-832-eval-"${pilot#scene-}"-*.out || echo "no pilot peak-memory line found"
+      .venv/bin/python "$code/realook_composite.py" verify-stamp "$sprite_stamp"
+      verify_peak "$out/eval-upscaled832-$pilot/peak_memory.json" "$out/eval-native832-$pilot/peak_memory.json"
     elif (( pilot_only )); then
       need=3
     else
       need=$(( 3 + ${#rest[@]} + 1 ))
     fi
-    if (( queued + need > cap )); then
-      echo "$cap-job cap: $queued jobs queued for $USER, this needs $need" >&2; exit 1
+    if (( queued + need >= cap )); then  # stay strictly below the cap: one slot of headroom
+      echo "$cap-job cap: $queued jobs queued for $USER, this needs $need (must stay below $cap)" >&2; exit 1
     fi
     s() {  # sbatch options -> job id, running this script with ARGS. No retries: an ambiguous receipt must be
       # reconciled by hand, never resubmitted blindly (it could duplicate jobs past the cap).

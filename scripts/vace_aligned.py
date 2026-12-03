@@ -391,11 +391,27 @@ def self_test_controls():
     assert render_identity(SimpleNamespace(render_wh=big, control_mode="native")) == (big, "native832")
 
 
-def verify_output(out, scene, render_wh, control_mode, camera_only=True):
-    """A finished real render: identity, size, camera-only control, non-empty frames and a decodable panel video."""
+def expected_identity(control, checkpoint, noise, revision, render_wh, control_mode, scene, seed=0, sample_steps=24,
+                      blend_windows=True):
+    """The render_identity a render made now from these inputs would carry (no text guidance)."""
+    args = SimpleNamespace(
+        render_wh=render_wh, control_mode=control_mode, seed=seed, sample_steps=sample_steps, revision=revision,
+        checkpoint_sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        noise_sha256=hashlib.sha256(noise.read_bytes()).hexdigest() if noise else None,
+        blend_windows=blend_windows, text_id=None, stills_only=False)
+    return output_identity(args, control_source(control, scene)[1])
+
+
+def verify_output(out, scene, render_wh, control_mode, camera_only=True, expected=None):
+    """A finished real render: identity (and, given expected, every input matches today's), size, camera-only control,
+    non-empty frames and a panel video with exactly one frame per tick from the first to the last accepted tick."""
     path = out / "rgb" / f"{scene}_s0.pt"
     saved = torch.load(path, map_location="cpu", weights_only=True)
     identity = saved.get("render_identity") or {}
+    if expected is not None:
+        changed = sorted(key for key in set(identity) | set(expected) if identity.get(key) != expected.get(key))
+        if changed:
+            raise ValueError(f"{path}: made from other inputs than today's: {changed}")
     mode = control_mode_id(control_mode, render_wh)
     if (identity.get("render_wh"), identity.get("control_mode")) != (list(render_wh), mode):
         raise ValueError(f"{path}: render identity {identity.get('render_wh')} {identity.get('control_mode')} "
@@ -414,8 +430,10 @@ def verify_output(out, scene, render_wh, control_mode, camera_only=True):
     frames = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
                              "stream=nb_read_frames", "-of", "csv=p=0", str(video)],
                             capture_output=True, text=True, check=True).stdout.strip()
-    if not frames.isdigit() or int(frames) < 1:
-        raise ValueError(f"{video}: no decodable frames")
+    accepted = torch.nonzero(selected).flatten()
+    span = int(accepted[-1] - accepted[0]) + 1  # real_panels writes every tick from the first to the last accepted
+    if not frames.isdigit() or int(frames) != span:
+        raise ValueError(f"{video}: {frames} decoded frames, expected {span}")
     print(f"VERIFIED {path} {wh_tag(render_wh)} {mode} accepted={int(selected.sum())} video_frames={frames}", flush=True)
 
 
@@ -643,11 +661,25 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path)
     parser.add_argument("--verify", nargs=4, metavar=("OUT", "SCENE", "WxH", "MODE"),
                         help="Check a finished camera-only real render (MODE: native or upscaled512)")
+    expect = parser.add_argument_group("--verify: also require these inputs (all four, or none)")
+    expect.add_argument("--expect-control", type=Path, help="DrivingForward control export folder")
+    expect.add_argument("--expect-checkpoint", type=Path)
+    expect.add_argument("--expect-noise", type=Path)
+    expect.add_argument("--expect-revision")
+    expect.add_argument("--expect-steps", type=int, default=24)
     a = parser.parse_args()
     if a.self_test + bool(a.make_noise) + bool(a.verify) != 1 or (a.make_noise and not a.out):
         parser.error("choose --self-test, --verify, or --make-noise WxH with --out")
+    given = [a.expect_control, a.expect_checkpoint, a.expect_noise, a.expect_revision]
+    if any(given) and (not all(given) or not a.verify):
+        parser.error("--expect-* go together, with --verify")
     if a.verify:
-        verify_output(Path(a.verify[0]), a.verify[1], parse_wh(a.verify[2]), a.verify[3])
+        out, scene, size, mode = Path(a.verify[0]), a.verify[1], parse_wh(a.verify[2]), a.verify[3]
+        expected = None
+        if all(given):
+            expected = expected_identity(a.expect_control, a.expect_checkpoint, a.expect_noise, a.expect_revision, size,
+                                         mode, scene, seed=a.seed, sample_steps=a.expect_steps)
+        verify_output(out, scene, size, mode, expected=expected)
     elif a.self_test:
         torch.set_num_threads(1)
         self_test()

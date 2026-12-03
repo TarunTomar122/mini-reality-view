@@ -16,6 +16,7 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 import numpy as np
@@ -73,6 +74,57 @@ def chase_geometry(view, wh=CHASE_WH):
     return k, extr, eye
 
 
+NUSC_TABLES = ("scene", "sample", "sample_data", "calibrated_sensor", "sensor")
+
+
+class CameraTables:
+    """The nuScenes tables that camera-only geometry needs, loaded directly.
+
+    NuScenes(...) eagerly opens every table, including ego_pose.json (GT localisation); this never opens it. get()
+    serves only the loaded tables, sample_data records gain "channel" and samples gain "data" as in the devkit.
+    """
+
+    def __init__(self, dataroot, version="v1.0-trainval"):
+        folder = Path(dataroot) / version
+        self.index = {}
+        for name in NUSC_TABLES:
+            with open(folder / f"{name}.json") as handle:
+                self.index[name] = {record["token"]: record for record in json.load(handle)}
+        channel = {token: self.index["sensor"][cs["sensor_token"]]["channel"]
+                   for token, cs in self.index["calibrated_sensor"].items()}
+        for sd in self.index["sample_data"].values():
+            sd["channel"] = channel[sd["calibrated_sensor_token"]]
+            if sd["is_key_frame"]:
+                self.index["sample"][sd["sample_token"]].setdefault("data", {})[sd["channel"]] = sd["token"]
+        self.scene = list(self.index["scene"].values())
+        self.sample_data = list(self.index["sample_data"].values())
+
+    def get(self, table, token):
+        if table not in self.index:
+            raise KeyError(f"{table} is not loaded: camera-only geometry reads only {NUSC_TABLES}")
+        return self.index[table][token]
+
+
+def fake_nuscenes(root):
+    """A two-sample, six-camera nuScenes folder without ego_pose.json (self-test)."""
+    folder = root / "v1.0-trainval"
+    folder.mkdir(parents=True)
+    tables = {
+        "sensor": [{"token": f"sensor-{cam}", "channel": cam, "modality": "camera"} for cam in CAMS],
+        "calibrated_sensor": [{"token": f"cs-{cam}", "sensor_token": f"sensor-{cam}",
+                               "camera_intrinsic": [[1000 + i, 0, 800], [0, 1000 + i, 450], [0, 0, 1]],
+                               "rotation": [1, 0, 0, 0], "translation": [1.0 + i, 0.1 * i, 1.5]}
+                              for i, cam in enumerate(CAMS)],
+        "scene": [{"token": "scene-token", "name": "scene-test", "first_sample_token": "s0"}],
+        "sample": [{"token": "s0", "next": "s1", "prev": ""}, {"token": "s1", "next": "", "prev": "s0"}],
+        "sample_data": [{"token": f"sd-{cam}-{t}", "sample_token": f"s{t}", "filename": f"{cam}/{t}.jpg",
+                         "calibrated_sensor_token": f"cs-{cam}", "ego_pose_token": f"pose-{t}", "timestamp": t,
+                         "is_key_frame": True} for t in (0, 1) for cam in CAMS],
+    }
+    for name, rows in tables.items():
+        (folder / f"{name}.json").write_text(json.dumps(rows))
+
+
 def geometry_self_test():
     """512x288 keeps the legacy intrinsics bit for bit; 832x480 sees every point where the letterbox puts it."""
     from mrv.chase_wh import letterbox
@@ -97,31 +149,34 @@ def geometry_self_test():
         pass
     else:
         raise AssertionError("low chase accepted another size")
-    # Camera-only inputs: only calibrated_sensor is read, never ego_pose, and the rig digest ignores the timestamp.
-    class FakeNusc:
-        def __init__(self):
-            self.sample_data = [{"filename": f"{cam}/{t}.jpg", "channel": cam, "calibrated_sensor_token": cam,
-                                 "ego_pose_token": f"pose-{t}", "timestamp": t} for t in (0, 1) for cam in CAMS]
-
-        def get(self, table, token):
-            if table != "calibrated_sensor":
-                raise AssertionError(f"camera-only geometry read {table}")
-            i = CAMS.index(token)
-            return {"camera_intrinsic": [[1000 + i, 0, 800], [0, 1000 + i, 450], [0, 0, 1]],
-                    "rotation": [1, 0, 0, 0], "translation": [1.0 + i, 0.1 * i, 1.5]}
-
-    nusc = FakeNusc()
-    by_file = {sd["filename"]: sd for sd in nusc.sample_data}
-    rows = [{"files": [f"{cam}/{t}.jpg" for cam in CAMS]} for t in (0, 1)]
-    first, second = (tick_geometry(by_file, nusc, row) for row in rows)
-    assert rig_sha256(first) == rig_sha256(second) and first[1].shape == (6, 3, 3) and first[2].shape == (6, 4, 4)
-    assert np.allclose(first[2][2, :3, 3], [3.0, 0.2, 1.5]) and np.allclose(first[2][:, :3, :3], np.eye(3))
-    try:
-        tick_geometry(by_file, nusc, {"files": rows[0]["files"][::-1]})
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("camera order not checked")
+    # Camera-only inputs, through the real table loader on a fake nuScenes folder that has no ego_pose.json at all:
+    # the smoke path (sample token), the export path (manifest files) and the scene walk all work without it.
+    with TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        fake_nuscenes(root)
+        assert not (root / "v1.0-trainval" / "ego_pose.json").exists()
+        nusc = CameraTables(root)
+        by_file = {sd["filename"]: sd for sd in nusc.sample_data}
+        samples = scene_samples(nusc, "scene-test")
+        assert samples == ["s0", "s1"]
+        smoke = sample_geometry(nusc, samples[1])
+        rows = [{"files": [f"{cam}/{t}.jpg" for cam in CAMS]} for t in (0, 1)]
+        first, second = (tick_geometry(by_file, nusc, row) for row in rows)
+        assert rig_sha256(first) == rig_sha256(second) == rig_sha256(smoke) and smoke[0] == rows[1]["files"]
+        assert first[1].shape == (6, 3, 3) and first[2].shape == (6, 4, 4)
+        assert np.allclose(first[2][2, :3, 3], [3.0, 0.2, 1.5]) and np.allclose(first[2][:, :3, :3], np.eye(3))
+        try:
+            tick_geometry(by_file, nusc, {"files": rows[0]["files"][::-1]})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("camera order not checked")
+        for table in ("ego_pose", "lidarseg"):
+            try:
+                nusc.get(table, "x")
+            except KeyError:
+                continue
+            raise AssertionError(f"{table} reachable")
     print(f"FFGS_GEOMETRY_OK {GEOMETRY_MODE} 832x480 fx=fy={k832[0, 0]:.4f} cx,cy={tuple(k832[:2, 2])}", flush=True)
 
 
@@ -400,8 +455,6 @@ def scene_samples(nusc, name):
 
 @torch.inference_mode()
 def infer(a):
-    from nuscenes.nuscenes import NuScenes
-
     revision = subprocess.check_output(["git", "-C", str(a.repo), "rev-parse", "HEAD"], text=True).strip()
     if revision != PIN:
         raise ValueError(f"Expected DrivingForward {PIN}, found {revision}")
@@ -411,7 +464,7 @@ def infer(a):
     print(f"CHASE_WH {wh_tag(a.chase_wh)} K={model.intrinsics.round(4).tolist()}", flush=True)
     print(f"DEVICE {torch.cuda.get_device_name(0)} TORCH {torch.__version__}", flush=True)
     print("LOADING_NUSCENES", flush=True)
-    nusc = NuScenes("v1.0-trainval", str(a.dataroot), verbose=False)
+    nusc = CameraTables(a.dataroot)  # never opens ego_pose.json
 
     by_file = {sd["filename"]: sd for sd in nusc.sample_data}
 

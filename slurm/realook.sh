@@ -3,7 +3,7 @@
 #   pairs K N     real-photo pairs, shard K of N           (DrivingForward venv; --gres=gpu:nvidia_geforce_rtx_2080_ti:1)
 #   encode K N    Wan latents for the pairs, shard K of N  (.venv; A6000 or H200 slice)
 #   train NAME STEPS [LR] [warm|fresh]  fine-tune (warm: from checkpoint-03000) on the pairs, resumable
-#   eval NAME CKPT [DRIVES] [blend]  render dev drives from the cleaned splat control (blend: no window seams)
+#   eval NAME CKPT [DRIVES] [blend] [SEED]  render dev drives from the cleaned splat control (blend: no window seams)
 #SBATCH --partition=Teaching
 #SBATCH --job-name=mrv-realook
 #SBATCH --time=2-00:00:00
@@ -49,7 +49,7 @@ case "$1" in
     [[ -n "${4:-}" ]] && export MRV_DRIVES="$4"
     blend=(); [[ "${5:-}" == blend ]] && blend=(--blend-windows)
     exec .venv/bin/python -u scripts_realook/train_vace_sim.py render --aligned-sim runs/vace_aligned/sim --first 22 \
-      --seed 0 --revision "$rev" --checkpoint "$3" --out "$run/eval-$2" --ffgs-control "$run/ffgs-clean" \
+      --seed "${6:-0}" --revision "$rev" --checkpoint "$3" --out "$run/eval-$2" --ffgs-control "$run/ffgs-clean" \
       --noise-file "$run/noise_seed0_a6000.pt" "${blend[@]}"  # fixed noise: same look on every GPU type
     ;;
   *) exit 2 ;;

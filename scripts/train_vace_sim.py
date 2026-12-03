@@ -161,7 +161,7 @@ def sample_rgb_windows(model, vae, contexts, text, args):
 
     Windows start every 8 frames. In the Wan VAE, latent slots 3:5 of window k (frames 9-16) are the same frames as
     slots 1:3 of window k+1, so those slots start from the same noise and get the averaged velocity at every step;
-    they stay identical throughout. Each window's decoded frames are then cross-faded with triangular weights.
+    they stay identical throughout. The stitched latent is decoded once for the whole drive.
     """
     device = contexts[0].device
     shape = (1, 16) + tuple(contexts[0].shape[2:])
@@ -193,15 +193,13 @@ def sample_rgb_windows(model, vae, contexts, text, args):
                 velocities[k - 1][:, :, 3:5] = shared
                 velocities[k][:, :, 1:3] = shared
             latents = [s.step(v, t, z, return_dict=False)[0] for s, v, z in zip(schedulers, velocities, latents)]
-    total = 8 * (len(contexts) - 1) + FRAMES
-    acc = np.zeros((total, contexts[0].shape[3] * 8, contexts[0].shape[4] * 8, 3), np.float32)
-    weight = np.zeros(total, np.float32)
-    ramp = np.minimum(np.arange(1, FRAMES + 1), np.arange(FRAMES, 0, -1)).astype(np.float32)
-    for k, z in enumerate(latents):
-        rgb = wan_decode(vae, z)[0].permute(1, 2, 3, 0).add(1).mul(127.5).float().cpu().numpy()
-        acc[8 * k:8 * k + FRAMES] += rgb * ramp[:, None, None, None]
-        weight[8 * k:8 * k + FRAMES] += ramp
-    return (acc / weight[:, None, None, None]).round().clip(0, 255).astype(np.uint8)
+    # The shared slots are identical, so stitch one latent for the whole drive and decode it once (Neon): every frame
+    # gets continuous causal-VAE history, and no window's solo first slot or double decode reaches the pixels.
+    stitched = torch.cat([latents[0]] + [z[:, :, 3:5] for z in latents[1:]], dim=2)
+    rgb = wan_decode(vae, stitched)[0].permute(1, 2, 3, 0)
+    if rgb.shape[0] != 8 * (len(contexts) - 1) + FRAMES:
+        raise ValueError(f"Stitched decode gave {rgb.shape[0]} frames")
+    return (rgb.add(1).mul(127.5)).round().clamp(0, 255).byte().cpu().numpy()
 
 
 def render(model, vae, source, keys, context, text, real_rows, args):

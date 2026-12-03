@@ -1,7 +1,8 @@
 """End-to-end CPU test of the real-look render path (vace_aligned.render_real) for 512 / 832 arms.
 
 Probe VAE, fake controls and fake panels: checks render identity reuse and refusals, camera-only controls,
-the pilot peak record (kept on reuse; the submit-rest release gate refuses a missing or zero-frame one) and
+the pilot peak record (kept on reuse; the submit-rest release gate refuses a missing or zero-frame one), the
+submit cap (only mrv-* jobs count, at most 16 after submitting) and
 vace_aligned --verify (expected inputs, exact panel frame span). Needs ffmpeg.
   PYTHONPATH=scripts:. python scripts/test_realook_832.py
 """
@@ -124,4 +125,40 @@ assert gate_ok(peak_dir / "peak_memory.json")
 for label, path in (("missing", root / "absent.json"), ("zero frames", zero), ("no rendered_frames", legacy_peak)):
     assert not gate_ok(peak_dir / "peak_memory.json", path), label
     print(f"  release gate refused {label}")
+# submit cap: only this user's mrv-* jobs count (array tasks one each); other projects' jobs on the shared account
+# do not. Stub squeue / sbatch / flock and run the real launcher's --pilot-one-drive submit (needs 3 jobs).
+repo = Path(__file__).resolve().parent.parent
+launch = root / "launch"; (launch / "slurm").mkdir(parents=True); stub = root / "stub"; stub.mkdir()
+(launch / "slurm" / "realook_832.sha256").write_text((repo / "slurm" / "realook_832.sha256").read_text())
+for line in (repo / "slurm" / "realook_832.sha256").read_text().split("\n"):  # the deployed files, checked at submit
+    if line.strip():
+        deployed = line.split()[1]; source = deployed.replace("scripts_realook/", "scripts/", 1)
+        (launch / deployed).parent.mkdir(parents=True, exist_ok=True)
+        (launch / deployed).write_bytes((repo / source).read_bytes())
+(launch / ".venv").symlink_to(root / ".venv")
+for rel in ("runs/realook/fit-warm3e5/checkpoint-03000.pt", "runs/realook/noise_seed0_a6000.pt",
+            "runs/realook/composite/sprite.npz"):
+    (launch / rel).parent.mkdir(parents=True, exist_ok=True); (launch / rel).write_bytes(b"stub")
+for name, body in (("squeue", 'cat "$STUB_QUEUE"'), ("flock", "exit 0"),
+                   ("sbatch", 'echo "$*" >> "$STUB_SBATCH"; n=$(wc -l < "$STUB_SBATCH"); echo $((900 + n))')):
+    (stub / name).write_text(f"#!/bin/bash\n{body}\n"); (stub / name).chmod(0o755)
+def submit(queue):
+    (root / "queue.txt").write_text("".join(line + "\n" for line in queue))
+    (root / "sbatch.txt").write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+    env.update(PATH=f"{stub}:{os.environ['PATH']}", HOME=str(root / "home"), USER="tester",
+               SLURM_SUBMIT_DIR=str(launch), STUB_QUEUE=str(root / "queue.txt"), STUB_SBATCH=str(root / "sbatch.txt"))
+    done = subprocess.run(["bash", "slurm/realook_832.sh", "submit", "--pilot-one-drive"], cwd=launch, env=env,
+                          capture_output=True, text=True)
+    print("   ", (done.stdout + done.stderr).strip().splitlines()[-1][-100:])
+    sbatched = (root / "sbatch.txt").read_text().splitlines()
+    assert (done.returncode == 0) == (len(sbatched) == 3), (done.returncode, sbatched)
+    return done.returncode == 0
+others = [f"{700 + i} dd-sweep" for i in range(10)] + [f"800_{i} halo-train" for i in range(6)] + ["810 srm-eval"]
+mrv = lambda k: [f"600_{i} mrv-vace-preview" for i in range(k)]
+assert submit(others), "other projects' jobs counted against the MRV cap"
+assert submit(others + mrv(13)), "13 mrv + 3 = 16 refused"
+assert not submit(others + mrv(14)), "14 mrv + 3 = 17 submitted"
+assert not submit(mrv(2) + ["601 mrv-realook-832-ffgs"]), "duplicate real-look chain submitted"
+print("  submit cap counts only mrv-* jobs (13 + 3 allowed, 14 + 3 refused)")
 print("E2E2_OK")

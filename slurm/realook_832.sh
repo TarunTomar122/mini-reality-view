@@ -231,7 +231,9 @@ EOF
     if grep -q ' mrv-realook-832-' <<<"$jobs_now"; then
       echo "mrv-realook-832-* jobs are already queued" >&2; exit 1
     fi
-    queued=$(grep -c . <<<"$jobs_now" || true)  # every job of this user, all folders, arrays expanded
+    # The cap is on Mini Reality View jobs only (names mrv-*): this account is shared with other projects, whose
+    # jobs do not count. squeue -r lists every array task on its own line, so array tasks count one each.
+    queued=$(grep -cE '^[^ ]+ +mrv-' <<<"$jobs_now" || true)
     rest=("${scenes[@]:1}")
     if [[ "$mode" == submit-rest ]]; then
       need=$(( ${#rest[@]} + 1 ))
@@ -246,8 +248,8 @@ EOF
     else
       need=$(( 3 + ${#rest[@]} + 1 ))
     fi
-    if (( queued + need >= cap )); then  # stay strictly below the cap: one slot of headroom
-      echo "$cap-job cap: $queued jobs queued for $USER, this needs $need (must stay below $cap)" >&2; exit 1
+    if (( queued + need > cap )); then  # at most cap (16) mrv-* jobs once these are submitted
+      echo "$cap-job MRV cap: $queued mrv-* jobs queued for $USER, this needs $need (at most $cap)" >&2; exit 1
     fi
     s() {  # sbatch options -> job id, running this script with ARGS. No retries: an ambiguous receipt must be
       # reconciled by hand, never resubmitted blindly (it could duplicate jobs past the cap).

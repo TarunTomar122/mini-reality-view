@@ -25,7 +25,8 @@ scan() {
           *) continue ;;
         esac
       fi
-      job=$(sbatch --parsable --export=ALL,MRV_REPAINT=0,MRV_TEXT=,MRV_NEG=,MRV_CFG=,MRV_TEXT_REGION= --gres=gpu:nvidia_rtx_a6000:1 --cpus-per-task=2 --time=4:00:00 -J mrv-realook-eval \
+      # Slurm lets an inherited variable beat --export=NAME=, so set the environment on sbatch itself.
+      job=$(env -u MRV_TEXT -u MRV_NEG -u MRV_CFG -u MRV_TEXT_REGION -u MRV_CACHE MRV_REPAINT=0 sbatch --parsable --export=ALL --gres=gpu:nvidia_rtx_a6000:1 --cpus-per-task=2 --time=4:00:00 -J mrv-realook-eval \
             slurm/realook.sh eval "$name" "$ck" "$s") && echo "$job" >> "$mark" && echo "$(date -u +%H:%M) submitted $name $job"
     done
   done

@@ -305,6 +305,11 @@ def main():
     args = parser.parse_args()
     if args.text_region and not args.text_embeds:
         parser.error("--text-region needs --text-embeds")
+    if args.text_region and (not args.ffgs_control or os.environ.get("MRV_REPAINT") == "1"):
+        parser.error("--text-region needs keep-mode real renders (--ffgs-control, MRV_REPAINT unset): "
+                     "only they carry the splat coverage mask")
+    if args.text_embeds and args.mode == "render" and args.aligned_sim and not args.ffgs_control:
+        parser.error("text guidance is only wired for --ffgs-control real renders (aligned-sim reuse ignores it)")
     if (args.cfg > 1) != bool(args.neg_embeds) or (args.neg_embeds and not args.text_embeds):
         parser.error("--cfg > 1 needs both --text-embeds and --neg-embeds (and --neg-embeds needs --cfg > 1)")
     if args.mode == "self-test":

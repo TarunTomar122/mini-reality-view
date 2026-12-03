@@ -52,7 +52,7 @@ case "$1" in
     [[ -n "${MRV_TEXT:-}" ]] && text=(--text-embeds "$MRV_TEXT")
     [[ -n "${MRV_NEG:-}" ]] && text+=(--neg-embeds "$MRV_NEG")
     [[ -n "${MRV_CFG:-}" ]] && text+=(--cfg "$MRV_CFG")  # invalid combinations are refused by the parser
-    [[ "${MRV_TEXT_REGION:-}" == seen ]] && text+=(--text-region)
+    case "${MRV_TEXT_REGION:-}" in seen) text+=(--text-region) ;; ""|all) ;; *) echo "bad MRV_TEXT_REGION" >&2; exit 2 ;; esac
     echo "EVAL_ARM text=${MRV_TEXT:-zeros} neg=${MRV_NEG:-none} cfg=${MRV_CFG:-1} region=${MRV_TEXT_REGION:-all}"
     exec .venv/bin/python -u scripts_realook/train_vace_sim.py render --aligned-sim runs/vace_aligned/sim --first 22 \
       --seed "${6:-0}" --revision "$rev" --checkpoint "$3" --out "$run/eval-$2" --ffgs-control "$run/ffgs-clean" \

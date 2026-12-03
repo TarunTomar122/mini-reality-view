@@ -253,6 +253,13 @@ def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *,
     staged.replace(out / f"{scene}.mp4")
 
 
+def legacy_text_id(text_id):
+    """Records written before --text-region had no "region"; they were global ("all") guidance."""
+    if isinstance(text_id, dict) and "region" not in text_id:
+        return {**text_id, "region": "all"}
+    return text_id
+
+
 def render_real(args, vae, sample, atomic_save, stopped):
     manifest = manifest_rows()
     rgb_dir = args.out / "rgb"
@@ -273,7 +280,7 @@ def render_real(args, vae, sample, atomic_save, stopped):
             if (previous["checkpoint_sha256"] != args.checkpoint_sha256 or
                     previous.get("noise_sha256") != getattr(args, "noise_sha256", None) or
                     previous.get("blend_windows", False) != bool(getattr(args, "blend_windows", False)) or
-                    previous.get("text_id") != getattr(args, "text_id", None)):
+                    legacy_text_id(previous.get("text_id")) != getattr(args, "text_id", None)):
                 raise ValueError(f"{scene}: existing output belongs to another checkpoint")
             continue
         raw, rgb, coverage, delta = real_inputs(args.ffgs_control, scene)

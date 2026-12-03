@@ -86,7 +86,7 @@ case "${1:-}" in
     ;;
   h200mix)
     job_header
-    for p in bf16 bf16-heads; do run "$NEW" "new-h200-$p" --tf32 off --precision "$p"; done
+    for p in bf16 bf16-heads; do run "$NEW" "new-h200-$p" --tf32 off --precision "$p" "${SIZES[@]}"; done
     ;;
   compare)
     news=()

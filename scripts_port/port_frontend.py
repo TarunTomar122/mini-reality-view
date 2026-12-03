@@ -315,15 +315,17 @@ def side_by_side(ref, new, title, path):
 def compare_pair(ref_dir, new_dir, stills=None, label=None):
     out = {"ref": str(ref_dir), "new": str(new_dir), "sizes": {}}
     ref_run, new_run = (json.loads((directory / "run.json").read_text()) for directory in (ref_dir, new_dir))
-    if ref_run["sizes"].keys() != new_run["sizes"].keys():
-        raise ValueError("Render sizes differ: {} vs {}".format(ref_dir, new_dir))
+    ref_sizes, new_sizes = ref_run["sizes"].keys(), new_run["sizes"].keys()
+    if not new_sizes or not new_sizes <= ref_sizes:
+        raise ValueError("Candidate has no matching reference sizes: {} vs {}".format(ref_dir, new_dir))
+    out["complete_size_coverage"] = new_sizes == ref_sizes
     scenes = ref_run.get("scenes", list(DRIVES))
     if set(scenes) != set(new_run.get("scenes", DRIVES)):
         raise ValueError("Scenes differ: {} vs {}".format(ref_dir, new_dir))
     for key, run_info in (("ref_env", ref_run), ("new_env", new_run)):
         out[key] = {k: run_info["env"].get(k) for k in ("device", "torch", "torch_cuda", "cudnn")}
         out[key].update(precision=run_info.get("precision"), tf32=run_info.get("tf32"))
-    for size in sorted(ref_run["sizes"]):
+    for size in sorted(new_sizes):
         size_dir = ref_dir / size
         per_scene, pooled = {}, {}
         for scene in scenes:
@@ -373,6 +375,7 @@ def compare_pair(ref_dir, new_dir, stills=None, label=None):
                            "alpha_max_lt_0p01": overall["alpha_max_abs"] < GATE["alpha_max_abs"]}
         overall["gate"]["pass"] = all(overall["gate"].values())
         out["sizes"][size_dir.name] = {"overall": overall, "scenes": per_scene}
+    out["pass"] = out["complete_size_coverage"] and all(row["overall"]["gate"]["pass"] for row in out["sizes"].values())
     # Rasterizer only: the reference run's own Gaussians through the new run's rasterizer.
     raster = sorted((new_dir / "raster").glob("*.pt")) if (new_dir / "raster").is_dir() else []
     if raster and Path(new_run.get("fields_from", "")).resolve() == ref_dir.resolve():

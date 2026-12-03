@@ -1,7 +1,7 @@
 #!/bin/bash
 # Login-host watcher for the 832x480 car-redraw fine-tune (carft832): one eval job (arms baseline / b1 / c2 at 832 on
-# scene-0234 and scene-0043, then the side-by-side MP4s) per evaluated checkpoint as soon as it is saved. Evaluated
-# steps: 500 (early look), every 1000, and the final step (each eval is ~1 h on a 1g slice, so not every 500).
+# scene-0234 and scene-0043, then the side-by-side MP4s) per evaluated checkpoint as soon as it is saved: every 500
+# steps and the final step (an eval is ~1 h on a 1g slice; a 500-step stretch trains ~2.3 h at 16.6 s/update).
 #   Usage: nohup bash slurm/realook_carft832_watch.sh TRAIN_JOB_ID STEPS > runs/realook/carft832/watch.log 2>&1 &
 # Ground truth is the submit ledger runs/realook/carft832/jobs.tsv (slurm/realook_carft832.sh writes each id the moment
 # sbatch accepts it) plus squeue, never local marks: a restarted watcher sees every accepted eval and does not
@@ -18,10 +18,10 @@
 cd ~/mini-reality-view || exit 2
 train_job=${1:?training job id}
 steps=${2:?final step}
-every=1000
+every=500
 root=runs/realook/carft832
 fit=runs/realook/fit-carft832
-eval_step() { local n=$((10#$1)); (( n == 500 || n % every == 0 || n == steps )); }
+eval_step() { local n=$((10#$1)); (( n % every == 0 || n == steps )); }
 ledger=$root/jobs.tsv
 mkdir -p "$root"
 exec 8>"$root/watch.lock"
@@ -101,7 +101,7 @@ prep_failed() {  # prints "NAME ID STATE" of the first failed predecessor; retur
   [[ "$(squeue -j "$1" -h -o %r 2>/dev/null)" == *DependencyNeverSatisfied* ]] && { echo "dependency $1 DependencyNeverSatisfied"; return 0; }
   return 1
 }
-echo "$(date -u +%FT%TZ) watching train $train_job, evals at 500, every $every and $steps; ledger $ledger"
+echo "$(date -u +%FT%TZ) watching train $train_job, evals every $every and at $steps; ledger $ledger"
 while :; do
   now_train=$(current_train "$train_job")
   [[ "$now_train" != "$train_job" ]] && { echo "$(date -u +%FT%TZ) following continuation $now_train (was $train_job)"; train_job=$now_train; }

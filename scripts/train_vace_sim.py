@@ -155,6 +155,50 @@ def sample_rgb(model, vae, context, text, args):
     return (rgb.add(1).mul(127.5)).round().byte().cpu().numpy()
 
 
+@torch.no_grad()
+def sample_rgb_windows(model, vae, contexts, text, args):
+    """Denoise overlapping 17-frame windows together so their seams vanish.
+
+    Windows start every 8 frames. In the Wan VAE, latent slots 3:5 of window k (frames 9-16) are the same frames as
+    slots 1:3 of window k+1, so those slots start from the same noise and get the averaged velocity at every step;
+    they stay identical throughout. Each window's decoded frames are then cross-faded with triangular weights.
+    """
+    device = contexts[0].device
+    shape = (1, 16) + tuple(contexts[0].shape[2:])
+    noise = getattr(args, "noise", None)
+    if noise is None:
+        noise = torch.randn(shape, generator=torch.Generator().manual_seed(args.seed))
+    if tuple(noise.shape) != shape:
+        raise ValueError(f"noise shape {tuple(noise.shape)} != {shape}")
+    latents, schedulers = [], []
+    for k in range(len(contexts)):
+        z = noise.to(device).clone()
+        if k:
+            z[:, :, 1:3] = latents[k - 1][:, :, 3:5]
+        latents.append(z)
+        scheduler = UniPCMultistepScheduler.from_pretrained(
+            VACE, subfolder="scheduler", revision=args.revision, local_files_only=True)
+        scheduler.set_timesteps(args.sample_steps, device=device)
+        schedulers.append(scheduler)
+    with attention_context(args.sixview):
+        for t in schedulers[0].timesteps:
+            velocities = [predict(model, z, t[None], c, text) for z, c in zip(latents, contexts)]
+            for k in range(1, len(velocities)):
+                shared = (velocities[k - 1][:, :, 3:5] + velocities[k][:, :, 1:3]) / 2
+                velocities[k - 1][:, :, 3:5] = shared
+                velocities[k][:, :, 1:3] = shared
+            latents = [s.step(v, t, z, return_dict=False)[0] for s, v, z in zip(schedulers, velocities, latents)]
+    total = 8 * (len(contexts) - 1) + FRAMES
+    acc = np.zeros((total, contexts[0].shape[3] * 8, contexts[0].shape[4] * 8, 3), np.float32)
+    weight = np.zeros(total, np.float32)
+    ramp = np.minimum(np.arange(1, FRAMES + 1), np.arange(FRAMES, 0, -1)).astype(np.float32)
+    for k, z in enumerate(latents):
+        rgb = wan_decode(vae, z)[0].permute(1, 2, 3, 0).add(1).mul(127.5).float().cpu().numpy()
+        acc[8 * k:8 * k + FRAMES] += rgb * ramp[:, None, None, None]
+        weight[8 * k:8 * k + FRAMES] += ramp
+    return (acc / weight[:, None, None, None]).round().clip(0, 255).astype(np.uint8)
+
+
 def render(model, vae, source, keys, context, text, real_rows, args):
     rgb = sample_rgb(model, vae, context, text, args)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -229,6 +273,8 @@ def main():
     parser.add_argument("--swap-scene", help="Render matched and wrong-scene game cameras with the same noise")
     parser.add_argument("--sample_steps", type=int, default=24)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--blend-windows", action="store_true",
+                        help="Real renders: denoise overlapping windows together and cross-fade (no seams)")
     parser.add_argument("--noise-file", type=Path,
                         help="Render from this saved starting noise instead of a per-GPU seeded draw (same look on any GPU)")
     parser.add_argument("--seeds", type=int, nargs="+", help="Render multiple seeds with one GPU model load")
@@ -464,6 +510,8 @@ def render_aligned(args, model, vae, text, dev):
 
     def sample(context):
         return sample_rgb(model, vae, context, text, args)
+
+    args.sample_windows = lambda contexts: sample_rgb_windows(model, vae, contexts, text, args)
 
     if args.ffgs_control:
         render_real(args, vae, sample, atomic_save, lambda: STOP)

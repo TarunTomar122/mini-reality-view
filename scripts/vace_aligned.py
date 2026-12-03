@@ -271,7 +271,8 @@ def render_real(args, vae, sample, atomic_save, stopped):
         if path.exists() and scene in timing and (stills_only or video.exists()):
             previous = torch.load(path, map_location="cpu", weights_only=True)
             if (previous["checkpoint_sha256"] != args.checkpoint_sha256 or
-                    previous.get("noise_sha256") != getattr(args, "noise_sha256", None)):
+                    previous.get("noise_sha256") != getattr(args, "noise_sha256", None) or
+                    previous.get("blend_windows", False) != bool(getattr(args, "blend_windows", False))):
                 raise ValueError(f"{scene}: existing output belongs to another checkpoint")
             continue
         raw, rgb, coverage, delta = real_inputs(args.ffgs_control, scene)
@@ -282,7 +283,22 @@ def render_real(args, vae, sample, atomic_save, stopped):
         output = np.zeros_like(rgb)
         seconds = 0.0
         windows = 0
-        for start, assigned in window_assignment(len(ticks)).items():
+        blend = getattr(args, "blend_windows", False)
+        if blend:
+            # Overlapping windows every 8 frames, denoised together and cross-faded (no seams).
+            n = len(ticks)
+            count = 1 if n <= FRAMES else -(-(n - FRAMES) // 8) + 1
+            pad = 8 * (count - 1) + FRAMES - n
+            padded_rgb = np.concatenate([rgb, np.repeat(rgb[-1:], pad, 0)]) if pad > 0 else rgb
+            padded_cov = np.concatenate([coverage, np.repeat(coverage[-1:], pad, 0)]) if pad > 0 else coverage
+            contexts = [preview_context(args, vae, padded_rgb[8 * j:8 * j + FRAMES], padded_cov[8 * j:8 * j + FRAMES],
+                                        f"{scene}-{8 * j:04d}") for j in range(count)]
+            if stopped():
+                return
+            started = perf_counter()
+            output = args.sample_windows(contexts)[:n]
+            seconds, windows = perf_counter() - started, count
+        for start, assigned in ({} if blend else window_assignment(len(ticks))).items():
             if stopped():
                 return
             indices = [i for i in assigned if selected[i]]
@@ -305,7 +321,7 @@ def render_real(args, vae, sample, atomic_save, stopped):
             "rgb": torch.from_numpy(output[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
             "method": "vace-mixed-ffgs" if stills_only else "vace-aligned-ffgs",
             "checkpoint_sha256": args.checkpoint_sha256, "revision": args.revision,
-            "noise_sha256": getattr(args, "noise_sha256", None),
+            "noise_sha256": getattr(args, "noise_sha256", None), "blend_windows": bool(getattr(args, "blend_windows", False)),
             "sample_steps": args.sample_steps,
         }, path)
         timing[scene] = {

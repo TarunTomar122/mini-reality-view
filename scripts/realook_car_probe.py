@@ -75,6 +75,16 @@ PEDESTRIAN_LABELS = ("pedestrian",)
 # nominal nuScenes rig azimuths (deg, ego x forward, y left), CAMS order = manifest "files" / "off_ms" order
 CAM_AZIMUTH = (55.0, 0.0, -55.0, 110.0, 180.0, -110.0)
 MAX_RANGE_M = 60.0
+# Never redrawn: the splat render (ffgs_chase --clean) culls the corridor between the chase lens and our rear bumper,
+# because a real car there would sit where the chase camera is (it fills the bottom of the frame), and our own car,
+# which the composite replaces with the fixed ego sprite. A tracked box whose footprint overlaps the corridor, or whose
+# centre is inside our car, is dropped from the tracks, so from the mesh hint and the redraw mask too; its pixels stay
+# keep or hole, as in the baseline. Copies of the ffgs_chase / mrv.guide constants, checked against their source.
+TAIL_CORRIDOR = dict(x=(-7.5, -2.6), y=2.0, z=0.25)   # == scripts_realook/ffgs_chase.py TAIL_CORRIDOR
+EGO_BOX = dict(x=(-2.6, 3.9), y=1.2, z=2.0)           # == mrv/guide.py EGO_BOX
+CULL_RULE = {"tail_corridor": TAIL_CORRIDOR, "tail_test": "footprint overlaps (open sets), box top above z",
+             "ego_box": EGO_BOX, "ego_test": "footprint centre inside", "source": "ffgs_chase.TAIL_CORRIDOR, mrv.guide.EGO_BOX"}
+CULL_RULE = json.loads(json.dumps(CULL_RULE))  # JSON form (lists), so records written to and read from disk compare equal
 REV = "ec4d2cb062b548996b179d493fdd05340de702a1"   # VACE snapshot used by every realook eval (slurm/realook.sh)
 U3000 = Path("runs/realook/fit-warm3e5/checkpoint-03000.pt")
 NOISE = Path("runs/realook/noise_seed0_a6000.pt")
@@ -256,6 +266,66 @@ def frame_observations(frame, labels, threshold):
         observation.label, observation.score, observation.zb = label, float(score), float(corners[:4, 2].mean())
         items.append(observation)
     return items
+
+
+def source_constant(module, name):
+    """A literal module-level constant (or dict(k=literal, ...)) read from the module's source, without importing it
+    (ffgs_chase needs torch; the mesh stage's envs/sim has none)."""
+    import ast
+
+    for node in ast.parse(module_file(module).read_text()).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            value = node.value
+            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "dict" \
+                    and not value.args and all(k.arg for k in value.keywords):
+                return {k.arg: ast.literal_eval(k.value) for k in value.keywords}
+            return ast.literal_eval(value)
+    raise SystemExit(f"{name} not found in {module_file(module)}")
+
+
+def check_cull_constants():
+    """The corridor and ego box must equal the ones the splat render culls with (scripts_realook first on PYTHONPATH)."""
+    for module, name, mine in (("ffgs_chase", "TAIL_CORRIDOR", TAIL_CORRIDOR), ("mrv.guide", "EGO_BOX", EGO_BOX)):
+        theirs = source_constant(module, name)
+        if json.dumps(theirs, sort_keys=True) != json.dumps(mine, sort_keys=True):
+            raise SystemExit(f"{module}.{name} = {theirs} ({module_file(module)}) but the probe culls with {mine}")
+
+
+def footprint_overlaps(corners_xy, x_range, y_half):
+    """Separating-axis test: does a rotated footprint [4,2] share area with x_range[0] < x < x_range[1], |y| < y_half?"""
+    rect = np.array([(x_range[0], -y_half), (x_range[1], -y_half), (x_range[1], y_half), (x_range[0], y_half)])
+    axes = [np.array([1.0, 0.0]), np.array([0.0, 1.0])] + [corners_xy[1] - corners_xy[0], corners_xy[2] - corners_xy[1]]
+    for axis in axes:
+        p, q = corners_xy @ axis, rect @ axis
+        if p.max() <= q.min() + 1e-9 or q.max() <= p.min() + 1e-9:
+            return False
+    return True
+
+
+def cull_reason(pose):
+    """'tail' / 'ego' when a box must not be redrawn (CULL_RULE), else None. Both ground modes are covered in z."""
+    foot = box_corners(pose["x"], pose["y"], pose["yaw"], pose["w"], pose["l"], pose["h"])[:4, :2]
+    zb = pose.get("zb", 0.0)
+    top = max(0.0, zb) + pose["h"]
+    if top > TAIL_CORRIDOR["z"] and footprint_overlaps(foot, TAIL_CORRIDOR["x"], TAIL_CORRIDOR["y"]):
+        return "tail"
+    centre = foot.mean(0)
+    if (EGO_BOX["x"][0] < centre[0] < EGO_BOX["x"][1] and abs(centre[1]) < EGO_BOX["y"]
+            and min(0.0, zb) < EGO_BOX["z"]):
+        return "ego"
+    return None
+
+
+def split_culled(poses):
+    """poses -> (kept, dropped); dropped poses carry their reason."""
+    kept, dropped = [], []
+    for pose in poses:
+        reason = cull_reason(pose)
+        if reason is None:
+            kept.append(pose)
+        else:
+            dropped.append(dict(pose, culled=reason))
+    return kept, dropped
 
 
 def exposure_lag_s(off_ms, x, y):
@@ -579,7 +649,18 @@ def redraw_labels(a):
     return sorted(set(VEHICLE_LABELS) | (set(PEDESTRIAN_LABELS) if a.with_pedestrians else set()))
 
 
+def load_tracks(a, scene):
+    """A tracks file, refused unless it was built under the current cull rule (older files still hold the boxes in
+    the tail corridor and on our own car)."""
+    path = a.root / "tracks" / f"{scene}.json"
+    record = json.loads(path.read_text())
+    if record.get("cull_rule") != CULL_RULE:
+        raise SystemExit(f"{path} was not built under the current tail-corridor / ego cull rule: rerun tracks (prep)")
+    return record
+
+
 def stage_tracks(a):
+    check_cull_constants()
     labels = redraw_labels(a)
     manifest = json.loads((a.root / "stage1_manifest.json").read_text())
     for scene in a.scenes:
@@ -594,13 +675,21 @@ def stage_tracks(a):
             if frame["t_us"] != row["t_us"] or frame.get("tick", row["tick"]) != row["tick"]:
                 raise ValueError(f"{scene} t{row['tick']}: boxes are off the manifest timeline")
             stream.append((row["tick"], frame_observations(frame, labels, a.score), row["off_ms"]))
-        poses = track_stream(stream, latency=not a.no_latency_comp)
+        # Tracking sees every box (stable ids); the cull applies to the output, after latency compensation.
+        poses, culled = {}, {}
+        for tick, tick_poses in track_stream(stream, latency=not a.no_latency_comp).items():
+            poses[tick], dropped = split_culled(tick_poses)
+            if dropped:
+                culled[str(tick)] = dropped
         counts = [len(p) for p in poses.values()]
         atomic_json(a.root / "tracks" / f"{scene}.json", {
             "scene": scene, "labels": labels, "score": a.score, "latency_comp": not a.no_latency_comp,
             "source": "BEVFormer fixed_calib zero_canbus no_prev on causal six-camera rigs (camera-only)",
+            "cull_rule": CULL_RULE, "culled": culled,
             "boxes_provenance_sha256": sha256_file(bound), "ticks": {str(t): p for t, p in poses.items()}})
-        print(f"TRACKS {scene} ticks={len(poses)} boxes/tick median={np.median(counts):.0f} max={max(counts)}", flush=True)
+        reasons = [d["culled"] for dropped in culled.values() for d in dropped]
+        print(f"TRACKS {scene} ticks={len(poses)} boxes/tick median={np.median(counts):.0f} max={max(counts)} "
+              f"culled tail={reasons.count('tail')} ego={reasons.count('ego')} on {len(culled)} ticks", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------- stage: mesh (envs/sim)
@@ -646,7 +735,8 @@ def mesh_lens_error(expected, depth, got):
 
 def mesh_identity(a, scene, renderer=None):
     return {"tracks_sha256": sha256_file(a.root / "tracks" / f"{scene}.json"), "ground": a.ground,
-            "renderer_sha256": renderer or renderer_digest(), "chassis_z": MESH_CHASSIS_Z, "supersample": 2}
+            "renderer_sha256": renderer or renderer_digest(), "chassis_z": MESH_CHASSIS_Z, "supersample": 2,
+            "cull_rule": CULL_RULE}
 
 
 def read_identity(npz):
@@ -684,6 +774,7 @@ def stage_mesh(a):
     renderer = renderer_digest()
     todo = []
     for scene in a.scenes:
+        load_tracks(a, scene)  # refuses tracks built before the tail-corridor / ego cull
         identity = mesh_identity(a, scene, renderer)
         out_path = a.root / "mesh" / f"{scene}.npz"
         if out_path.exists() and not a.force:
@@ -741,7 +832,7 @@ def stage_mesh(a):
             raise SystemExit(f"Panda chase camera is {lens_error:.2f} px off the FF-GS chase projection")
         instances = {asset: [] for asset in models}  # shared by both drives: every tick hides all of them first
         for scene, identity, out_path in todo:
-            tracks = json.loads((a.root / "tracks" / f"{scene}.json").read_text())["ticks"]
+            tracks = load_tracks(a, scene)["ticks"]
             ticks = sorted(map(int, tracks))
             fg = np.zeros((len(ticks), H, W, 3), np.uint8)
             cov = np.zeros((len(ticks), H, W), np.uint8)
@@ -836,20 +927,21 @@ def outline(mask):
     return mask & ~binary_erosion(mask)
 
 
-def draw_boxes(image, poses, ground="zero"):
+def draw_boxes(image, poses, ground="zero", culled=()):
+    """Tracked boxes in their id colour; culled ones (tail corridor / our car, never redrawn) in dark grey."""
     draw = ImageDraw.Draw(image)
-    for pose in poses:
+    for pose in [*culled, *poses]:
         uv, depth = chase_project_np(pose_corners(pose, ground))
-        colour = PALETTE[pose["id"] % len(PALETTE)]
+        colour = (110, 110, 110) if "culled" in pose else PALETTE[pose["id"] % len(PALETTE)]
         for i, j in EDGES:
             if depth[i] > .5 and depth[j] > .5:
                 draw.line([tuple(uv[i]), tuple(uv[j])], fill=colour, width=1)
     return image
 
 
-def overlay_tiles(rgb, coverage, hints, i, poses, ground):
+def overlay_tiles(rgb, coverage, hints, i, poses, ground, culled=()):
     splat = np.where(coverage[i][..., None], rgb[i], 0).astype(np.uint8)
-    boxes = draw_boxes(Image.fromarray(splat), poses, ground)
+    boxes = draw_boxes(Image.fromarray(splat), poses, ground, culled)
     mesh = splat.copy()
     valid = hints["mesh_valid"][i]
     mesh[valid] = (.75 * hints["mesh_hint"][i][valid] + .25 * splat[valid]).astype(np.uint8)
@@ -889,6 +981,7 @@ def busiest(car, selected, count):
 
 
 def stage_hints(a):
+    check_cull_constants()
     rows = []
     report = a.root / "report"
     report.mkdir(parents=True, exist_ok=True)
@@ -896,11 +989,14 @@ def stage_hints(a):
         raw, ticks, selected, rgb, coverage = ffgs_inputs(a.ffgs, scene)
         control = control_digest(a.ffgs, scene, ticks, selected, rgb, coverage)
         tracks_path = a.root / "tracks" / f"{scene}.json"
-        track_file = json.loads(tracks_path.read_text())
+        track_file = load_tracks(a, scene)
         if track_file.get("labels") != redraw_labels(a):
             raise SystemExit(f"{tracks_path} tracks labels {track_file.get('labels')}, this run redraws "
                              f"{redraw_labels(a)}: rerun tracks (prep) with the same MRV_PROBE_ARGS")
-        tracks = track_file["ticks"]
+        tracks, culled = track_file["ticks"], track_file["culled"]
+        leaked = [(t, p["id"]) for t, poses in tracks.items() for p in poses if cull_reason(p)]
+        if leaked:
+            raise SystemExit(f"{tracks_path} holds tail-corridor / ego boxes {leaked[:5]}: rerun tracks")
         mesh_path = a.root / "mesh" / f"{scene}.npz"
         mesh, identity = None, None
         if mesh_path.exists():
@@ -926,7 +1022,9 @@ def stage_hints(a):
                    splat_hint=hints["splat_hint"] if a.splat_fill == "blur" else np.zeros(0, np.uint8))
         atomic_json(a.root / "hints" / f"{scene}.json", {
             "label": LABEL, "redraw_labels": redraw_labels(a), "stats": hints["stats"], "colours": hints["colours"],
-            "box_dilate_px": a.box_dilate_px,
+            "box_dilate_px": a.box_dilate_px, "cull_rule": CULL_RULE,
+            "culled_boxes": {"ticks": len(culled), "tail": sum(d["culled"] == "tail" for v in culled.values() for d in v),
+                             "ego": sum(d["culled"] == "ego" for v in culled.values() for d in v)},
             "ground": a.ground, "splat_fill": a.splat_fill, "control_sha256": control,
             "tracks_sha256": sha256_file(tracks_path), "mesh_identity": identity, "mesh_available": mesh is not None,
             "mesh_lens_error_px": float(mesh["lens_error_px"]) if mesh is not None else None,
@@ -934,12 +1032,14 @@ def stage_hints(a):
         print(f"HINTS {scene} {hints['stats']} compared={int(compare.sum())} excluded={excluded}", flush=True)
         tiles = []
         for i in busiest(hints["car"], compare, 4):
-            boxes, mesh_tile, _ = overlay_tiles(rgb, coverage, hints, i, tracks.get(str(ticks[i]), []), a.ground)
+            boxes, mesh_tile, _ = overlay_tiles(rgb, coverage, hints, i, tracks.get(str(ticks[i]), []), a.ground,
+                                                culled.get(str(ticks[i]), []))
             tiles += [label_tile(boxes, f"{scene} t{ticks[i]:04d} · FF-GS + camera-only BEVFormer boxes"),
                       label_tile(mesh_tile, "tinted 3D meshes (75%) + car_mask outline")]
         with_header(grid(tiles, 2), f"{scene} · box check · {LABEL}").save(report / f"box_check_{scene}.png")
         for i in busiest(hints["car"], compare, 3):
-            boxes, mesh_tile, zones = overlay_tiles(rgb, coverage, hints, i, tracks.get(str(ticks[i]), []), a.ground)
+            boxes, mesh_tile, zones = overlay_tiles(rgb, coverage, hints, i, tracks.get(str(ticks[i]), []), a.ground,
+                                                    culled.get(str(ticks[i]), []))
             rows += [label_tile(boxes, f"{scene} t{ticks[i]:04d} · projected 3D boxes"),
                      label_tile(mesh_tile, "tinted mesh hint over splat"),
                      label_tile(zones, "zones: keep / hole (blue) / car redraw (red)")]
@@ -983,8 +1083,11 @@ def scene_shas(a, scene, control):
     if record.get("redraw_labels") != redraw_labels(a):
         raise SystemExit(f"{scene}: hints redraw {record.get('redraw_labels')}, this run redraws {redraw_labels(a)}; "
                          "rerun prep, mesh and hints with the same MRV_PROBE_ARGS")
+    if record.get("cull_rule") != CULL_RULE:
+        raise SystemExit(f"{scene}: hints were built without the current tail-corridor / ego cull; rerun tracks (prep), "
+                         "mesh and hints")
     return {"hints": sha256_file(a.root / "hints" / f"{scene}.npz"), "control": control,
-            "labels": redraw_labels(a)}
+            "labels": redraw_labels(a), "cull_rule": CULL_RULE}
 
 
 def arm_identity(a, arm, shas):
@@ -993,7 +1096,8 @@ def arm_identity(a, arm, shas):
             "checkpoint_sha256": shas["checkpoint"] if lora == "u3000" else None, "noise_sha256": shas["noise"],
             "text_sha256": shas["base_text"] if lora == "base" else None, "blend_windows": True, "seed": a.seed,
             "sample_steps": a.sample_steps, "revision": a.revision, "control_sha256": shas["control"],
-            "redraw_labels": shas["labels"], "hints_sha256": shas["hints"], "render_sha256": shas["render"]}
+            "redraw_labels": shas["labels"], "cull_rule": shas["cull_rule"], "hints_sha256": shas["hints"],
+            "render_sha256": shas["render"]}
 
 
 def arm_path(a, arm, scene):
@@ -1295,7 +1399,7 @@ def stage_report(a):
         with np.load(a.root / "hints" / f"{scene}.npz") as hint_file:
             compare, car, ids, mesh_hint, mesh_valid, splat_valid = (
                 hint_file[k] for k in ("compare", "car", "ids", "mesh_hint", "mesh_valid", "splat_valid"))
-        tracks = json.loads((a.root / "tracks" / f"{scene}.json").read_text())["ticks"]
+        tracks = load_tracks(a, scene)["ticks"]
         identities = {arm: arm_identity(a, arm, scene_sha) for arm in a.arms}
         arms = {arm: verify_arm(arm_path(a, arm, scene), identities[arm], ticks, compare) for arm in a.arms}
         parity = (baseline_parity(a, scene, arms["baseline"], ticks, compare, scene_sha) if "baseline" in arms
@@ -1644,13 +1748,52 @@ def self_test():
             raise AssertionError("hints built for vehicles only must be refused by a cars+people run")
         except SystemExit:
             pass
+        try:
+            scene_shas(cars, "scene-0234", "c")
+            raise AssertionError("hints built before the tail-corridor / ego cull must be refused")
+        except SystemExit:
+            pass
+        atomic_json(people.root / "hints" / "scene-0234.json",
+                    {"control_sha256": "c", "redraw_labels": redraw_labels(cars), "cull_rule": CULL_RULE})
         found = scene_shas(cars, "scene-0234", "c")
         ident = arm_identity(cars, "b1_u3000_splat", dict(found, checkpoint="k", noise="n", render="r", base_text=None))
-        assert ident["redraw_labels"] == redraw_labels(cars)
+        assert ident["redraw_labels"] == redraw_labels(cars) and ident["cull_rule"] == CULL_RULE
+        # Tracks built before the cull are refused by mesh / hints / report.
+        (people.root / "tracks").mkdir()
+        atomic_json(people.root / "tracks" / "scene-0234.json", {"labels": redraw_labels(cars), "ticks": {}})
+        try:
+            load_tracks(cars, "scene-0234")
+            raise AssertionError("tracks without the cull rule must be refused")
+        except SystemExit:
+            pass
+        atomic_json(people.root / "tracks" / "scene-0234.json", {"cull_rule": CULL_RULE, "culled": {}, "ticks": {}})
+        assert load_tracks(cars, "scene-0234")["cull_rule"] == CULL_RULE
+
+    # Tail corridor and our own car: never redrawn, with the splat render's own constants.
+    check_cull_constants()
+    car_at = lambda x, y, yaw=0.0, w=1.9, l=4.5: dict(id=7, x=x, y=y, yaw=yaw, w=w, l=l, h=1.5, zb=0.0)
+    for pose, want in ((car_at(-5.0, 0.0), "tail"),                 # right behind us, between us and the lens
+                       (car_at(-9.0, 0.0), "tail"),                 # its front reaches past the lens into the corridor
+                       (car_at(-5.0, 2.8, w=2.0), "tail"),          # half a lane over: inner side at |y| = 1.8
+                       (car_at(-5.0, 3.5), None),                   # next lane, behind: inner side at |y| = 2.55
+                       (car_at(-13.0, 0.0), None),                  # behind the lens: front at -10.75
+                       (car_at(-5.0, 3.2, yaw=math.radians(40)), "tail"),  # turning in: a corner reaches |y| < 2
+                       (car_at(0.5, 0.0), "ego"),                   # a detection of our own car
+                       (car_at(6.0, 0.0), None),                    # lead car, rear 3.75 m: kept (centre is ahead)
+                       (car_at(-1.0, 3.0), None),                   # parked alongside us: kept
+                       (dict(car_at(-5.0, 0.0), h=.2), None)):      # a 20 cm object stays below the corridor
+        assert cull_reason(pose) == want, (pose, cull_reason(pose), want)
+    tail_ids, _ = instance_map([car_at(-5.0, 0.0)])
+    assert (tail_ids >= 0)[H // 2:, W // 3:2 * W // 3].mean() > .5, "a car in the tail corridor fills the bottom centre"
+    kept, dropped = split_culled([car_at(-5.0, 0.0), car_at(15.0, 0.0), car_at(0.5, 0.0)])
+    assert [p["x"] for p in kept] == [15.0] and [d["culled"] for d in dropped] == ["tail", "ego"]
+    kept_ids, _ = instance_map(kept)
+    assert not (kept_ids >= 0)[-60:, W // 3:2 * W // 3].any(), "the bottom centre must stay keep / hole"
     print("SELF_TEST_OK 3-zone encoder (inactive/reactive/mask channels, baseline equivalence), FF-GS/carmap/Panda "
           f"camera agreement (0.537 m chassis would shift a lead car {shift:.1f} px), box occlusion, causal tracker with "
           "latency compensation, tint + weak-support fallback, provenance digests, strict lens check, arm verification, "
-          "baseline parity, redraw labels (people by default), windows, crop picks", flush=True)
+          "baseline parity, redraw labels (people by default), tail-corridor / ego cull (constants = ffgs_chase / mrv.guide), "
+          "windows, crop picks", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------- cli

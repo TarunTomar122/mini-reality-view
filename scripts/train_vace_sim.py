@@ -138,13 +138,13 @@ def sample_rgb(model, vae, context, text, args):
     scheduler.set_timesteps(args.sample_steps, device=device)
     generator = torch.Generator(device=device).manual_seed(args.seed)
     shape = (1, 16, context.shape[2], context.shape[3], context.shape[4])
-    noise_file = os.environ.get("MRV_NOISE")
-    if noise_file:
+    noise = getattr(args, "noise", None)
+    if noise is not None:
         # A saved starting noise: CUDA draws for the same seed differ by GPU type (SM count), and the render look
-        # depends heavily on that draw. Loading one fixed tensor makes renders identical across GPUs (Astra, 3 Dec).
-        latent = torch.load(noise_file, map_location="cpu", weights_only=True).float().to(device)
-        if tuple(latent.shape) != shape:
-            raise ValueError(f"{noise_file}: noise shape {tuple(latent.shape)} != {shape}")
+        # depends heavily on that draw. One fixed tensor makes renders identical across GPUs (Astra, 3 Dec).
+        if tuple(noise.shape) != shape:
+            raise ValueError(f"{args.noise_file}: noise shape {tuple(noise.shape)} != {shape}")
+        latent = noise.to(device)
     else:
         latent = torch.randn(shape, device=device, generator=generator)
     with attention_context(args.sixview):
@@ -229,6 +229,8 @@ def main():
     parser.add_argument("--swap-scene", help="Render matched and wrong-scene game cameras with the same noise")
     parser.add_argument("--sample_steps", type=int, default=24)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--noise-file", type=Path,
+                        help="Render from this saved starting noise instead of a per-GPU seeded draw (same look on any GPU)")
     parser.add_argument("--seeds", type=int, nargs="+", help="Render multiple seeds with one GPU model load")
     args = parser.parse_args()
     if args.mode == "self-test":
@@ -579,6 +581,13 @@ def run_on_device(args, device, rank):
     checkpoint = None
     init = None
     args.checkpoint_sha256 = None
+    args.noise = args.noise_sha256 = None
+    if getattr(args, "noise_file", None):
+        payload = args.noise_file.read_bytes()
+        args.noise_sha256 = hashlib.sha256(payload).hexdigest()
+        args.noise = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True).float()
+        if not torch.isfinite(args.noise).all():
+            raise ValueError(f"{args.noise_file}: non-finite noise")
     if args.checkpoint:
         with io.BytesIO(args.checkpoint.read_bytes()) as payload:
             args.checkpoint_sha256 = hashlib.sha256(payload.getbuffer()).hexdigest()

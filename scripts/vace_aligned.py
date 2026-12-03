@@ -270,7 +270,8 @@ def render_real(args, vae, sample, atomic_save, stopped):
         video = args.out / "panels" / f"{scene}.mp4"
         if path.exists() and scene in timing and (stills_only or video.exists()):
             previous = torch.load(path, map_location="cpu", weights_only=True)
-            if previous["checkpoint_sha256"] != args.checkpoint_sha256:
+            if (previous["checkpoint_sha256"] != args.checkpoint_sha256 or
+                    previous.get("noise_sha256") != getattr(args, "noise_sha256", None)):
                 raise ValueError(f"{scene}: existing output belongs to another checkpoint")
             continue
         raw, rgb, coverage, delta = real_inputs(args.ffgs_control, scene)
@@ -304,6 +305,7 @@ def render_real(args, vae, sample, atomic_save, stopped):
             "rgb": torch.from_numpy(output[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
             "method": "vace-mixed-ffgs" if stills_only else "vace-aligned-ffgs",
             "checkpoint_sha256": args.checkpoint_sha256, "revision": args.revision,
+            "noise_sha256": getattr(args, "noise_sha256", None),
             "sample_steps": args.sample_steps,
         }, path)
         timing[scene] = {

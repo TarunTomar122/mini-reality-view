@@ -1,5 +1,13 @@
 [
  {
+  "when": "3 Dec, 11:55",
+  "text": "Started the first live-speed test: today's 24 drawing steps vs 4 steps vs a ready-made fast video model with our trained part, plus timing of every stage. The car-clarity test caught a problem before rendering: a real car driving right behind us was marked to be redrawn, covering the bottom of the picture. Fixing that first.",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 10:48",
   "text": "Both new tests are running on the cluster: the 832x480 resolution test (brick street first) and the car-clarity test, where the model is allowed to redraw only the cars and people and must keep the road and buildings. Side-by-side videos when they finish.",
   "tags": [

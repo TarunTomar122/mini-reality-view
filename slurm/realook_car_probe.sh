@@ -16,8 +16,10 @@
 #   bash slurm/realook_car_probe.sh submit      chain: prep (2080 Ti) -> mesh (2080 Ti) -> render (A6000, + report)
 #       Under an account-wide submission lock ($MRV_SUBMIT_LOCK, default ~/.cache/mrv-slurm-submit.lock; share it with
 #       other mrv-* launchers): refuses if squeue fails, if any mrv-realook-carprobe-* job is queued or running, or if
-#       fewer than 3 of the 16 job slots are free (all of $USER's jobs, every directory, arrays expanded). Each accepted
-#       job id is appended to runs/realook/car_probe/submitted_jobs.tsv at once; no blind retries.
+#       fewer than 3 of the 16 Mini Reality View slots are free (the cap counts only $USER's jobs named mrv-*, every
+#       directory, array tasks expanded; other projects on the shared account (dd-*, halo-*, srm-*, ...) do not count).
+#       Every job this launcher submits is named mrv-realook-carprobe-*. Each accepted job id is appended to
+#       runs/realook/car_probe/submitted_jobs.tsv at once; no blind retries.
 #   bash slurm/realook_car_probe.sh selftest    CPU self-test with the cluster .venv
 #   bash slurm/realook_car_probe.sh cancel      scancel only this user's mrv-realook-carprobe-* jobs
 # Stages (run inside the jobs; also resubmittable one by one with the same sbatch flags as `submit`):
@@ -103,10 +105,13 @@ case "${1:-}" in
       awk '$2 ~ /^mrv-realook-carprobe-/' <<< "$queue" >&2
       exit 3
     fi
-    used=$(grep -c . <<< "$queue" || true)
+    # Owner's cap: at most 16 Mini Reality View jobs (names mrv-*) after this submit. The account is shared with
+    # other projects, whose jobs do not count. -r above lists each array task on its own line.
+    used=$(awk '$2 ~ /^mrv-/ {n++} END {print n + 0}' <<< "$queue")
     need=3
     if (( used + need > 16 )); then
-      echo "16-job cap: $used jobs of $USER queued/running (arrays expanded), this chain needs $need" >&2; exit 3
+      echo "16-job MRV cap: $used mrv-* jobs of $USER queued/running (array tasks expanded), this chain needs $need" >&2
+      exit 3
     fi
     ledger="$root/submitted_jobs.tsv"
     if ! { mkdir -p "$root" && : >> "$ledger" && [[ -w "$ledger" ]]; }; then
@@ -116,6 +121,10 @@ case "${1:-}" in
     submit_job() {  # NAME SBATCH-FLAGS...: prints the id; records it the moment sbatch accepts; never retries
       local name=$1 id
       shift
+      if [[ "$name" != mrv-* ]]; then  # an unprefixed job would escape the MRV cap
+        echo "refusing to submit '$name': MRV job names must start with mrv-" >&2
+        return 4
+      fi
       if ! id=$(sbatch --parsable --export=ALL --partition=Teaching --exclude=damnii10,damnii11 -J "$name" "$@"); then
         echo "sbatch refused $name; ids already accepted for $chain are in $ledger (bash slurm/realook_car_probe.sh cancel)" >&2
         return 4

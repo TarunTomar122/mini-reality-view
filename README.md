@@ -23,7 +23,7 @@ game rendering. This is the main line of work from 2 Dec on.
 | Focus | Why | Status |
 |---|---|---|
 | **1. Steady video** | Frames changed too much. Most of the jumping came from the seams between the model's 17-frame clips. | Clips now rendered together, so the seam jump is gone (21 → 12 on the brick street). Some frames got softer; testing noise seeds. Next: longer clips (49–81 frames), steadier splat input. |
-| **2. Sharper frames** | Cars stay smudged: the model was only trained to fill holes with background, so even when allowed to redraw a car it erases it ([video](docs/videos/carprobe_scene-0234.mp4)). | **Training now:** the car lesson, ~350 clips where visible parked cars are marked 'redraw, match the real photo' ([sample](docs/figs/carft2_weights_sample.jpg)), mixed with normal clips; test videos every 500 steps. 832×480 comparison rendering. |
+| **2. Sharper frames** | Cars stay smudged at 512x288, and the model was only trained to fill holes with background. | **832x480 works** ([video](docs/videos/n832_scene-0234.mp4)): same model, parked cars become clean sedans instead of smears; faint dotted road texture to fix. **Training now:** the car lesson (visible parked cars marked 'redraw, match the real photo'), test videos every 500 steps. |
 | **3. Live (10 fps)** | Today it is offline at ~0.8 fps, and it needs future frames. | Plan: [PLAN-realook-live.md](council/PLAN-realook-live.md). Step 1 running: 24 vs 4 drawing steps vs a fast ready-made model (CausVid) with our trained part. 3D-picture timing done: 0.63 s/frame, of which 62% is reading camera files (gone when live); the network part is ~0.2 s vs a 0.04 s target. |
 
 ![Seams fixed: separate clips vs joined](docs/figs/realook_blend_stills.png)

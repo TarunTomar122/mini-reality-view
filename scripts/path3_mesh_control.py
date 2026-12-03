@@ -302,12 +302,12 @@ def load_models(engine, chassis):
     return models, vehicle(DefaultVehicle, ego=True)
 
 
-def matte_pass(engine, camera, ego, ego_mask, scale):
+def matte_pass(engine, camera, ego, ego_mask, scale, wh=(W, H)):
     """Replay the beauty pass's visibility with a binary foreground color at each sample."""
     from metadrive.constants import Semantics
     from panda3d.core import Camera, ColorWriteAttrib, CullBinAttrib, RenderState, Shader, ShaderAttrib, Texture
 
-    width, height = W * scale, H * scale
+    width, height = wh[0] * scale, wh[1] * scale
     tex = Texture("foreground coverage")
     buffer = engine.win.makeTextureBuffer("foreground coverage", width, height, tex, to_ram=True)
     buffer.setClearColor((0, 0, 0, 1))
@@ -346,9 +346,10 @@ def matte_pass(engine, camera, ego, ego_mask, scale):
     return tex, tag
 
 
-def resolve_foreground(rgb, coverage, scale):
-    pixels = rgb.reshape(H, scale, W, scale, 3).astype(np.uint16)
-    visible = coverage.reshape(H, scale, W, scale)
+def resolve_foreground(rgb, coverage, scale, wh=(W, H)):
+    width, height = wh
+    pixels = rgb.reshape(height, scale, width, scale, 3).astype(np.uint16)
+    visible = coverage.reshape(height, scale, width, scale)
     samples = scale ** 2
     counts = visible.sum(axis=(1, 3), dtype=np.uint16)
     totals = pixels.sum(axis=(1, 3), dtype=np.uint16)
@@ -359,7 +360,7 @@ def resolve_foreground(rgb, coverage, scale):
     edge = ((foreground + divisor // 2) // divisor).astype(np.uint8)
     edge[(counts == 0) | (counts == samples)] = 0
     editable = 255 - ((255 * counts + samples // 2) // samples).astype(np.uint8)
-    assert np.any(editable[-1, W // 2 - 10:W // 2 + 10] == 0), "Ego must reach bottom edge"
+    assert np.any(editable[-1, width // 2 - 10:width // 2 + 10] == 0), "Ego must reach bottom edge"
     return raw, np.dstack((edge, editable))
 
 
@@ -509,16 +510,98 @@ def render(scene, preview_tick, *, hybrid=False, training=False, road_input=None
         close_engine()
 
 
+def render_ego(out, wh, scale=2):
+    """Beauty + foreground matte of our car alone in the TPV chase camera at wh, for realook_composite.py sprites.
+
+    Same rig as render(): chassis at CHASSIS_HEIGHT, camera at CHASE_POSITION / CHASE_HPR, 60 deg horizontal field of
+    view with square pixels (vertical from H / W), i.e. mrv/chase_wh.py k_full(wh). 2x2 supersampled like --hybrid.
+    """
+    from metadrive.component.sensors.rgb_camera import RGBCamera
+    from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
+    from metadrive.envs.scenario_env import ScenarioEnv
+    from panda3d.core import BitMask32, Camera, loadPrcFileData
+    from PIL import Image
+
+    loadPrcFileData("", "load-display p3headlessgl")
+    width, height = wh
+    out.mkdir(parents=True, exist_ok=True)
+    env = ScenarioEnv(dict(use_render=False, image_observation=True, norm_pixel=False,
+                           sensors={"rgb": (RGBCamera, width * scale, height * scale)},
+                           vehicle_config=dict(image_source="rgb"), use_mesh_terrain=False, log_level=50))
+    initialize_engine(env.config)
+    engine = get_engine()
+    try:
+        camera = engine.get_sensor("rgb")
+        vfov = 2 * math.degrees(math.atan(math.tan(math.radians(30)) * height / width))
+        camera.lens.setFov(60, vfov)
+        camera.lens.setNear(.2)
+        chassis = engine.render.attachNewNode("level ego chassis")
+        chassis.setZ(CHASSIS_HEIGHT)
+        camera.track(chassis, CHASE_POSITION, CHASE_HPR)
+        terrain = engine.terrain
+        axis = np.arange(terrain._heightmap_size) - terrain._heightmap_size // 2
+        flat = np.hypot(axis[:, None], axis[None, :]) <= 100
+        terrain.get_drivable_region = lambda _: flat[..., None]
+        terrain.get_terrain_semantics = lambda _: bytes(terrain.semantic_tex.getExpectedRamImageSize())
+        terrain.reset((0, 0))
+        terrain.origin.setZ(terrain.origin.getZ() - .025)
+        models, ego = load_models(engine, chassis)
+        for model in models.values():
+            model.detachNode()
+        ego_mask = BitMask32.bit(20)
+        for node in engine.render.getChildren():
+            if node != chassis:
+                node.hide(ego_mask)
+        ego.hide(camera.cam.node().getCameraMask())
+        ego_camera = Camera("ego foreground")
+        ego_camera.setLens(camera.lens)
+        ego_camera.setScene(engine.render)
+        ego_camera.setCameraMask(ego_mask)
+        scene_region = camera.cam.node().getDisplayRegion(0)
+        ego_region = scene_region.getWindow().makeDisplayRegion()
+        ego_region.setSort(scene_region.getSort() + 1)
+        ego_region.setClearDepthActive(True)
+        ego_region.setClearDepth(1)
+        ego_region.setCamera(camera.cam.attachNewNode(ego_camera))
+        ego_region.setActive(True)
+        matte, _ = matte_pass(engine, camera, ego, ego_mask, scale, wh)
+        engine.graphicsEngine.renderFrame()
+        image = camera.perceive(to_float=False, new_parent_node=chassis, position=CHASE_POSITION, hpr=CHASE_HPR)
+        rgb = np.ascontiguousarray(image[..., ::-1])
+        assert rgb.shape == (height * scale, width * scale, 3), rgb.shape
+        samples = np.frombuffer(matte.getRamImageAs("R"), dtype=np.uint8).reshape(height * scale, width * scale)[::-1]
+        raw, coverage = resolve_foreground(rgb, samples > 127, scale, wh)
+        stem = f"ego_{width}x{height}"
+        for name, frame in ((f"{stem}.png", raw), (f"{stem}.matte.png", coverage)):
+            pending = out / f"{name}.partial"
+            Image.fromarray(frame).save(pending, format="PNG")
+            pending.replace(out / name)
+        focal = width / 2 / math.tan(math.radians(30))
+        (out / f"{stem}.json").write_text(json.dumps({
+            "wh": [width, height], "hfov_deg": 60.0, "vfov_deg": vfov, "supersample": scale,
+            "K": [[focal, 0, width / 2], [0, focal, height / 2], [0, 0, 1]],
+            "chase_position": CHASE_POSITION, "chase_hpr": CHASE_HPR, "chassis_height": CHASSIS_HEIGHT}, indent=2))
+        print(f"EGO_SPRITE_SOURCE {out / stem} foreground_px={int((coverage[..., 3] < 128).sum())}", flush=True)
+    finally:
+        close_engine()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["prepare", "render", "self-test"])
+    parser.add_argument("mode", choices=["prepare", "render", "self-test", "ego-sprite"])
     parser.add_argument("scene", nargs="?")
     parser.add_argument("--tick", type=int)
     parser.add_argument("--hybrid", action="store_true", help="Export RGB and foreground pixels with editable mask M in alpha")
     parser.add_argument("--train", action="store_true", help="Use native training detections and sealed training road canvases")
     parser.add_argument("--road-input", type=Path)
+    parser.add_argument("--wh", default=f"{W}x{H}", help="ego-sprite: render size WxH (e.g. 832x480)")
+    parser.add_argument("--out", type=Path, help="ego-sprite: output folder")
     args = parser.parse_args()
     self_test()
+    if args.mode == "ego-sprite":
+        if not args.out:
+            parser.error("ego-sprite needs --out")
+        render_ego(args.out, tuple(int(side) for side in args.wh.lower().split("x")))
     if args.mode == "prepare":
         (RUN / "poses").mkdir(parents=True, exist_ok=True)
         prepare(args.scene, training=args.train)

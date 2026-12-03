@@ -22,6 +22,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from mrv import carmap
+from mrv.chase_wh import k_full, parse_wh, wh_tag
 from mrv.guide import CROP as CROP_TOP, EGO_BOX, KH, KW, K_CHASE, SceneIndex, chase_cam_to_ego, key_image
 from mrv.nusc import CAMS, CHASES, chase_camera, ego_to_world, sensor_to_world
 from stage1_preview import font, montage
@@ -48,18 +49,51 @@ KEYS = ROOT / "data/sim/keys_tpv10"
 BASE = ROOT / "runs/troll/A20k_indep_dev"
 
 
-def chase_geometry(view):
+def chase_geometry(view, wh=CHASE_WH):
     if view == "tpv":
         camera_to_ego = chase_cam_to_ego()
-        k = K_CHASE.copy()
-        k[1, 2] += CROP_TOP
+        if tuple(wh) == CHASE_WH:
+            k = K_CHASE.copy()
+            k[1, 2] += CROP_TOP
+        else:
+            # Same pose, 60 deg horizontal field of view and square pixels at W x H (mrv/chase_wh.py).
+            k = k_full(wh)
         return k, np.linalg.inv(camera_to_ego), camera_to_ego[:3, 3]
+    if tuple(wh) != CHASE_WH:
+        raise ValueError("Only the TPV chase supports another render size")
     rotation, k = chase_camera(*CHASE_WH, "low")
     eye, _ = CHASES["low"]
     extr = np.eye(4)
     extr[:3, :3] = rotation
     extr[:3, 3] = -rotation @ eye
     return k, extr, eye
+
+
+def geometry_self_test():
+    """512x288 keeps the legacy intrinsics bit for bit; 832x480 sees every point where the letterbox puts it."""
+    from mrv.chase_wh import letterbox
+
+    k512, extr512, eye512 = chase_geometry("tpv")
+    legacy = K_CHASE.copy()
+    legacy[1, 2] += CROP_TOP
+    assert np.array_equal(k512, legacy)
+    k832, extr832, eye832 = chase_geometry("tpv", (832, 480))
+    assert np.array_equal(extr512, extr832) and np.array_equal(eye512, eye832)
+    scale, pad = letterbox(CHASE_WH, (832, 480))
+    ego = np.random.default_rng(0).uniform([5, -15, -1], [80, 15, 6], (2000, 3))
+    camera = ego @ extr512[:3, :3].T + extr512[:3, 3]
+    camera = camera[camera[:, 2] > 1]
+    uv512 = (camera @ k512.T)[:, :2] / camera[:, 2:]
+    uv832 = (camera @ k832.T)[:, :2] / camera[:, 2:]
+    assert np.abs(uv832 - (uv512 * scale + [0, pad])).max() < 1e-6
+    assert k832[0, 0] == k832[1, 1] and tuple(k832[:2, 2]) == (416, 240)
+    try:
+        chase_geometry("low", (832, 480))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("low chase accepted another size")
+    print(f"FFGS_GEOMETRY_OK 832x480 fx=fy={k832[0, 0]:.4f} cx,cy={tuple(k832[:2, 2])}", flush=True)
 
 
 def camera_check(scene, tick, out):
@@ -82,8 +116,9 @@ def camera_check(scene, tick, out):
 
 
 class SingleFrame:
-    def __init__(self, repo, weights, chase, clean=False):
+    def __init__(self, repo, weights, chase, clean=False, wh=CHASE_WH):
         self.clean = clean
+        self.wh = tuple(wh)
         self.chase_culls = True  # lens sphere and tail corridor are for the chase camera only
         self.cull_stats = {}
         sys.path[:0] = [str(repo / sub) for sub in ("", "external/packnet_sfm", "external/dgp")]
@@ -120,8 +155,9 @@ class SingleFrame:
                 masks.append(np.array(image.convert("L").resize(SOURCE_WH, Image.LANCZOS)))
         self.mask = torch.from_numpy(np.stack(masks))[None, :, None].cuda().float() / 255
 
-        intrinsics, extr, eye = chase_geometry(chase)
-        self.chase = self.target(intrinsics, extr, eye, CHASE_WH)
+        intrinsics, extr, eye = chase_geometry(chase, self.wh)
+        self.intrinsics = intrinsics
+        self.chase = self.target(intrinsics, extr, eye, self.wh)
 
     def batch(self, dataroot, files, intrinsics, camera_to_ego):
         order = [CAMS.index(name) for name in self.order]
@@ -234,14 +270,14 @@ class SingleFrame:
         fields, _ = self.predict(inputs)
         torch.cuda.synchronize()
         inferred = time.perf_counter()
-        frame = self.render(fields, self.chase, CHASE_WH)[:, crop_top:, :]
+        frame = self.render(fields, self.chase, self.wh)[:, crop_top:, :]
         if self.clean:
-            frame = unpremultiply(frame, self.coverage(fields, self.chase, CHASE_WH)[crop_top:])
+            frame = unpremultiply(frame, self.coverage(fields, self.chase, self.wh)[crop_top:])
         torch.cuda.synchronize()
         rendered = time.perf_counter()
         alpha = None
         if coverage:
-            alpha = self.coverage(fields, self.chase, CHASE_WH)[crop_top:]
+            alpha = self.coverage(fields, self.chase, self.wh)[crop_top:]
             assert torch.isfinite(alpha).all() and 0 <= alpha.min() <= alpha.max() <= 1.00001
             alpha = (alpha.half() if crop_top else alpha).cpu()
         return u8(frame), (inferred - start, rendered - start), alpha
@@ -313,7 +349,9 @@ def infer(a):
     if revision != PIN:
         raise ValueError(f"Expected DrivingForward {PIN}, found {revision}")
     weights = a.repo / "weights_SF"
-    model = SingleFrame(a.repo, weights, a.chase)
+    model = SingleFrame(a.repo, weights, a.chase, wh=a.chase_wh)
+    width, height = a.chase_wh
+    print(f"CHASE_WH {wh_tag(a.chase_wh)} K={model.intrinsics.round(4).tolist()}", flush=True)
     print(f"DEVICE {torch.cuda.get_device_name(0)} TORCH {torch.__version__}", flush=True)
     print("LOADING_NUSCENES", flush=True)
     nusc = NuScenes("v1.0-trainval", str(a.dataroot), verbose=False)
@@ -335,14 +373,19 @@ def infer(a):
             model.clean = True
             fields, outputs = model.predict(inputs)
             print(f"CULL {model.cull_stats}", flush=True)
-        chase = model.render(fields, model.chase, CHASE_WH)[:, CROP_TOP:]
+        # The scorer crop exists only at 512x288; other sizes keep the full TPV frame.
+        crop_top = CROP_TOP if a.chase_wh == CHASE_WH else 0
+        chase = model.render(fields, model.chase, a.chase_wh)[:, crop_top:]
         if a.clean:
-            chase = unpremultiply(chase, model.coverage(fields, model.chase, CHASE_WH)[CROP_TOP:])
+            chase = unpremultiply(chase, model.coverage(fields, model.chase, a.chase_wh)[crop_top:])
         rgb_image(u8(chase)).save(a.out / "chase.png")
         if a.alpha:
-            alpha = model.coverage(fields, model.chase, CHASE_WH)[CROP_TOP:]
+            alpha = model.coverage(fields, model.chase, a.chase_wh)[crop_top:]
             Image.fromarray(u8(alpha).numpy()).save(a.out / "alpha.png")
-        _, (forward, chase), _ = model.chase_frame(inputs)
+            print(f"COVERAGE {wh_tag(a.chase_wh)} alpha>=0.10 {float((alpha >= 0.10).float().mean()):.4f}", flush=True)
+        _, (forward, chase), _ = model.chase_frame(inputs, crop_top=crop_top)
+        peak_gib = torch.cuda.max_memory_allocated() / 2**30
+        print(f"CHASE_OK {wh_tag(a.chase_wh)} peak_allocated_gib={peak_gib:.2f}", flush=True)
         print(f"TIMING forward_s={forward:.4f} with_raster_s={chase:.4f}", flush=True)
         return
 
@@ -360,6 +403,8 @@ def infer(a):
               "weights_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in (weights / "depth_net.pth", weights / "gs_net.pth")},
               "roundtrip": smoke, "chase": a.chase, "crop_top": crop_top, "drives": {},
+              # Never mix control sizes: readers check this (absent = 512x288 legacy).
+              "chase_wh": list(a.chase_wh), "chase_k": model.intrinsics.tolist(),
               "clean": dict(background=CLEAN_BG, lens_clearance_m=LENS_CLEARANCE_M, tail_corridor=TAIL_CORRIDOR,
                             flying_relative_spread=FLYING_RELATIVE_SPREAD, faint_opacity=FAINT_OPACITY,
                             ego_box=EGO_BOX) if a.clean else None}
@@ -375,9 +420,9 @@ def infer(a):
         assert ref.get("swap_from", -1) == -1
         assert ref.get("src_ticks", ref["ticks"]).tolist() == ticks
         index = SceneIndex(nusc, scene)
-        frames = torch.zeros(len(ticks), 3, KH - crop_top, KW, dtype=torch.uint8)
+        frames = torch.zeros(len(ticks), 3, height - crop_top, width, dtype=torch.uint8)
         if a.alpha:
-            ref["alpha"] = torch.zeros(len(ticks), KH - crop_top, KW,
+            ref["alpha"] = torch.zeros(len(ticks), height - crop_top, width,
                                        dtype=torch.float32 if a.full_alpha else torch.float16)
         elapsed = {}
         placements = []
@@ -401,12 +446,15 @@ def infer(a):
                 print(f"CHASE_OK {scene} tick={tick} peak_allocated_gib={peak_gib:.2f}", flush=True)
             frames[i] = image
         assert placements and len(elapsed) == int(accepted.sum())
-        ref.update(rgb=frames, method=f"DrivingForward-SF {a.chase}")
+        ref.update(rgb=frames, method=f"DrivingForward-SF {a.chase}", chase_wh=list(a.chase_wh), crop_top=crop_top)
         dst = a.out / "rgb" / path.name
         torch.save(ref, dst.with_suffix(".tmp"))
         os.replace(dst.with_suffix(".tmp"), dst)
         forward, chase = zip(*elapsed.values())
         timing["drives"][scene] = {"frames": len(elapsed), "placement_ticks": placements,
+                                   # Splat coverage at this size (VACE keeps alpha >= 0.10): 512 vs 832 hole check.
+                                   "coverage_ge_0p10": float((ref["alpha"][accepted] >= 0.10).float().mean())
+                                   if a.alpha else None,
                                    "forward_median_s": statistics.median(forward),
                                    "with_raster_median_s": statistics.median(chase),
                                    "seconds_by_tick": elapsed}
@@ -475,7 +523,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo", type=Path, default=ROOT / "ext/DrivingForward")
     p.add_argument("--dataroot", type=Path, default=ROOT / "data/nuscenes_full")
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--out", type=Path)
     p.add_argument("--sample-token")
     p.add_argument("--scene")
     p.add_argument("--tick", type=int)
@@ -486,7 +534,22 @@ def main():
     p.add_argument("--clean", action="store_true",
                    help="Render over black, un-premultiply, and cull ego / lens / faint / flying-pixel splats")
     p.add_argument("--camera-check", action="store_true", help="Save the TPV ego-hull overlay without running inference")
+    p.add_argument("--self-test", action="store_true", help="Check the chase intrinsics at 512x288 and 832x480")
+    p.add_argument("--chase-wh", default=wh_tag(CHASE_WH),
+                   help="TPV render size WxH, e.g. 832x480 (same pose and 60 deg HFOV, square pixels; mrv/chase_wh.py)")
     a = p.parse_args()
+    if a.self_test:
+        geometry_self_test()
+        return
+    if a.out is None:
+        p.error("--out is required")
+    try:
+        a.chase_wh = parse_wh(a.chase_wh)
+    except ValueError as error:
+        p.error(str(error))
+    if a.chase_wh != CHASE_WH and (a.chase != "tpv" or a.panels or a.camera_check or
+                                   not (a.full_alpha or a.scene or a.sample_token)):
+        p.error("--chase-wh other than 512x288 is for uncropped TPV controls (--full-alpha, or one --scene/--tick)")
     if a.full_alpha:
         if a.scene or a.sample_token or a.panels or a.camera_check or a.chase != "tpv":
             p.error("--full-alpha exports the five uncropped TPV drives")

@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.parallel import DistributedDataParallel
 
+from mrv.chase_wh import BASE_WH, CONTROL_MODES, control_mode_id, noise_shape, parse_wh, wh_tag
 from mrv.guide import CAMS, CROP
 from mrv.vace_windows import FRAMES, scene_windows
 from mrv.wan_cond import sigma_shift, wan_decode, wan_encode
@@ -302,7 +303,19 @@ def main():
     parser.add_argument("--noise-file", type=Path,
                         help="Render from this saved starting noise instead of a per-GPU seeded draw (same look on any GPU)")
     parser.add_argument("--seeds", type=int, nargs="+", help="Render multiple seeds with one GPU model load")
+    parser.add_argument("--render-wh", type=parse_wh, default=BASE_WH, metavar="WxH",
+                        help="Real renders: VACE size, e.g. 832x480 (same checkpoint; noise file must match)")
+    parser.add_argument("--control-mode", choices=CONTROL_MODES, default="native",
+                        help="Real renders: native = control rendered at --render-wh; upscaled512 = the 512x288 control "
+                             "letterboxed into the --render-wh camera")
     args = parser.parse_args()
+    if args.render_wh != BASE_WH or args.control_mode != "native":
+        if args.mode != "render" or not args.ffgs_control:
+            parser.error("--render-wh / --control-mode are for --ffgs-control real renders")
+        try:
+            control_mode_id(args.control_mode, args.render_wh)
+        except ValueError as error:
+            parser.error(str(error))
     if args.text_region and not args.text_embeds:
         parser.error("--text-region needs --text-embeds")
     if args.text_region and (not args.ffgs_control or os.environ.get("MRV_REPAINT") == "1"):
@@ -669,6 +682,10 @@ def run_on_device(args, device, rank):
         args.noise = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True).float()
         if not torch.isfinite(args.noise).all():
             raise ValueError(f"{args.noise_file}: non-finite noise")
+        if args.mode == "render" and args.ffgs_control and tuple(args.noise.shape) != noise_shape(args.render_wh, FRAMES):
+            # Fail before loading models: a 512x288 noise never silently drives an 832x480 render, or vice versa.
+            raise ValueError(f"{args.noise_file}: noise shape {tuple(args.noise.shape)} does not fit "
+                             f"{wh_tag(args.render_wh)} renders (needs {noise_shape(args.render_wh, FRAMES)})")
     if args.checkpoint:
         with io.BytesIO(args.checkpoint.read_bytes()) as payload:
             args.checkpoint_sha256 = hashlib.sha256(payload.getbuffer()).hexdigest()

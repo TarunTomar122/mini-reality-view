@@ -1,5 +1,14 @@
-"""Stock VACE controls and matched sim/real output for the aligned-camera fit."""
+"""Stock VACE controls and matched sim/real output for the aligned-camera fit.
 
+Real renders run at 512x288 by default. --render-wh 832x480 (train_vace_sim.py) renders larger, from either a native
+832x480 DrivingForward control (control mode "native") or the 512x288 control letterboxed into the same camera
+("upscaled512"; mrv/chase_wh.py). Outputs record render_wh and control_mode so sizes never mix.
+
+  python scripts/vace_aligned.py --self-test
+  python scripts/vace_aligned.py --make-noise 832x480 --seed 0 --out runs/realook/noise_seed0_832x480.pt
+"""
+
+import argparse
 import hashlib
 import json
 import os
@@ -15,6 +24,7 @@ from PIL import Image
 import torch
 
 from ffgs_chase import DRIVES, KEYS, manifest_rows, sheet
+from mrv.chase_wh import BASE_WH, control_mode_id, letterbox, noise_shape, parse_wh, wh_tag
 from mrv.guide import CROP, KH, KW
 from stage1_preview import font, montage
 
@@ -54,8 +64,10 @@ def train_real_inputs(root, scene, ticks):
 
 @torch.no_grad()
 def encode_context(vae, rgb, coverage):
-    if rgb.shape != (FRAMES, KH, KW, 3) or coverage.shape != rgb.shape[:-1]:
-        raise ValueError("Aligned conditioning requires seventeen full TPV frames")
+    if (rgb.ndim != 4 or rgb.shape[0] != FRAMES or rgb.shape[3] != 3 or rgb.shape[1] % 16 or rgb.shape[2] % 16
+            or coverage.shape != rgb.shape[:-1]):
+        raise ValueError("Aligned conditioning requires seventeen full TPV frames with sides divisible by 16")
+    height, width = rgb.shape[1:3]
     video = torch.from_numpy(rgb).to(vae.device).permute(3, 0, 1, 2)[None].float().div_(127.5).sub_(1)
     mask = torch.from_numpy(~coverage).to(vae.device)[None, None].float()
     video.masked_fill_(mask.bool(), 0)
@@ -71,9 +83,15 @@ def encode_context(vae, rgb, coverage):
     latents = WanVACEPipeline.prepare_video_latents(codec, video, mask, reference_images=[[]], device=vae.device)
     packed = WanVACEPipeline.prepare_masks(codec, mask, reference_images=[[]]).to(latents)
     context = torch.cat((latents, packed), dim=1)
-    if context.shape != (1, 96, 5, 36, 64) or not torch.isfinite(context).all():
+    if context.shape != (1, 96, 5, height // 8, width // 8) or not torch.isfinite(context).all():
         raise ValueError("Invalid VACE context")
     return context
+
+
+def render_identity(args):
+    """(render_wh, control mode id) of a real render; defaults are the original 512x288 native control."""
+    render_wh = tuple(getattr(args, "render_wh", None) or BASE_WH)
+    return render_wh, control_mode_id(getattr(args, "control_mode", None) or "native", render_wh)
 
 
 def preview_context(args, vae, rgb, coverage, name):
@@ -87,8 +105,12 @@ def preview_context(args, vae, rgb, coverage, name):
     if encoder is None:
         encoder = args.preview_encoder = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     device = torch.cuda.get_device_name(vae.device)
-    digest = hashlib.sha256(repr((BASE_REVISION, encoder, device, vae.dtype, torch.__version__,
-                                  torch.backends.cudnn.version())).encode())
+    identity = (BASE_REVISION, encoder, device, vae.dtype, torch.__version__, torch.backends.cudnn.version())
+    render_wh, mode = render_identity(args)
+    if (render_wh, mode) != (BASE_WH, "native512"):  # 512x288 keys stay as they were
+        identity += (rgb.shape, mode)
+        name = f"{wh_tag(render_wh)}-{mode}/{name}"
+    digest = hashlib.sha256(repr(identity).encode())
     digest.update(np.ascontiguousarray(rgb))
     digest.update(np.ascontiguousarray(coverage))
     path = cache / name / f"{digest.hexdigest()}.pt"
@@ -128,7 +150,34 @@ def sim_panels(root, camera_scene, scene, ticks, keys, rgb, coverage, output, ou
         image.save(out / f"t{tick:04d}.png")
 
 
-def real_inputs(directory, scene):
+def control_wh(directory):
+    """Render size of a DrivingForward control export (timing.json without chase_wh = the 512x288 original)."""
+    return tuple(json.loads((directory / "timing.json").read_text()).get("chase_wh", BASE_WH))
+
+
+def letterbox_upscale(rgb, alpha, render_wh):
+    """512x288 control into the render_wh chase camera: bilinear x1.625 to 832x468 plus 6 empty rows top and bottom.
+
+    rgb (N, h, w, 3) uint8 and alpha (N, h, w) float32 -> the same at render_wh. The padding has zero opacity, so it is
+    a hole VACE fills. Pixel geometry then equals a native render_wh control (mrv/chase_wh.py).
+    """
+    scale, pad = letterbox((rgb.shape[2], rgb.shape[1]), render_wh)
+    width, height = render_wh
+    inner = round(rgb.shape[1] * scale)
+    out_rgb = np.zeros((len(rgb), height, width, 3), np.uint8)
+    out_alpha = np.zeros((len(rgb), height, width), np.float32)
+    for start in range(0, len(rgb), 16):  # bounded float memory on long drives
+        chunk = slice(start, start + 16)
+        frames = torch.from_numpy(rgb[chunk]).permute(0, 3, 1, 2).float()
+        opacity = torch.from_numpy(alpha[chunk])[:, None].float()
+        resize = dict(size=(inner, width), mode="bilinear", align_corners=False)
+        out_rgb[chunk, pad:pad + inner] = (torch.nn.functional.interpolate(frames, **resize).round().clamp(0, 255)
+                                           .byte().permute(0, 2, 3, 1).numpy())
+        out_alpha[chunk, pad:pad + inner] = torch.nn.functional.interpolate(opacity, **resize)[:, 0].clamp(0, 1).numpy()
+    return out_rgb, out_alpha
+
+
+def real_inputs(directory, scene, render_wh=BASE_WH, control_mode="native"):
     filename = f"{scene}_s0.pt"
     raw = torch.load(RAW / "rgb" / filename, map_location="cpu", weights_only=True)
     full = torch.load(directory / "rgb" / filename, map_location="cpu", weights_only=True)
@@ -136,14 +185,29 @@ def real_inputs(directory, scene):
         if not torch.equal(raw[key], full[key]):
             raise ValueError(f"{scene}: FF-GS rerender differs in {key}")
     selected = raw["ok"] & ~raw["hard"]
+    source_wh = control_wh(directory)
+    if tuple(full.get("chase_wh", BASE_WH)) != source_wh:
+        raise ValueError(f"{scene}: control file size differs from {directory}/timing.json")
+    expected = {"native": tuple(render_wh), "upscaled512": BASE_WH}[control_mode]
+    if source_wh != expected or (control_mode == "upscaled512" and tuple(render_wh) == BASE_WH):
+        raise ValueError(f"{scene}: {control_mode} control at {wh_tag(render_wh)} needs a {wh_tag(expected)} "
+                         f"DrivingForward export; {directory} is {wh_tag(source_wh)}")
+    width, height = source_wh
     alpha = full["alpha"]
-    if alpha.shape != (len(selected), KH, KW) or full["rgb"].shape != (len(selected), 3, KH, KW):
+    if alpha.shape != (len(selected), height, width) or full["rgb"].shape != (len(selected), 3, height, width):
         raise ValueError(f"{scene}: Expected uncropped FF-GS RGB and opacity")
-    delta = (raw["rgb"][selected].float() - full["rgb"][selected, :, CROP:].float()).abs().mean().item()
     clean = json.loads((directory / "timing.json").read_text()).get("clean")
-    if delta >= 0.5 and not clean:  # the clean pass changes pixels on purpose
-        raise ValueError(f"{scene}: FF-GS rerender RGB MAE {delta:g}/255")
-    return raw, full["rgb"].permute(0, 2, 3, 1).contiguous().numpy(), real_coverage(alpha.numpy()), delta
+    delta = None  # the cropped 512 reference is only comparable at 512x288
+    if source_wh == BASE_WH:
+        delta = (raw["rgb"][selected].float() - full["rgb"][selected, :, CROP:].float()).abs().mean().item()
+        if delta >= 0.5 and not clean:  # the clean pass changes pixels on purpose
+            raise ValueError(f"{scene}: FF-GS rerender RGB MAE {delta:g}/255")
+    elif not clean:
+        raise ValueError(f"{scene}: native non-512 controls must come from the --clean pass")
+    rgb, alpha = full["rgb"].permute(0, 2, 3, 1).contiguous().numpy(), alpha.float().numpy()
+    if control_mode == "upscaled512":
+        rgb, alpha = letterbox_upscale(rgb, alpha, render_wh)
+    return raw, rgb, real_coverage(alpha), delta
 
 
 def coverage_settings():
@@ -172,6 +236,41 @@ def window_assignment(length):
     return groups
 
 
+def fixed_noise(render_wh, seed):
+    """One window's starting noise from the CPU generator: identical bytes on every machine and GPU type."""
+    return torch.randn(noise_shape(render_wh, FRAMES), generator=torch.Generator().manual_seed(seed))
+
+
+def check_noise(noise, render_wh, source="noise"):
+    """Refuse a saved noise made for another render size (e.g. the 512x288 A6000 draw at 832x480)."""
+    expected = noise_shape(render_wh, FRAMES)
+    if tuple(noise.shape) != expected:
+        raise ValueError(f"{source}: noise shape {tuple(noise.shape)} does not fit {wh_tag(render_wh)} renders "
+                         f"(needs {expected}); make one with vace_aligned.py --make-noise {wh_tag(render_wh)}")
+    if not torch.isfinite(noise).all():
+        raise ValueError(f"{source}: non-finite noise")
+
+
+def make_noise(render_wh, seed, out):
+    noise = fixed_noise(render_wh, seed)
+    check_noise(noise, render_wh)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():  # never silently replace the noise a render was made with
+        previous = torch.load(out, map_location="cpu", weights_only=True)
+        if not torch.equal(previous, noise):
+            raise ValueError(f"{out} exists with different noise")
+    else:
+        staged = out.with_suffix(".partial")
+        torch.save(noise, staged)
+        staged.replace(out)
+    digest = hashlib.sha256(out.read_bytes()).hexdigest()
+    meta = {"render_wh": list(render_wh), "shape": list(noise.shape), "seed": seed,
+            "generator": f"torch.Generator().manual_seed({seed}) CPU randn, torch {torch.__version__}",
+            "sha256": digest}
+    out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"NOISE {out} {meta}", flush=True)
+
+
 def self_test():
     class ProbeVAE:
         device = torch.device("cpu")
@@ -184,35 +283,132 @@ def self_test():
         def encode(self, video):
             self.inputs.append(video)
             offset = float(len(self.inputs))
-            latent = video.new_full((1, 16, 5, 36, 64), offset)
+            latent = video.new_full((1, 16, 5, video.shape[-2] // 8, video.shape[-1] // 8), offset)
             return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: latent))
 
-    vae = ProbeVAE()
-    rgb = np.full((FRAMES, KH, KW, 3), 255, dtype=np.uint8)
-    coverage = np.zeros(rgb.shape[:-1], dtype=bool)
-    coverage[:, 0::8, 0::8] = True
-    context = encode_context(vae, rgb, coverage)
-    assert torch.equal(vae.inputs[0][0, 0], torch.from_numpy(coverage).float())
-    assert vae.inputs[1].count_nonzero() == 0
-    assert (context[:, :16] == 1).all() and (context[:, 16:32] == 2).all()
-    assert (context[:, 32] == 0).all() and (context[:, 33:] == 1).all()
+    for height, width in ((KH, KW), (480, 832)):
+        vae = ProbeVAE()
+        rgb = np.full((FRAMES, height, width, 3), 255, dtype=np.uint8)
+        coverage = np.zeros(rgb.shape[:-1], dtype=bool)
+        coverage[:, 0::8, 0::8] = True
+        context = encode_context(vae, rgb, coverage)
+        assert context.shape == (1, 96, 5, height // 8, width // 8)
+        assert torch.equal(vae.inputs[0][0, 0], torch.from_numpy(coverage).float())
+        assert vae.inputs[1].count_nonzero() == 0
+        assert (context[:, :16] == 1).all() and (context[:, 16:32] == 2).all()
+        assert (context[:, 32] == 0).all() and (context[:, 33:] == 1).all()
+    try:
+        encode_context(ProbeVAE(), np.zeros((FRAMES, 488, 832, 3), np.uint8), np.zeros((FRAMES, 488, 832), bool))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("488 rows are not divisible by 16")
     with TemporaryDirectory() as scratch:
         folder = Path(scratch) / "control" / "scene-0000"
         folder.mkdir(parents=True)
         alpha = np.zeros((KH, KW), dtype=np.float32)
         alpha[0, :2] = [0.09999, 0.10]
-        np.savez(folder / "t0000.npz", rgb=rgb[0], alpha=alpha)
+        np.savez(folder / "t0000.npz", rgb=rgb[0, :KH, :KW], alpha=alpha)
         frame, mask = train_real_inputs(Path(scratch), "scene-0000", [0])
-        assert np.array_equal(frame[0], rgb[0])
+        assert np.array_equal(frame[0], rgb[0, :KH, :KW])
         assert mask.sum() == 1 and mask[0, 0, 1]
     for length in (1, 17, 22, 96, 181):
         assignment = window_assignment(length)
         indices = [index for group in assignment.values() for index in group]
         assert indices == list(range(length))
         assert all(start <= index < start + FRAMES for start, group in assignment.items() for index in group)
+    self_test_controls()
+    # Fixed noise: deterministic, the right latent shape per size, and a 512 draw is refused at 832.
+    big = fixed_noise((832, 480), 0)
+    assert big.shape == (1, 16, 5, 60, 104) and torch.equal(big, fixed_noise((832, 480), 0))
+    check_noise(big, (832, 480))
+    for noise, size in ((fixed_noise(BASE_WH, 0), (832, 480)), (big, BASE_WH)):
+        try:
+            check_noise(noise, size)
+        except ValueError:
+            continue
+        raise AssertionError("mismatched noise accepted")
+    with TemporaryDirectory() as scratch:
+        out = Path(scratch) / "noise.pt"
+        make_noise((832, 480), 0, out)
+        make_noise((832, 480), 0, out)  # idempotent
+        assert torch.equal(torch.load(out, weights_only=True), big)
+        assert json.loads(out.with_suffix(".json").read_text())["shape"] == [1, 16, 5, 60, 104]
+    print("vace_aligned self-test passed (512x288 and 832x480)", flush=True)
 
 
-def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *, stills_only=False):
+def self_test_controls():
+    """Letterboxed 512 controls land where a native 832 render puts the same 3D point; size guards hold."""
+    global RAW
+    from mrv.chase_wh import k_full
+
+    big = (832, 480)
+    # A bright 8x8 block centred on the projection of one 3D point in the 512 camera.
+    point = np.array([1.5, 0.8, 20.0])
+    u, v = (k_full(BASE_WH) @ point)[:2] / point[2]
+    rgb = np.zeros((2, KH, KW, 3), np.uint8)
+    alpha = np.zeros((2, KH, KW), np.float32)
+    rows, cols = slice(int(v) - 4, int(v) + 4), slice(int(u) - 4, int(u) + 4)
+    rgb[:, rows, cols] = 200
+    alpha[:, rows, cols] = 1
+    up_rgb, up_alpha = letterbox_upscale(rgb, alpha, big)
+    assert up_rgb.shape == (2, 480, 832, 3) and up_alpha.shape == (2, 480, 832)
+    assert not up_alpha[:, :6].any() and not up_alpha[:, -6:].any()  # padding is a hole
+    ys, xs = np.nonzero(up_alpha[0] > .5)
+    centre = np.array([xs.mean() + .5, ys.mean() + .5])  # pixel centres
+    native = (k_full(big) @ point)[:2] / point[2]
+    block = np.array([int(u), int(v)])  # the 512 block's centre (edge between pixels)
+    assert np.abs(centre - (block * 1.625 + [0, 6])).max() < .75, (centre, block)
+    assert np.abs((block * 1.625 + [0, 6]) - (np.array([u, v]) * 1.625 + [0, 6])).max() < 1.7
+    assert np.abs(native - (np.array([u, v]) * 1.625 + [0, 6])).max() < 1e-6
+    # real_inputs: sizes and modes never mix.
+    saved = RAW
+    try:
+        with TemporaryDirectory() as scratch:
+            RAW = Path(scratch) / "raw"
+            check_real_inputs(Path(scratch), big)
+    finally:
+        RAW = saved
+    assert render_identity(SimpleNamespace()) == (BASE_WH, "native512")
+    assert render_identity(SimpleNamespace(render_wh=big, control_mode="upscaled512")) == (big, "upscaled512")
+    assert render_identity(SimpleNamespace(render_wh=big, control_mode="native")) == (big, "native832")
+
+
+def check_real_inputs(root, big):
+    n = 3
+    meta = {"ticks": torch.arange(n), "ok": torch.ones(n, dtype=torch.bool), "hard": torch.zeros(n, dtype=torch.bool)}
+    (RAW / "rgb").mkdir(parents=True)
+    torch.save(meta | {"rgb": torch.zeros(n, 3, KH - CROP, KW, dtype=torch.uint8)}, RAW / "rgb" / "scene-0000_s0.pt")
+    exports = {}
+    for wh in (BASE_WH, big):
+        folder = root / wh_tag(wh)
+        (folder / "rgb").mkdir(parents=True)
+        timing = {"chase": "tpv", "crop_top": 0, "clean": {"background": [0, 0, 0]}}
+        if wh != BASE_WH:  # the 512 export is the legacy one without chase_wh
+            timing["chase_wh"] = list(wh)
+        (folder / "timing.json").write_text(json.dumps(timing))
+        torch.save(meta | {"rgb": torch.zeros(n, 3, wh[1], wh[0], dtype=torch.uint8),
+                           "alpha": torch.ones(n, wh[1], wh[0])} | ({"chase_wh": list(wh)} if wh != BASE_WH else {}),
+                   folder / "rgb" / "scene-0000_s0.pt")
+        exports[wh] = folder
+    for folder, size, mode, shape in ((exports[BASE_WH], BASE_WH, "native", (KH, KW)),
+                                      (exports[big], big, "native", (480, 832)),
+                                      (exports[BASE_WH], big, "upscaled512", (480, 832))):
+        _, frames, cover, delta = real_inputs(folder, "scene-0000", size, mode)
+        assert frames.shape[1:3] == shape and cover.shape[1:] == shape
+        assert (delta is None) == (folder == exports[big])
+        if mode == "upscaled512":
+            assert not cover[:, :6].any() and cover[:, 6:-6].all()
+    for folder, size, mode in ((exports[BASE_WH], big, "native"), (exports[big], BASE_WH, "native"),
+                               (exports[big], big, "upscaled512"), (exports[BASE_WH], BASE_WH, "upscaled512")):
+        try:
+            real_inputs(folder, "scene-0000", size, mode)
+        except ValueError:
+            continue
+        raise AssertionError(f"mixed control accepted: {folder.name} {wh_tag(size)} {mode}")
+
+
+def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *, stills_only=False, control_tag=""):
     out.mkdir(parents=True, exist_ok=True)
     first, last = np.flatnonzero(selected)[[0, -1]]
     placements = [i for i in np.flatnonzero(selected) if ticks[i] % 5 == 0]
@@ -224,8 +420,9 @@ def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *,
         paths = [Path("data/nuscenes_full") / name for name in manifest[tick]["files"]]
         with Image.open(KEYS / scene / f"t{tick:04d}.jpg") as key:
             frame = panel(camera_grid(paths), rgb[i], coverage[i], key.convert("RGB"), output[i],
-                          ("Real cameras", "FF-GS control · opacity ≥ {:.2f}{}".format(
-                               coverage_settings()[0], f" − {coverage_settings()[1]} px" if coverage_settings()[1] else ""),
+                          ("Real cameras", "FF-GS control{} · opacity ≥ {:.2f}{}".format(
+                               control_tag, coverage_settings()[0],
+                               f" − {coverage_settings()[1]} px" if coverage_settings()[1] else ""),
                            "Game key",
                            "VACE mixed" if stills_only else "VACE aligned"),
                           f"{scene} | tick {tick:04d}")
@@ -270,6 +467,10 @@ def render_real(args, vae, sample, atomic_save, stopped):
     if (ff_geometry["chase"], ff_geometry["crop_top"]) != ("tpv", 0):
         raise ValueError("Expected full TPV DrivingForward control")
     stills_only = getattr(args, "stills_only", False)
+    render_wh, mode = render_identity(args)
+    default_size = (render_wh, mode) == (BASE_WH, "native512")
+    control_tag = "" if default_size else f" {wh_tag(render_wh)} {mode}"
+    crop = CROP if render_wh == BASE_WH else 0  # the scorer crop exists only at 512x288; larger renders stay full
     drive = getattr(args, "real_drive", None)
     only = os.environ.get("MRV_DRIVES")  # e.g. "scene-0234,scene-0468": render a subset (one per eval job)
     for scene in (drive,) if drive else (only.split(",") if only else DRIVES):
@@ -282,8 +483,12 @@ def render_real(args, vae, sample, atomic_save, stopped):
                     previous.get("blend_windows", False) != bool(getattr(args, "blend_windows", False)) or
                     legacy_text_id(previous.get("text_id")) != getattr(args, "text_id", None)):
                 raise ValueError(f"{scene}: existing output belongs to another checkpoint")
+            if (tuple(previous.get("render_wh", BASE_WH)), previous.get("control_mode", "native512")) != (render_wh, mode):
+                raise ValueError(f"{scene}: existing output has another render size or control mode")
             continue
-        raw, rgb, coverage, delta = real_inputs(args.ffgs_control, scene)
+        raw, rgb, coverage, delta = real_inputs(args.ffgs_control, scene, render_wh, getattr(args, "control_mode", None) or "native")
+        if rgb.shape[1:3] != (render_wh[1], render_wh[0]):
+            raise ValueError(f"{scene}: control is {rgb.shape[2]}x{rgb.shape[1]}, render is {wh_tag(render_wh)}")
         ticks = raw["ticks"].tolist()
         selected = (raw["ok"] & ~raw["hard"]).numpy()
         if ticks != list(range(ticks[0], ticks[0] + len(ticks))):
@@ -330,9 +535,10 @@ def render_real(args, vae, sample, atomic_save, stopped):
             windows += 1
             output[indices] = result[np.array(indices) - start]
         real_panels(scene, ticks, selected, manifest[scene], rgb, coverage, output, args.out / "panels",
-                    stills_only=stills_only)
+                    stills_only=stills_only, control_tag=control_tag)
         atomic_save(raw | {
-            "rgb": torch.from_numpy(output[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
+            "rgb": torch.from_numpy(output[:, crop:].copy()).permute(0, 3, 1, 2).contiguous(),
+            "render_wh": list(render_wh), "control_mode": mode, "crop_top": crop,
             "method": "vace-mixed-ffgs" if stills_only else "vace-aligned-ffgs",
             "checkpoint_sha256": args.checkpoint_sha256, "revision": args.revision,
             "noise_sha256": getattr(args, "noise_sha256", None), "blend_windows": bool(getattr(args, "blend_windows", False)), "text_id": getattr(args, "text_id", None),
@@ -342,7 +548,25 @@ def render_real(args, vae, sample, atomic_save, stopped):
             "windows": windows, "accepted": int(selected.sum()), "render_seconds": seconds,
             "seconds_per_accepted_frame": seconds / int(selected.sum()), "ffgs_rerender_rgb_mae": delta,
         }
+        if not default_size:
+            timing[scene].update(render_wh=list(render_wh), control_mode=mode)
         staged = timing_path.with_suffix(".tmp")
         staged.write_text(json.dumps(timing, indent=2) + "\n")
         staged.replace(timing_path)
         print(f"REAL_RENDER {scene} {timing[scene]}", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--make-noise", metavar="WxH", help="Save one deterministic CPU starting-noise window")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out", type=Path)
+    a = parser.parse_args()
+    if a.self_test == bool(a.make_noise) or (a.make_noise and not a.out):
+        parser.error("choose --self-test, or --make-noise WxH with --out")
+    if a.self_test:
+        torch.set_num_threads(1)
+        self_test()
+    else:
+        make_noise(parse_wh(a.make_noise), a.seed, a.out)

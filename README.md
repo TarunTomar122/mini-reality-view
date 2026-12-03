@@ -23,7 +23,7 @@ game rendering. This is the main line of work from 2 Dec on.
 | Focus | Why | Status |
 |---|---|---|
 | **1. Steady video** | Frames changed too much. Most of the jumping came from the seams between the model's 17-frame clips. | Clips now rendered together, so the seam jump is gone (21 → 12 on the brick street). Some frames got softer; testing noise seeds. Next: longer clips (49–81 frames), steadier splat input. |
-| **2. Sharper frames** | The look is right, but detail is soft. | Astra is diagnosing the causes and ranking fixes; Neon reviews the plan. Candidates: noise choice, a text prompt, 832×480, a sharpness-aware training loss, a video sharpening pass. |
+| **2. Sharper frames** | The look is right, but detail is soft. | A text prompt ("sharp, natural, photo-realistic") sharpens buildings and crosswalks but invented road markings in the black splat holes. Fix that works: apply the prompt only where the cameras saw the scene; the holes are filled without it. Fake markings gone on all 4 drives, sharper detail kept ([picture](docs/figs/realook_text3_compare.jpg)). Next: combine with joined clips, then better-aligned training pairs. |
 | **3. Live (10 fps)** | Today it is offline at ~0.8 fps, and it needs future frames. | Plan by Astra, reviewed by Neon ([PLAN-realook-live.md](council/PLAN-realook-live.md)). Few-step (2–4 instead of 24), frame-by-frame generation on Causal Forcing++, plus a faster splat front end. Estimate: ~12–17 fps on one A6000, 25–45 fps on an H200. |
 
 ![Seams fixed: separate clips vs joined](docs/figs/realook_blend_stills.png)

@@ -5,9 +5,10 @@
 #       sbatch --job-name=mrv-realook-pairs2-plan --cpus-per-task=4 --mem=48G --time=02:00:00 \
 #              scripts_pairs2/realook_pairs2.sh plan
 #   render N               GPU array: shard $SLURM_ARRAY_TASK_ID of N (2080 Ti, DrivingForward venv)
-#       sbatch --job-name=mrv-realook-pairs2 --array=0-49%8 --gres=gpu:nvidia_geforce_rtx_2080_ti:1 \
-#              scripts_pairs2/realook_pairs2.sh render 50
-#   sample                 GPU: render the clips in runs/realook/pairs2/sample.txt
+#       Count all queued/running mrv-* tasks with squeue -r first. Example for 12 free task slots:
+#       sbatch --job-name=mrv-realook-pairs2 --array=0-11%10 --time=20:00:00 \
+#              --gres=gpu:nvidia_geforce_rtx_2080_ti:1 scripts_pairs2/realook_pairs2.sh render 12
+#   sample [N]             GPU (array 0..N-1): render the clips in runs/realook/pairs2/sample.txt
 #   sheet [LIST]           CPU: contact sheets of the sample (or of LIST)
 #SBATCH --partition=Teaching
 #SBATCH --job-name=mrv-realook-pairs2
@@ -35,7 +36,7 @@ case "$1" in
     exec $py render --out "$out" --shards "$2" --shard "${SLURM_ARRAY_TASK_ID:-0}"
     ;;
   sample)
-    exec $py render --out "$out" --sample "$out/sample.txt"
+    exec $py render --out "$out" --sample "$out/sample.txt" --shards "${2:-1}" --shard "${SLURM_ARRAY_TASK_ID:-0}"
     ;;
   sheet)
     exec $py sheet --out "$out" --sample "${2:-$out/sample.txt}"

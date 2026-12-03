@@ -29,7 +29,7 @@ Stages (run with ext/DrivingForward/.venv/bin/python, PYTHONPATH=scripts_pairs2:
               diagnosis.json
   render      GPU: render the planned windows of shard K of N (or a --sample list)  -> OUT/clips/<scene>_<cam>_<start>.npz
   sample      choose the stratified 60-clip sample from the plan                    -> OUT/sample.txt
-  sheet       contact sheets of rendered clips (target | 832 control | blend | trust | tags)  -> OUT/sheet/*.jpg
+  sheet       contact sheets of rendered clips (target | 832 control | trust | tags)  -> OUT/sheet/*.jpg
 """
 import argparse
 from collections import Counter, defaultdict
@@ -54,7 +54,10 @@ CAMS = ["CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_BACK_LEFT", "CAM_
 TARGETS = {"CAM_FRONT": +1, "CAM_BACK": -1}   # sign of s - t
 SHORT = {"CAM_FRONT": "front", "CAM_BACK": "back"}
 STRIDE = FRAMES                                # non-overlapping windows
-MAX_SYNC_S = .06                               # == realook_pairs
+MAX_SYNC_S = .06                               # == realook_pairs (legacy diagnosis)
+# Allow the nearest exposure across a single dropped frame. Each camera uses its own ego pose;
+# moving road users can still shift between exposures, so mask their source and target boxes.
+PAIRS2_MAX_SYNC_S = .10
 MIN_SHIFT_US = 1.6e6                           # == realook_pairs: leak rule (the clip spans 1.33 s)
 MAX_SHIFT_US = 3e6                             # == realook_pairs: slower than ~1.5-2.7 m/s, the view barely changes
 DISTANCE_M = (4.0, 8.0)                        # == realook_pairs
@@ -120,11 +123,12 @@ def wrap_deg(radians):
     return abs((math.degrees(radians) + 180) % 360 - 180)
 
 
-def window_rule(start, sign, stamps, positions, all_stamps, target_cam, distance, max_baseline=BASELINE_M[1], min_shift=MIN_SHIFT_US):
+def window_rule(start, sign, stamps, positions, all_stamps, target_cam, distance, max_baseline=BASELINE_M[1],
+                min_shift=MIN_SHIFT_US, max_sync=MAX_SYNC_S):
     """The pair rule for one window of the answer camera. stamps / positions: the answer camera's stream (us, ego xy);
     all_stamps: {cam: stamps}. -> (reason or None, info). info has delta_us (>0), rig indices per frame per camera,
     baselines. Reasons: no_distance (the car never gets distance m away within the drive), slow (> 3 s to get there),
-    edge (a shifted time falls off the drive), sync (a camera has no frame within 60 ms), leak, baseline_low / _high."""
+    edge (a shifted time falls off the drive), sync (a camera has no frame within max_sync), leak, baseline_low / _high."""
     middle = start + FRAMES // 2
     if sign > 0:
         travelled = np.linalg.norm(positions[middle:] - positions[middle], axis=1)
@@ -147,11 +151,11 @@ def window_rule(start, sign, stamps, positions, all_stamps, target_cam, distance
         row = {}
         for cam in CAMS:
             s = all_stamps[cam]
-            if want < s[0] - MAX_SYNC_S * 1e6 or want > s[-1] + MAX_SYNC_S * 1e6:
+            if want < s[0] - max_sync * 1e6 or want > s[-1] + max_sync * 1e6:
                 return "edge", info
             k, gap = nearest(s, want)
             worst = max(worst, gap)
-            if gap > MAX_SYNC_S:
+            if gap > max_sync:
                 info.update(sync_cam=cam, sync_gap_s=round(gap, 3), sync_frame=i)
                 return "sync", info
             row[cam] = k
@@ -208,6 +212,15 @@ def lidar_verdicts(uv, z, splat_depth, cover, wh=(W, H)):
                  median_rel_err=float(np.median(rel)) if len(z) else None,
                  median_ratio=float(np.median(ds / z)) if len(z) else None)
     return agree, disagree, stats
+
+
+def jsonable(value):
+    """numpy scalars / arrays in metadata -> plain Python."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(type(value))
 
 
 def clip_name(scene, cam, start):
@@ -295,7 +308,7 @@ def in_view_count(boxes, world_to_camera, k, max_range=DENSE_RANGE_M):
         if not 1.0 < c[2] or np.linalg.norm(c) > max_range:
             continue
         u, v = k[0, 0] * c[0] / c[2] + k[0, 2], k[1, 1] * c[1] / c[2] + k[1, 2]
-        n += 0 <= u < W and 0 <= v < H
+        n += int(0 <= u < W and 0 <= v < H)
     return n
 
 
@@ -362,7 +375,7 @@ def plan(a):
             for start in range(0, len(stream) - FRAMES + 1, a.stride):
                 distance = random.Random(f"{a.seed}:{scene}:{cam}:{start}").uniform(*DISTANCE_M)
                 reason, info = window_rule(start, sign, stamps[cam], positions[cam], stamps, cam, distance,
-                                           max_baseline=a.max_baseline)
+                                           max_baseline=a.max_baseline, max_sync=a.max_sync)
                 drive["new"][f"{SHORT[cam]}:{reason or 'ok'}"] += 1
                 if reason:
                     rejects.append(dict(scene=scene, cam=cam, start=start, reason=reason,
@@ -378,7 +391,7 @@ def plan(a):
                 windows.append(dict(
                     clip=clip_name(scene, cam, start), scene=scene, cam=cam, start=start, sign=sign,
                     distance_m=round(distance, 3), delta_us=info["delta_us"], raw_delta_us=info["raw_delta_us"],
-                    baseline_m=info["baseline_m"], worst_gap_s=info["worst_gap_s"],
+                    baseline_m=info["baseline_m"], worst_gap_s=info["worst_gap_s"], max_sync_s=a.max_sync,
                     targets=[stream[start + i]["token"] for i in range(FRAMES)],
                     rigs=[{c: cams[c][row[c]]["token"] for c in CAMS} for row in info["rigs"]],
                     tags=dict(tags, turn=turn >= TURN_DEG, dense=dense >= DENSE_COUNT),
@@ -390,15 +403,15 @@ def plan(a):
 
     with open(a.out / "plan.jsonl", "w") as fh:
         for w in windows:
-            fh.write(json.dumps(w) + "\n")
+            fh.write(json.dumps(w, default=jsonable) + "\n")
     with open(a.out / "rejects.jsonl", "w") as fh:
         for r in rejects:
-            fh.write(json.dumps(r) + "\n")
-    (a.out / "drives.json").write_text(json.dumps(drives, indent=1) + "\n")
+            fh.write(json.dumps(r, default=jsonable) + "\n")
+    (a.out / "drives.json").write_text(json.dumps(drives, indent=1, default=jsonable) + "\n")
     summary = summarise(windows, rejects, drives)
     summary["old_pairs_delta_below_1p6"] = sum(d < 1.6 - 1e-6 for d in old_delta)
-    (a.out / "diagnosis.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2), flush=True)
+    (a.out / "diagnosis.json").write_text(json.dumps(summary, indent=2, default=jsonable) + "\n")
+    print(json.dumps(summary, indent=2, default=jsonable), flush=True)
 
 
 def summarise(windows, rejects, drives):
@@ -432,6 +445,9 @@ def summarise(windows, rejects, drives):
         tags_by_cam={cam: dict(c) for cam, c in tag_counts.items()},
         reject_reasons={cam: dict(Counter(r["reason"] for r in rejects if r["cam"] == cam)) for cam in TARGETS},
         new_windows_from_movable_empty=sum(1 for w in windows if w["scene"] in set(movable_empty)),
+        drives_with_windows=len({w["scene"] for w in windows}),
+        movable_empty_with_windows=len({w["scene"] for w in windows} & set(movable_empty)),
+        windows_at_60ms_sync=sum(1 for w in windows if w["worst_gap_s"] <= MAX_SYNC_S),
     )
 
 
@@ -463,13 +479,13 @@ def choose_sample(a):
 
 
 # ----------------------------------------------------------------------------------------------------------- render
-def moving_mask(boxes, world_to_camera, k):
+def moving_mask(boxes, moving_ids, world_to_camera, k):
     """== realook_pairs.moving_mask at 832x480 (boxes at t and at s, near-plane clipped, dilated 55 px)."""
     import cv2
 
     mask = np.zeros((H, W), np.uint8)
     for box, record in boxes:
-        if not is_moving(record):
+        if record["instance"] not in moving_ids:
             continue
         xyz = box.corners().T @ world_to_camera[:3, :3].T + world_to_camera[:3, 3]
         near = .1
@@ -515,8 +531,7 @@ def render(a):
     if a.sample:
         wanted = set(Path(a.sample).read_text().split())
         windows = [w for w in windows if w["clip"] in wanted]
-    else:
-        windows = windows[a.shard::a.shards]
+    windows = windows[a.shard::a.shards]
     out = a.out / "clips"
     out.mkdir(parents=True, exist_ok=True)
     todo = [w for w in windows if not (out / f"{w['clip']}.npz").exists()]
@@ -562,13 +577,19 @@ def render(a):
                                      np.stack([intrinsic(nusc, sd) for sd in rig]), c2e)
                 fields, _ = model.predict(inputs)
                 model.chase_culls = True  # the deploy chase view's own culls, natively at 832x480
-                chase_alpha[i] = f.u8(model.coverage(model.cull(fields), model.chase, (W, H))).numpy()
+                chase_fields = model.cull(fields)
+                if not chase_fields[0].shape[0]:
+                    raise RuntimeError(f"{w['clip']} frame {i}: no splats after chase culling")
+                chase_alpha[i] = f.u8(model.coverage(chase_fields, model.chase, (W, H))).numpy()
+                del chase_fields
                 model.chase_culls = False
                 cam_to_ego = origin @ sensor_to_world(nusc, sd_t)
                 eye = cam_to_ego[:3, 3]
                 xyz = fields[0]
                 lens = (xyz - torch.as_tensor(eye, dtype=xyz.dtype, device=xyz.device)).norm(dim=-1) < LENS_M
                 fields = tuple(field[~lens] for field in fields)
+                if not fields[0].shape[0]:
+                    raise RuntimeError(f"{w['clip']} frame {i}: no splats after target culling")
                 k = scaled_intrinsic(intrinsic(nusc, sd_t), sd_t["width"], sd_t["height"])
                 with Image.open(a.dataroot / sd_t["filename"]) as photo:
                     box, _ = photo_box(photo.width, photo.height)
@@ -580,8 +601,9 @@ def render(a):
                 alpha[i] = f.u8(cover).numpy()
                 # Splat depth: alpha-weighted camera z, rendered as a precomputed colour.
                 pts = fields[0]
-                rot = torch.as_tensor(ego_to_cam[:3, :3], dtype=pts.dtype, device=pts.device)
-                z = pts @ rot[2] + float(ego_to_cam[2, 3])
+                rot_z = torch.as_tensor(ego_to_cam[2, :3], dtype=pts.dtype, device=pts.device)
+                # The legacy CUDA stack rejects GEMV on full DrivingForward clouds.
+                z = (pts * rot_z).sum(dim=-1) + float(ego_to_cam[2, 3])
                 colour = (z / DEPTH_NORM).clamp(0, 1)[:, None].expand(-1, 3).contiguous()
                 fx, fy, vm, proj, centre = view
                 _, rotation, scale, opacity, _ = fields
@@ -603,8 +625,8 @@ def render(a):
                     trust[i], trust_seen[i] = densify_trust(agree, disagree)
                 # Moving road users at t and at s: masked (weight 0) and stored for the later box warp.
                 boxes_t, boxes_s = road_users(nusc, sd_t), road_users(nusc, sd_s)
-                moving[i] = moving_mask(boxes_t + boxes_s, world_to_camera, k)
                 moving_ids = {r["instance"] for _, r in boxes_t + boxes_s if is_moving(r)}
+                moving[i] = moving_mask(boxes_t + boxes_s, moving_ids, world_to_camera, k)
                 frames.append(dict(
                     t_us=sd_t["timestamp"], s_us=sd_s["timestamp"],
                     ego_t=ego_to_world(nusc, sd_t).round(6).tolist(), ego_s=ego_to_world(nusc, sd_s).round(6).tolist(),
@@ -617,7 +639,8 @@ def render(a):
                     movers_t=[r for _, r in boxes_t if r["instance"] in moving_ids],
                     movers_s=[r for _, r in boxes_s if r["instance"] in moving_ids]))
             k = scaled_intrinsic(intrinsic(nusc, nusc.get("sample_data", w["targets"][0])), *PHOTO_WH)
-            meta = dict({x: w[x] for x in ("clip", "scene", "cam", "start", "sign", "distance_m", "delta_us",
+            meta = dict({x: w[x] for x in ("clip", "scene", "cam", "start", "sign", "distance_m", "delta_us", "max_sync_s",
+                                           "worst_gap_s",
                                            "baseline_m", "targets", "rigs", "tags", "turn_deg", "dense_count",
                                            "speed_mps")},
                         description=by_name[w["scene"]]["description"], delta_s=w["sign"] * w["delta_us"] / 1e6,
@@ -628,7 +651,7 @@ def render(a):
             path = out / f"{w['clip']}.npz"
             tmp = path.with_suffix(".partial.npz")
             np.savez_compressed(tmp, rgb=rgb, alpha=alpha, target=target, moving=moving, chase_alpha=chase_alpha,
-                                trust=trust, trust_seen=trust_seen, meta=json.dumps(meta))
+                                trust=trust, trust_seen=trust_seen, meta=json.dumps(meta, default=jsonable))
             tmp.replace(path)
             written += 1
             seen = trust_seen.mean()
@@ -667,13 +690,12 @@ def sheet(a):
     for name in names:
         path = a.out / "clips" / f"{name}.npz"
         if not path.exists():
-            continue
+            raise FileNotFoundError(path)
         with np.load(path) as d:
             meta = json.loads(str(d["meta"]))
             i = FRAMES // 2
             target, rgb, alpha = d["target"][i], d["rgb"][i], d["alpha"][i]
             control = (rgb.astype(np.float32) * alpha[..., None] / 255).astype(np.uint8)
-            blend = ((target.astype(np.float32) + control) / 2).astype(np.uint8)
             trust = trust_tile(target, d["trust"][i], d["trust_seen"][i], alpha)
             moving = d["moving"][i]
             seen = d["trust_seen"]
@@ -685,7 +707,7 @@ def sheet(a):
         edge = moving ^ np.pad(moving, 2, mode="edge")[4:, 4:][:H, :W]
         control_tile[edge] = (255, 220, 0)
         tiles = [Image.fromarray(x).resize((tw, th), Image.Resampling.BILINEAR)
-                 for x in (target, control_tile, blend, trust)]
+                 for x in (target, control_tile, trust)]
         info = Image.new("RGB", (tw, th), (18, 18, 22))
         draw = ImageDraw.Draw(info)
         f0 = meta["frames"][i]
@@ -700,15 +722,15 @@ def sheet(a):
                  f"movers t/s {len(f0['movers_t'])}/{len(f0['movers_s'])}"]
         for n, line in enumerate(lines):
             draw.text((8, 6 + 20 * n), line, fill=(235, 235, 235), font=font)
-        for n, label in enumerate(("real target f8", "832 control (+moving)", "50/50 blend", "lidar trust")):
+        for n, label in enumerate(("real target f8", "832 control (+moving)", "lidar trust")):
             ImageDraw.Draw(tiles[n]).text((6, 4), label, fill=(255, 255, 0), font=font)
-        row = Image.new("RGB", (tw * 5, th))
+        row = Image.new("RGB", (tw * 4, th))
         for n, tile in enumerate(tiles + [info]):
             row.paste(tile, (n * tw, 0))
         rows.append(row)
     for page in range(0, len(rows), a.rows_per_page):
         chunk = rows[page:page + a.rows_per_page]
-        image = Image.new("RGB", (tw * 5, th * len(chunk)))
+        image = Image.new("RGB", (tw * 4, th * len(chunk)))
         for n, row in enumerate(chunk):
             image.paste(row, (0, n * th))
         image.save(dest / f"sheet-{page // a.rows_per_page + 1:02d}.jpg", quality=88)
@@ -747,7 +769,13 @@ def self_test(a):
     pos = np.stack([np.arange(n) * 5.0 / 12, np.zeros(n)], 1)
     reason, info = window_rule(100, +1, dropped["CAM_FRONT"], pos, dropped, "CAM_FRONT", 6.0)
     assert reason == "sync" and info["sync_cam"] == "CAM_BACK_LEFT", (reason, info)
-    print("PASS window rule: ok / no_distance / slow / baseline_high / sync, CAM_BACK rigs earlier, CAM_FRONT later")
+    dropped["CAM_BACK_LEFT"] = np.delete(stamps["CAM_BACK_LEFT"], 130)
+    reason, _ = window_rule(100, +1, stamps["CAM_FRONT"], pos, dropped, "CAM_FRONT", 6.0)
+    assert reason == "sync"
+    reason, info = window_rule(100, +1, stamps["CAM_FRONT"], pos, dropped, "CAM_FRONT", 6.0,
+                               max_sync=PAIRS2_MAX_SYNC_S)
+    assert reason is None and MAX_SYNC_S < info["worst_gap_s"] <= PAIRS2_MAX_SYNC_S, (reason, info)
+    print("PASS window rule: CAM_BACK earlier, CAM_FRONT later, legacy and pairs2 sync bounds")
     # Trust: a flat splat depth of 10 m, lidar at 10 m on the left half and 14 m on the right half.
     depth = np.full((H, W), 10.0)
     cover = np.ones((H, W))
@@ -778,6 +806,7 @@ def main():
     p.add_argument("--old-pairs", type=Path, default=Path("runs/realook/pairs"))
     p.add_argument("--stride", type=int, default=STRIDE)
     p.add_argument("--max-baseline", type=float, default=BASELINE_M[1])
+    p.add_argument("--max-sync", type=float, default=PAIRS2_MAX_SYNC_S, help="seconds; 0.06 = realook_pairs")
     p.add_argument("--shard", type=int, default=int(os.environ.get("SLURM_ARRAY_TASK_ID", 0)))
     p.add_argument("--shards", type=int, default=1)
     p.add_argument("--sample", type=Path, help="render / sheet only the clip names in this file")

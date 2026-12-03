@@ -24,7 +24,9 @@ The hint is the probe's arm-B splat (splat RGB on covered car pixels, others bla
 per clip, so both eval arms (b1 splat, c2 mesh) are trained. About half the training cache is the old pairs unchanged
 (symlinked), so the model keeps the street.
 The context is packed by realook_car_probe.encode_3zone_context (the probe's inference packer), which with an empty car
-mask is bit-identical to vace_aligned.encode_context (the realook inference/training packer); self-test asserts both.
+mask gives vace_aligned.encode_context's VAE inputs (the realook inference/training packer) bit-exactly on the CPU; on a
+GPU encode_context's pixels can sit 1 float32 ULP away (CUDA divides by a scalar as a * (1 / b)), so encode_check proves
+identical packing ops bit-exactly and bounds the context gap (self-test asserts both).
 
 Stages (slurm/realook_carft.sh chains them; outputs under --root, default runs/realook/carft2):
   zones     (.venv, CPU, devkit)  zones/<clip>.npz + zones/summary.json; checks each clip's target photos
@@ -58,7 +60,21 @@ for entry in (ROOT, ROOT / "scripts"):
 
 import realook_car_probe as probe  # noqa: E402  (numpy/PIL only at import time)
 
-W, H = probe.W, probe.H
+BASE_WH = (512, 288)            # the pair grid (realook_pairs.py: 1600x900 CAM_FRONT photos x 0.32)
+PHOTO_WH = (1600, 900)          # nuScenes CAM_FRONT
+# Training / eval size, one per process (MRV_CARFT_WH). 832x480 = the eval chase camera's grid (latent 5x60x104, so the
+# transformer sees exactly the eval token layout). The photos are 16:9 and 832x480 is 1.733:1, so the 1600x900 photo is
+# cropped to its central 1560x900 (20 px off each side, square pixels kept) and scaled by 8/15: no stretch, the
+# horizontal field of view drops from 64.6 to 63.3 deg (the eval chase camera has 60 deg).
+WH = tuple(int(v) for v in os.environ.get("MRV_CARFT_WH", "512x288").lower().split("x"))
+if WH not in (BASE_WH, (832, 480)):
+    raise SystemExit(f"MRV_CARFT_WH {WH} is not 512x288 or 832x480")
+W, H = WH
+if (probe.W, probe.H) != WH:
+    # The probe's packer / tint / colour helpers check shapes against their module's W, H at call time: one size per
+    # process. Its chase projection (FX, W / 2, H / 2) then equals mrv.chase_wh.k_full(WH) (self-test-832 checks it).
+    probe.W, probe.H = W, H
+    probe.FX = W / 2 / math.tan(math.radians(probe.CH_HFOV_DEG / 2))
 FRAMES = probe.FRAMES
 KEEP = 26                      # == realook_encode.KEEP (opacity >= 0.10 in uint8); self-test checks the source
 STATIC_SPEED = 0.2             # == realook_pairs.moving_mask threshold; NaN (unknown) counts as moving
@@ -75,14 +91,13 @@ GROUND_CUT_M = .25             # inside points must sit this far above the box b
 LIDAR_MAX_DT_S = .06           # nearest sweep must be within 60 ms of the camera frame (LIDAR_TOP runs at 20 Hz)
 EGO_HITS = dict(x=[-3.1, 4.4], y=1.7, z=2.5)  # probe.EGO_BOX grown 0.5 m: our own car's lidar returns are dropped
 # (a list, not a tuple: zone_settings is compared with its own JSON reload; zone_settings also normalises via JSON)
-SLOT_MIN_CELLS = 4             # a latent slot counts as supported with >= 4 surviving weight-2.5 cells
 NEAR = 0.2                     # box faces clipped at 0.2 m, as mrv.carmap.paint_box
 MAX_RANGE_M = probe.MAX_RANGE_M
-PAD = 32                       # mesh render margin (px at 512x288) for the off-centre principal point
+PAD = 32 if WH == BASE_WH else 52  # mesh render margin (32 px at 512x288, scaled) for the off-centre principal point
 SCALE = 2                      # mesh supersampling, as the probe
 U3000 = probe.U3000
 PROBE_ROOT = Path("runs/realook/car_probe")
-TAG = "carft2"                 # fresh roots: nothing from the cancelled carft prep (3771156-59) is reused
+TAG = "carft2" if WH == BASE_WH else "carft832"  # fresh roots per size; nothing from the 512 prep is reused
 CATEGORY = {  # nuScenes category -> detection label (nuscenes.eval.detection.utils, plus emergency vehicles)
     "vehicle.car": "car", "vehicle.emergency.police": "car", "vehicle.truck": "truck",
     "vehicle.emergency.ambulance": "truck", "vehicle.bus.bendy": "bus", "vehicle.bus.rigid": "bus",
@@ -126,11 +141,91 @@ def ego_pose_of(center, rotation_matrix, wlh, world_to_ego):
                 w=w, l=l, h=h, zb=float(centre[2] - h / 2))
 
 
-def scaled_intrinsic(k, width):
-    """Camera matrix for the 512 px wide pair frames (realook_pairs: k[:2] *= W / photo.width)."""
+def photo_box(width, height):
+    """(crop box in photo pixels, scale) taking a width x height photo to W x H with square pixels: the central crop of
+    aspect W / H, then a uniform resize. 512x288 from 1600x900: no crop, x0.32 (realook_pairs); 832x480: (20, 0, 1580,
+    900), x8/15."""
+    if width * H >= height * W:
+        cw = height * W / H
+        return (float((width - cw) / 2), 0.0, float((width + cw) / 2), float(height)), W / cw
+    ch = width * H / W
+    return (0.0, float((height - ch) / 2), float(width), float((height + ch) / 2)), W / width
+
+
+def scaled_intrinsic(k, width, height):
+    """Camera matrix for the W x H training frames of a width x height photo (crop, then scale; continuous pixel
+    coordinates, as realook_pairs' k[:2] *= W / photo.width, which it equals at 512x288)."""
+    (x0, y0, _, _), scale = photo_box(width, height)
     k = np.asarray(k, float).copy()
-    k[:2] *= W / width
+    k[0, 2] -= x0
+    k[1, 2] -= y0
+    k[:2] *= scale
     return k
+
+
+def pair_box():
+    """The training crop in pair-grid (512x288) pixel coordinates: (6.4, 0, 505.6, 288) for 832x480."""
+    (x0, y0, x1, y1), _ = photo_box(*PHOTO_WH)
+    s = BASE_WH[0] / PHOTO_WH[0]
+    return (x0 * s, y0 * s, x1 * s, y1 * s)
+
+
+LINEAR = W / (pair_box()[2] - pair_box()[0])  # pair-grid px -> training px (1 at 512x288, 5/3 at 832x480)
+AREA = LINEAR ** 2                            # pixel / latent-cell counts scale with this (1 or 2.78)
+SLOT_MIN_CELLS = round(4 * AREA)  # a latent slot counts as supported with >= this many surviving weight-2.5 cells
+#                                   (4 at 512x288, 11 at 832x480: the same strictness in picture area)
+
+
+def to_train_grid(frames, kind):
+    """Pair-grid frames [F,288,512(,3)] -> [F,H,W(,3)] through the training crop. kind: 'rgb' / 'alpha' (uint8,
+    bilinear: the pilot's upscaled-control rule) or 'mask' (bool, nearest). Identity at 512x288."""
+    if WH == BASE_WH:
+        return frames
+    if frames.shape[1:3] != (BASE_WH[1], BASE_WH[0]):
+        raise ValueError(f"pair frames {frames.shape} are not 512x288")
+    box = pair_box()
+    out = []
+    for frame in frames:
+        if kind == "mask":
+            image = Image.fromarray(frame.astype(np.uint8) * 255).resize((W, H), Image.Resampling.NEAREST, box=box)
+            out.append(np.asarray(image) > 127)
+        elif kind in ("rgb", "alpha"):
+            if frame.dtype != np.uint8:
+                raise ValueError(f"{kind} frames must be uint8")
+            out.append(np.asarray(Image.fromarray(frame).resize((W, H), Image.Resampling.BILINEAR, box=box)))
+        else:
+            raise ValueError(kind)
+    return np.stack(out)
+
+
+def photo_frames(dataroot, files):
+    """Real CAM_FRONT photos at full resolution -> [F,H,W,3] training targets (LANCZOS over the crop box; at 512x288
+    exactly realook_pairs' target resize)."""
+    out = []
+    for name in files:
+        with Image.open(dataroot / name) as photo:
+            box, _ = photo_box(photo.width, photo.height)
+            out.append(np.asarray(photo.convert("RGB").resize((W, H), Image.Resampling.LANCZOS, box=box)))
+    return np.stack(out)
+
+
+def train_pair(a, clip, zones_meta=None):
+    """One pair clip on the training grid: control rgb / alpha / chase_alpha / moving through the crop (at 832x480 an
+    upscale of the 512 splat render, as the pilot's upscaled control) and the target: at 512x288 the pair's own photo,
+    otherwise the full-resolution photos re-read from the devkit files recorded by the zones stage (never an upscale)."""
+    with np.load(a.pairs / f"{clip}.npz") as pair_file:
+        pair = {key: pair_file[key] for key in ("rgb", "alpha", "target", "chase_alpha", "moving")}
+        meta = json.loads(str(pair_file["meta"]))
+    if WH == BASE_WH:
+        return pair, meta
+    if zones_meta is None:
+        with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
+            zones_meta = json.loads(str(zone_file["meta"]))
+    out = {key: to_train_grid(pair[key], kind) for key, kind in (("rgb", "rgb"), ("alpha", "alpha"),
+                                                                 ("chase_alpha", "alpha"), ("moving", "mask"))}
+    out["target"] = photo_frames(a.dataroot, zones_meta["files"])
+    out["target512"] = pair["target"]
+    return out, meta
 
 
 def to_camera(points, ego_to_cam):
@@ -277,7 +372,7 @@ def clip_frame_zones(poses, ego_to_cam, k, dilate_px, lidar=None):
 
 def photo_error(path, frame):
     with Image.open(path) as photo:
-        resized = np.asarray(photo.convert("RGB").resize((W, H), Image.Resampling.LANCZOS))
+        resized = np.asarray(photo.convert("RGB").resize((frame.shape[1], frame.shape[0]), Image.Resampling.LANCZOS))
     return float(np.abs(resized.astype(np.int16) - frame.astype(np.int16)).mean())
 
 
@@ -298,10 +393,11 @@ def _zone_settings(a):
             "bracketing": "keyframe, or annotated on both bracketing keyframes; visibility / lidar_pts = min",
             "static_weight": a.static_weight, "precedence": "moving and weight-0 cells win (example_weight)",
             "box_dilate_px": a.box_dilate_px, "near": NEAR, "max_range_m": MAX_RANGE_M, "ground": "gt box bottom",
+            "wh": list(WH), "slot_min_cells": SLOT_MIN_CELLS, "photo_box": photo_box(*PHOTO_WH),
             "code": probe.code_digest([clip_zones, clip_frame_zones, gate_failures, is_target, add_evidence,
                                        in_image_share, view_points, frame_lidar, world_to_ego_of, pinhole_instance_map,
                                        ego_pose_of, pinhole_uv, scaled_intrinsic, series, frame_boxes, example_weight,
-                                       latent_cells], ["mrv.carmap"])}
+                                       latent_cells, photo_box, to_train_grid], ["mrv.carmap"])}
 
 
 def world_to_ego_of(nusc, sd):
@@ -309,15 +405,8 @@ def world_to_ego_of(nusc, sd):
     return np.linalg.inv(transform(pose["rotation"], pose["translation"]))
 
 
-def frame_boxes(nusc, sd, cam_to_ego):
-    """Redraw-label devkit boxes at this sample_data's time, as probe pose dicts in its ego frame. Off keyframes the
-    devkit interpolates between the previous and the next keyframe but hands back the NEXT annotation, and a track
-    that only appears at the next keyframe comes back unmoved. 'bracketed' = the frame is a keyframe, or the instance
-    is annotated on both bracketing keyframes; visibility / lidar_pts are then the minimum over both annotations
-    (visibility_next / lidar_pts_next keep the later one, the cancelled rule)."""
-    from path3_mesh_control import ASSET, VEHICLES, vehicle_size
-
-    world_to_ego = world_to_ego_of(nusc, sd)
+def annotated_boxes(nusc, sd):
+    """Devkit boxes with the annotations bracketing the exposure (one annotation on keyframes)."""
     sample = nusc.get("sample", sd["sample_token"])
     if sd["is_key_frame"]:
         before = None
@@ -325,16 +414,26 @@ def frame_boxes(nusc, sd, cam_to_ego):
         prev = nusc.get("sample", sample["prev"]) if sample["prev"] else None
         before = {} if prev is None or not prev["timestamp"] <= sd["timestamp"] <= sample["timestamp"] else \
             {ann["instance_token"]: ann for ann in (nusc.get("sample_annotation", t) for t in prev["anns"])}
-    poses = []
     for box in nusc.get_boxes(sd["token"]):
-        label = CATEGORY.get(box.name)
-        if label not in LABELS:
-            continue
         ann = nusc.get("sample_annotation", box.token)
         if ann["sample_token"] != sample["token"]:
             raise ValueError(f"{sd['token']}: devkit box from sample {ann['sample_token']}, not {sample['token']}")
         anns = [ann] if before is None else [ann] + ([before[ann["instance_token"]]]
                                                       if ann["instance_token"] in before else [])
+        yield box, anns, before is None
+
+
+def frame_boxes(nusc, sd, cam_to_ego):
+    """Redraw-label boxes with keyframe evidence and poses in the exposure's ego frame."""
+    from path3_mesh_control import ASSET, VEHICLES, vehicle_size
+
+    world_to_ego = world_to_ego_of(nusc, sd)
+    poses = []
+    for box, anns, key in annotated_boxes(nusc, sd):
+        label = CATEGORY.get(box.name)
+        if label not in LABELS:
+            continue
+        ann = anns[0]
         speed = float(np.linalg.norm(nusc.box_velocity(box.token)[:2]))
         pose = ego_pose_of(box.center, box.orientation.rotation_matrix, box.wlh, world_to_ego)
         if math.hypot(pose["x"] - cam_to_ego[0, 3], pose["y"] - cam_to_ego[1, 3]) > MAX_RANGE_M:
@@ -344,7 +443,7 @@ def frame_boxes(nusc, sd, cam_to_ego):
                     model=vehicle_size(pose["l"]) if asset in VEHICLES else asset,
                     speed=None if not math.isfinite(speed) else round(speed, 3),
                     static=bool(math.isfinite(speed) and speed <= STATIC_SPEED),
-                    key=before is None, bracketed=before is None or len(anns) == 2,
+                    key=key, bracketed=key or len(anns) == 2,
                     visibility=min(int(x["visibility_token"] or 0) for x in anns),
                     lidar_pts=min(int(x["num_lidar_pts"]) for x in anns),
                     visibility_next=int(ann["visibility_token"] or 0), lidar_pts_next=int(ann["num_lidar_pts"]))
@@ -383,7 +482,7 @@ def clip_zones(path):
             return meta["stats"]
     with np.load(path) as clip:
         meta = json.loads(str(clip["meta"]))
-        target, moving = clip["target"], clip["moving"]
+        target, moving = clip["target"], to_train_grid(clip["moving"], "mask")
     if f"{meta['scene']}_{meta['start']:03d}" != path.stem:
         return {"clip": path.stem, "error": "clip name and meta disagree"}
     scene = by_name[meta["scene"]]
@@ -404,7 +503,7 @@ def clip_zones(path):
     for i, sd in enumerate(sds):
         cs = nusc.get("calibrated_sensor", sd["calibrated_sensor_token"])
         cam_to_ego[i] = transform(cs["rotation"], cs["translation"])
-        ks[i] = scaled_intrinsic(cs["camera_intrinsic"], sd["width"])
+        ks[i] = scaled_intrinsic(cs["camera_intrinsic"], sd["width"], sd["height"])
         poses = frame_boxes(nusc, sd, cam_to_ego[i])
         lidar, sweep = frame_lidar(nusc, a.dataroot, stream, times, sd)
         sweeps.append(sweep)
@@ -449,7 +548,8 @@ def clip_zones(path):
              "legacy_high_cells_pedestrian": int((legacy_strong & latent_cells(legacy_ped)).sum()),
              "legacy_targets_per_frame": per_frame(legacy_target)}
     record = dict(clip=path.stem, scene=meta["scene"], start=meta["start"], tokens=[sd["token"] for sd in sds],
-                  lidar_tokens=sweeps, pair_sha256=pair_sha, settings=settings, stats=stats)
+                  files=[sd["filename"] for sd in sds], photo_wh=[[sd["width"], sd["height"]] for sd in sds],
+                  wh=list(WH), lidar_tokens=sweeps, pair_sha256=pair_sha, settings=settings, stats=stats)
     probe.atomic_npz(out, ids=ids, car=car, high=high, high_ped=high_ped, zero=zero, weight=weight,
                      cam_to_ego=cam_to_ego, k=ks, poses=np.array(json.dumps(frames)), meta=np.array(json.dumps(record)))
     return stats
@@ -561,6 +661,9 @@ def stage_select(a):
     if summary["settings"] != zone_settings(a):
         raise SystemExit("zones/summary.json was built with other zone settings or code: rerun zones")
     old_names = [p.stem for p in sorted(a.old_cache.glob("*.pt"))]
+    if WH != BASE_WH:  # old clips are re-encoded from their full-resolution photos: they need a good zones record
+        good = {s_["clip"] for s_ in summary["clips"] if "error" not in s_}
+        old_names = [name for name in old_names if name in good]
     if len(old_names) < 50:
         raise SystemExit(f"only {len(old_names)} old cache files in {a.old_cache}")
     hints, old = choose(summary["clips"], old_names, a)
@@ -574,7 +677,7 @@ def stage_select(a):
     stray = sorted(p.name for p in a.cache.iterdir() if p.name not in wanted and not p.name.startswith("."))
     if stray:
         raise SystemExit(f"{a.cache} holds files outside this selection ({stray[:3]}...): use a fresh --cache")
-    for clip in old:
+    for clip in old if WH == BASE_WH else ():  # 832: old entries are re-encoded by the encode stage
         link = a.cache / f"old_{clip}.pt"
         source = Path(os.path.relpath((a.old_cache / f"{clip}.pt").resolve(), a.cache.resolve()))
         if link.is_symlink() and Path(os.readlink(link)) == source:
@@ -582,7 +685,7 @@ def stage_select(a):
         link.unlink(missing_ok=True)
         link.symlink_to(source)
     support = support_by_hint(summary["clips"], hints)
-    record = {"settings": summary["settings"], "seed": a.seed, "min_high_cells": a.min_high_cells,
+    record = {"settings": summary["settings"], "wh": list(WH), "seed": a.seed, "min_high_cells": a.min_high_cells,
               "min_high_slots": a.min_high_slots, "mesh_share": a.mesh_share, "old_share": a.old_share,
               "static_weight": a.static_weight, "old_cache": str(a.old_cache), "cache": str(a.cache),
               "support": support, "car": [{"clip": clip, "hint": hint} for clip, hint in hints], "old": old}
@@ -676,10 +779,9 @@ def stage_sheet(a):
     picks = [order[int(j)] for j in np.linspace(0, len(order) - 1, min(a.sheet_rows, len(order)))]
     rows = []
     for clip in picks:
-        with np.load(a.pairs / f"{clip}.npz") as pair_file:
-            pair = {key: pair_file[key] for key in ("rgb", "alpha", "target", "chase_alpha")}
         with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
             zones = {key: zone_file[key] for key in zone_file.files}
+        pair, _ = train_pair(a, clip, json.loads(str(zones["meta"])))
         coverage = pair_coverage(pair, False)
         slot = int(np.argmax((zones["weight"] == np.float32(a.static_weight)).sum(axis=(1, 2))))
         i = 0 if slot == 0 else 4 * slot - 1  # a middle frame of the strongest latent slot
@@ -779,7 +881,7 @@ LENS_PROBE = np.array([(x, y, z) for x in (8., 14., 30.) for y in (-4., 0., 4.) 
 
 
 def mesh_renderer_digest():
-    return probe.code_digest([stage_mesh, render_window, panda_camera_rows, probe.place_mesh, probe.resolve_coverage],
+    return probe.code_digest([render_meshes, render_window, panda_camera_rows, probe.place_mesh, probe.resolve_coverage],
                              ["path3_mesh_control"], dict(pad=PAD, scale=SCALE, wh=(W, H)))
 
 
@@ -787,12 +889,6 @@ def stage_mesh(a):
     """MetaDrive meshes (path3_mesh_control.load_models, as the probe) at the GT boxes of every frame, seen by the
     clip's TARGET camera (calibrated CAM_FRONT, pinhole k), 2x supersampled with path3's foreground matte. The lens
     is checked per clip against the pinhole projection the zones use (max error <= --max-lens-error px)."""
-    from metadrive.component.sensors.rgb_camera import RGBCamera
-    from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
-    from metadrive.envs.scenario_env import ScenarioEnv
-    from panda3d.core import BitMask32, LMatrix4f, NodePath, Point2, Point3, loadPrcFileData
-    import path3_mesh_control as p3
-
     selection = load_selection(a)
     clips = [c["clip"] for c in selection["car"] if c["hint"] == "mesh"][a.shard::a.shards]
     renderer = mesh_renderer_digest()
@@ -804,8 +900,25 @@ def stage_mesh(a):
             with np.load(out) as old:
                 if probe.read_identity(old) == identity:
                     continue
-        todo.append((clip, identity, out))
+
+        def source(clip=clip):
+            with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
+                return zone_file["cam_to_ego"], zone_file["k"], json.loads(str(zone_file["poses"])), {}
+        todo.append((clip, identity, out, source))
     print(f"MESH {len(todo)} of {len(clips)} clips to render", flush=True)
+    render_meshes(a, todo)
+
+
+def render_meshes(a, todo):
+    """todo: [(name, identity, out path, source() -> (cam_to_ego [F,4,4], k [F,3,3], poses per frame, extra arrays))].
+    Each frame: the MetaDrive mesh of every pose (bottom at its zb) through that frame's pinhole camera (OpenCV axes,
+    ego frame), lens-checked against pinhole_uv; -> out npz with fg [F,H,W,3], cov [F,H,W] (+ extra arrays)."""
+    from metadrive.component.sensors.rgb_camera import RGBCamera
+    from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
+    from metadrive.envs.scenario_env import ScenarioEnv
+    from panda3d.core import BitMask32, LMatrix4f, NodePath, Point2, Point3, loadPrcFileData
+    import path3_mesh_control as p3
+
     if not todo:
         return
     loadPrcFileData("", "load-display p3headlessgl")
@@ -855,14 +968,13 @@ def stage_mesh(a):
                           if ok else (np.nan, np.nan))
             return np.array(uv)
 
-        for clip, identity, out in todo:
-            with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
-                cam_to_ego, ks = zone_file["cam_to_ego"], zone_file["k"]
-                frames = json.loads(str(zone_file["poses"]))
-            fg = np.zeros((FRAMES, H, W, 3), np.uint8)
-            cov = np.zeros((FRAMES, H, W), np.uint8)
+        for clip, identity, out, source in todo:
+            cam_to_ego, ks, frames, extra = source()
+            count = len(frames)
+            fg = np.zeros((count, H, W, 3), np.uint8)
+            cov = np.zeros((count, H, W), np.uint8)
             clip_error = 0.0
-            for i in range(FRAMES):
+            for i in range(count):
                 (_, _), offset, (hfov, vfov) = render_window(ks[i])
                 camera.lens.setFov(hfov, vfov)
                 rows, position = panda_camera_rows(cam_to_ego[i])
@@ -907,7 +1019,7 @@ def stage_mesh(a):
                 fg[i], cov[i] = probe.resolve_coverage(rgb[crop], samples[crop] > 127, SCALE)
             worst = max(worst, clip_error)
             probe.atomic_npz(out, fg=fg, cov=cov, lens_error_px=np.float32(clip_error),
-                             identity=np.array(json.dumps(identity, sort_keys=True)))
+                             identity=np.array(json.dumps(identity, sort_keys=True)), **extra)
             print(f"MESH_OK {clip} lens_error_px={clip_error:.3f}", flush=True)
     finally:
         close_engine()
@@ -923,10 +1035,9 @@ def stage_mesh_sheet(a):
     picks = [clips[int(j)] for j in np.linspace(0, len(clips) - 1, min(a.sheet_rows, len(clips)))]
     tiles = []
     for clip in picks:
-        with np.load(a.pairs / f"{clip}.npz") as pair_file:
-            pair = {key: pair_file[key] for key in ("rgb", "alpha", "target", "chase_alpha")}
         with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
             zones = {key: zone_file[key] for key in zone_file.files}
+        pair, _ = train_pair(a, clip, json.loads(str(zones["meta"])))
         with np.load(a.root / "mesh" / f"{clip}.npz") as mesh_file:
             mesh = {key: mesh_file[key] for key in ("fg", "cov")}
         i = int(np.argmax(zones["high"].mean(axis=(1, 2))))
@@ -947,9 +1058,22 @@ def stage_mesh_sheet(a):
 
 # ---------------------------------------------------------------------------------------------------- stage: encode
 def encode_check(vae, encode_context, rgb, coverage, cached_context):
-    """First clip of a shard: the 3-zone packer with no car == vace_aligned.encode_context exactly (same VAE call
-    inputs), and our recomputed old-style context matches the cached one up to bf16 / GPU noise."""
+    """First clip of a shard: the 3-zone packer with no car == vace_aligned.encode_context, and our recomputed old-style
+    context matches the cached one up to bf16 / GPU noise.
+
+    The two differ in ONE place only: where the pixels are scaled. The probe packer (the eval / inference packer, which
+    the probe's render digest pins, so it stays as it is) builds video = rgb / 127.5 - 1 on the CPU (true float32
+    division); encode_context builds it on vae.device, and CUDA divides a tensor by a scalar as a * (1 / b), which can
+    land one float32 ULP away. After the bf16 cast in prepare_video_latents that is still visible for uint8 127
+    (-0.0039368 vs -0.0039063), so a splat with 127s gives a context one bf16 step off in a few cells. Hence:
+      1. CPU pixel rule: packer video / mask == encode_context's rule, bit-exact (true division on both).
+      2. Same VAE inputs -> same context: the (video, mask) encode_context hands prepare_video_latents, re-packed with
+         probe.pack_context, gives encode_context's context bit-exactly (identical packing ops, device and dtype).
+      3. Device inputs: packer mask == encode_context's mask; packer video within 2 float32 ULPs (2**-22) of it.
+      4. The packer's own context (what training stores and eval computes) vs encode_context: bit-exact when the VAE
+         inputs are identical; otherwise mean |diff| <= 1e-3 and max |diff| <= 4 VAE-dtype ULPs at the context scale."""
     import torch
+    from diffusers import WanVACEPipeline
 
     video_a, mask_a = probe.three_zone_video_mask(rgb, coverage, np.zeros_like(coverage), np.zeros_like(rgb))
     video_b = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float().div_(127.5).sub_(1)
@@ -957,25 +1081,63 @@ def encode_check(vae, encode_context, rgb, coverage, cached_context):
     video_b.masked_fill_(mask_b.bool(), 0)
     if not (torch.equal(video_a, video_b) and torch.equal(mask_a, mask_b)):
         raise SystemExit("3-zone packer inputs differ from vace_aligned.encode_context with no car zone")
-    fresh = encode_context(vae, rgb, coverage).float().cpu()
-    no_car = probe.encode_3zone_context(vae, rgb, coverage, np.zeros_like(coverage), np.zeros_like(rgb)).float().cpu()
-    same = float((fresh - no_car).abs().max())  # identical VAE inputs; only GPU kernel nondeterminism may remain
-    if same > 1e-2:
-        raise SystemExit(f"no-car 3-zone context differs from encode_context by {same}")
-    diff = (fresh.to(torch.bfloat16).float() - cached_context.float()).abs()
-    print(f"ENCODE_CHECK packer inputs identical; no-car 3-zone vs encode_context max {same:.2e}; vs cached old "
-          f"context mean {diff.mean():.5f} max {diff.max():.4f}", flush=True)
+    seen = []
+    native = WanVACEPipeline.prepare_video_latents
+
+    def capture(codec, video, mask, *args, **kwargs):
+        seen.append((video.detach().clone(), mask.detach().clone()))
+        return native(codec, video, mask, *args, **kwargs)
+
+    with torch.no_grad():
+        WanVACEPipeline.prepare_video_latents = capture
+        try:
+            fresh = encode_context(vae, rgb, coverage)
+        finally:
+            WanVACEPipeline.prepare_video_latents = native
+        if len(seen) != 1:
+            raise SystemExit(f"encode_context called prepare_video_latents {len(seen)} times, expected once")
+        video_dev, mask_dev = seen[0]
+        if not torch.equal(probe.pack_context(vae, video_dev, mask_dev), fresh):
+            raise SystemExit("probe.pack_context differs from encode_context on identical VAE inputs")
+        ours_video, ours_mask = video_a.to(video_dev.device), mask_a.to(mask_dev.device)
+        if not torch.equal(ours_mask, mask_dev):
+            raise SystemExit("3-zone packer mask differs from encode_context's mask on the device")
+        pixel = float((ours_video - video_dev).abs().max())
+        if pixel > 2 ** -22:
+            raise SystemExit(f"3-zone packer pixels differ from encode_context's by {pixel:.3g} (> 2 float32 ULPs)")
+        flipped = int((ours_video.to(vae.dtype) != video_dev.to(vae.dtype)).sum())
+        no_car = probe.encode_3zone_context(vae, rgb, coverage, np.zeros_like(coverage), np.zeros_like(rgb))
+    if flipped == 0 and not torch.equal(no_car, fresh):
+        raise SystemExit("no-car 3-zone context differs from encode_context although the VAE inputs are identical")
+    gap = (fresh.float() - no_car.float()).abs()
+    scale = float(fresh.float().abs().max())
+    ulp = torch.finfo(fresh.dtype).eps * 2.0 ** math.floor(math.log2(scale)) if scale > 0 else 0.0
+    if gap.max() > 4 * ulp or gap.mean() > 1e-3:
+        raise SystemExit(f"no-car 3-zone context differs from encode_context by max {float(gap.max()):.3g} "
+                         f"(> 4 x {ulp:.3g}, the {fresh.dtype} ULP at |context| {scale:.3g}) or mean "
+                         f"{float(gap.mean()):.3g} (> 1e-3); {flipped} VAE input values differ")
+    diff = (fresh.cpu().to(torch.bfloat16).float() - cached_context.float()).abs() if cached_context is not None \
+        else torch.zeros(1)
+    print(f"ENCODE_CHECK packer inputs identical on CPU; pack_context == encode_context on identical inputs; device "
+          f"pixels within {pixel:.2g} ({flipped} {vae.dtype} input values differ: CUDA scalar division); no-car 3-zone "
+          f"vs encode_context max {float(gap.max()):.3g} ({float(gap.max()) / ulp if ulp else 0:.0f} ULP at |context| "
+          f"{scale:.3g}) mean {float(gap.mean()):.2e}, {int((gap > 0).sum())} of {gap.numel()} values; vs cached old "
+          f"context mean {diff.mean():.5f} max {diff.max():.4f}{'' if cached_context is not None else ' (none at this size)'}",
+          flush=True)
     if diff.mean() > .05:
         raise SystemExit("recomputed old-style context is far from the cached one: wrong pair / cache pairing")
+    return flipped
 
 
 def encode_code_digest():
     """Everything besides the inputs that decides a car_<clip>.pt: packer, hints, weights, codec loader, constants."""
     import train_vace_sim
 
-    return probe.code_digest([stage_encode, encode_check, example_inputs, mesh_hint, example_weight, latent_cells,
-                              pair_coverage, train_vace_sim.load_codec, train_vace_sim.atomic_save],
-                             ["realook_car_probe", "vace_aligned"], dict(keep=KEEP, frames=FRAMES, wh=(W, H)))
+    return probe.code_digest([stage_encode, encode_one, encode_check, example_inputs, mesh_hint, example_weight,
+                              latent_cells, pair_coverage, train_pair, to_train_grid, photo_frames, photo_box,
+                              train_vace_sim.load_codec, train_vace_sim.atomic_save, train_vace_sim.as_video],
+                             ["realook_car_probe", "vace_aligned", "mrv.wan_cond"],
+                             dict(keep=KEEP, frames=FRAMES, wh=(W, H)))
 
 
 def example_identity(a, clip, kind, code):
@@ -984,7 +1146,7 @@ def example_identity(a, clip, kind, code):
     zones = a.root / "zones" / f"{clip}.npz"
     with np.load(zones) as zone_file:
         record = json.loads(str(zone_file["meta"]))
-    identity = {"clip": clip, "hint": kind, "pair_sha256": probe.sha256_file(a.pairs / f"{clip}.npz"),
+    identity = {"clip": clip, "hint": kind, "wh": list(WH), "pair_sha256": probe.sha256_file(a.pairs / f"{clip}.npz"),
                 "old_sha256": probe.sha256_file(a.old_cache / f"{clip}.pt"), "zones_sha256": probe.sha256_file(zones),
                 "mesh_sha256": probe.sha256_file(a.root / "mesh" / f"{clip}.npz") if kind == "mesh" else None,
                 "settings_sha256": probe.digest(zone_settings(a), a.min_colour_px), "code_sha256": code}
@@ -1004,15 +1166,20 @@ def cached_identity(path):
 
 
 def stage_encode(a):
+    """car_<clip>.pt for every selected car clip; at 832x480 also old_<clip>.pt for the old-pair mix (same examples
+    as the 512 cache: same clips, same hole-augmentation draw, re-encoded on the 832 grid from the real photos)."""
     import torch
-    from train_vace_sim import atomic_save, load_codec
+    from train_vace_sim import load_codec
     from vace_aligned import encode_context
 
     probe.check_env()
     selection = load_selection(a)
     if Path(selection["cache"]).resolve() != a.cache.resolve():
         raise SystemExit(f"selection.json targets {selection['cache']}, not {a.cache}")
-    car = selection["car"][a.shard::a.shards]
+    items = [(c["clip"], c["hint"]) for c in selection["car"]]
+    if WH != BASE_WH:
+        items += [(clip, "old") for clip in selection["old"]]
+    items = items[a.shard::a.shards]
     device = torch.device(os.environ.get("MRV_CARFT_DEVICE", "cuda"))
     dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16) \
         if device.type == "cuda" else torch.float32
@@ -1021,56 +1188,86 @@ def stage_encode(a):
     renderer = mesh_renderer_digest()
     checked = False
     done = kept = 0
-    for item in car:
-        clip, kind = item["clip"], item["hint"]
-        out = a.cache / f"car_{clip}.pt"
+    a.cache.mkdir(parents=True, exist_ok=True)
+    for clip, kind in items:
+        out = a.cache / f"{'old' if kind == 'old' else 'car'}_{clip}.pt"
         identity = example_identity(a, clip, kind, code)
         current = out.exists() and not a.force and cached_identity(out) == identity
         if current and checked:
             kept += 1
             continue
-        old = torch.load(a.old_cache / f"{clip}.pt", map_location="cpu", weights_only=True)
-        with np.load(a.pairs / f"{clip}.npz") as pair_file:
-            pair = {key: pair_file[key] for key in ("rgb", "alpha", "target", "chase_alpha", "moving")}
-            meta = json.loads(str(pair_file["meta"]))
-        if (old["meta"]["scene"], old["meta"]["start"]) != (meta["scene"], meta["start"]):
-            raise SystemExit(f"{clip}: old cache entry belongs to {old['meta']['scene']} {old['meta']['start']}")
-        augmented = bool(old["meta"]["hole_augmented"])
-        with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
-            zones = {key: zone_file[key] for key in zone_file.files}
-        mesh = None
-        if kind == "mesh":
-            mesh_path = a.root / "mesh" / f"{clip}.npz"
-            with np.load(mesh_path) as mesh_file:
-                if probe.read_identity(mesh_file) != {"zones_sha256": identity["zones_sha256"], "renderer": renderer}:
-                    raise SystemExit(f"{mesh_path} is not bound to the current zones / mesh renderer: rerun mesh")
-                mesh = {key: mesh_file[key] for key in ("fg", "cov")}
-        rgb, coverage, car_zone, hint, valid = example_inputs(pair, zones, mesh, kind, augmented, a.min_colour_px)
         if not checked:
-            encode_check(vae, encode_context, rgb, coverage, old["context"])
+            encode_one(a, vae, clip, kind, identity, renderer, None, check=encode_context)
             checked = True
             if current:
                 kept += 1
                 continue
+        encode_one(a, vae, clip, kind, identity, renderer, out)
+        done += 1
+        if done % 25 == 0:
+            print(f"ENCODED {done} last={clip} hint={kind}", flush=True)
+    print(f"ENCODE_DONE shard {a.shard}/{a.shards} encoded {done}, kept {kept} identity-matched, of {len(items)}"
+          f"{' (--force: nothing kept)' if a.force else ''}", flush=True)
+
+
+def encode_one(a, vae, clip, kind, identity, renderer, out, check=None):
+    """One cache entry. x0: the old cache's latent at 512x288; at 832x480 the Wan latent of the real photos (cropped
+    and resized from 1600x900). context: the 3-zone packer (car clips) or vace_aligned.encode_context (old clips) on
+    the splat control (upscaled through the crop at 832x480) with the old entry's hole-augmentation draw.
+    check: run encode_check (packer parity) on this clip instead of writing it."""
+    import torch
+    from mrv.wan_cond import wan_encode
+    from train_vace_sim import as_video, atomic_save
+    from vace_aligned import encode_context
+
+    old = torch.load(a.old_cache / f"{clip}.pt", map_location="cpu", weights_only=True)
+    with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
+        zones = {key: zone_file[key] for key in zone_file.files}
+    pair, meta = train_pair(a, clip, json.loads(str(zones["meta"])))
+    if (old["meta"]["scene"], old["meta"]["start"]) != (meta["scene"], meta["start"]):
+        raise SystemExit(f"{clip}: old cache entry belongs to {old['meta']['scene']} {old['meta']['start']}")
+    augmented = bool(old["meta"]["hole_augmented"])
+    mesh = None
+    if kind == "mesh":
+        mesh_path = a.root / "mesh" / f"{clip}.npz"
+        with np.load(mesh_path) as mesh_file:
+            if probe.read_identity(mesh_file) != {"zones_sha256": identity["zones_sha256"], "renderer": renderer}:
+                raise SystemExit(f"{mesh_path} is not bound to the current zones / mesh renderer: rerun mesh")
+            mesh = {key: mesh_file[key] for key in ("fg", "cov")}
+    if kind == "old":
+        empty = {"car": np.zeros((FRAMES, H, W), bool)}
+        rgb, coverage, car_zone, hint, valid = example_inputs(pair, empty, None, "splat", augmented, a.min_colour_px)
+    else:
+        rgb, coverage, car_zone, hint, valid = example_inputs(pair, zones, mesh, kind, augmented, a.min_colour_px)
+    if check is not None:
+        encode_check(vae, check, rgb, coverage, old["context"] if WH == BASE_WH else None)
+        return
+    latent = (5, H // 8, W // 8)
+    if kind == "old":
+        empty = np.zeros((FRAMES, H, W), bool)
+        weight = example_weight(pair["moving"], empty, empty, a.static_weight)
+        context = encode_context(vae, rgb, coverage).cpu().to(torch.bfloat16)
+    else:
         weight = example_weight(pair["moving"], zones["high"], zones["zero"], a.static_weight)
         if not np.array_equal(weight[0, 0], zones["weight"]):
             raise SystemExit(f"{clip}: loss weight differs from the zones stage's final weight (selection basis)")
         if not (weight == np.float32(a.static_weight)).sum() >= a.min_high_cells:
             raise SystemExit(f"{clip}: fewer than {a.min_high_cells} weight-{a.static_weight} cells; not eligible")
         context = probe.encode_3zone_context(vae, rgb, coverage, car_zone, hint, valid).cpu().to(torch.bfloat16)
-        if old["x0"].shape != (1, 16, 5, 36, 64) or context.shape != (1, 96, 5, 36, 64):
-            raise SystemExit(f"{clip}: unexpected latent shapes")
-        atomic_save({"x0": old["x0"], "context": context, "weight": torch.from_numpy(weight),
-                     "meta": dict(meta, hole_augmented=augmented, hint=kind, carft=True, identity=identity,
-                                  coverage=float(coverage.mean()), moving=float(pair["moving"].mean()),
-                                  redraw=float(car_zone.mean()), high=float(zones["high"].mean()),
-                                  zero=float(zones["zero"].mean()), hint_valid=float(valid.sum() / max(car_zone.sum(), 1)),
-                                  static_weight=a.static_weight)}, out)
-        done += 1
-        if done % 25 == 0:
-            print(f"ENCODED {done} last={clip} hint={kind} redraw={car_zone.mean():.3f}", flush=True)
-    print(f"ENCODE_DONE shard {a.shard}/{a.shards} encoded {done}, kept {kept} identity-matched, of {len(car)}"
-          f"{' (--force: nothing kept)' if a.force else ''}", flush=True)
+    if WH == BASE_WH:
+        x0 = old["x0"]
+    else:
+        with torch.no_grad():
+            x0 = wan_encode(vae, as_video(pair["target"], vae.device)).cpu().to(torch.bfloat16)
+    if tuple(x0.shape) != (1, 16, *latent) or tuple(context.shape) != (1, 96, *latent):
+        raise SystemExit(f"{clip}: unexpected latent shapes {tuple(x0.shape)} {tuple(context.shape)}")
+    atomic_save({"x0": x0, "context": context, "weight": torch.from_numpy(weight),
+                 "meta": dict(meta, hole_augmented=augmented, hint=kind, carft=kind != "old", identity=identity,
+                              wh=list(WH), coverage=float(coverage.mean()), moving=float(pair["moving"].mean()),
+                              redraw=float(car_zone.mean()), high=float(zones["high"].mean()) if kind != "old" else 0.0,
+                              zero=float(zones["zero"].mean()) if kind != "old" else 0.0,
+                              hint_valid=float(valid.sum() / max(car_zone.sum(), 1)),
+                              static_weight=a.static_weight)}, out)
 
 
 def stage_cache_check(a):
@@ -1093,16 +1290,20 @@ def stage_cache_check(a):
 
     def check(name):
         path = a.cache / name
-        if name.startswith("old_"):
+        if name.startswith("old_") and WH == BASE_WH:
             clip = name[4:-3]
             source = Path(os.path.relpath((a.old_cache / f"{clip}.pt").resolve(), a.cache.resolve()))
             if not path.is_symlink() or Path(os.readlink(path)) != source:
                 return name, "old entry is not a link to its old cache file", None, None
         payload = path.read_bytes()
         item = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
-        if item["x0"].shape != (1, 16, 5, 36, 64) or item["context"].shape != (1, 96, 5, 36, 64) or \
-                item["weight"].shape != (1, 1, 5, 36, 64):
+        latent = (5, H // 8, W // 8)
+        if tuple(item["x0"].shape) != (1, 16, *latent) or tuple(item["context"].shape) != (1, 96, *latent) or \
+                tuple(item["weight"].shape) != (1, 1, *latent):
             return name, "bad shapes", None, None
+        if name.startswith("old_") and WH != BASE_WH and \
+                item["meta"].get("identity") != example_identity(a, name[4:-3], "old", code):
+            return name, "stale: identity differs from the current pair / zones / settings / code", None, None
         strong = None
         if name.startswith("car_"):
             clip = name[4:-3]
@@ -1253,6 +1454,495 @@ def stage_report(a):
     print(f"REPORT_OK step {a.step} -> {out_dir}", flush=True)
 
 
+# ---------------------------------------------------------------------------------------------------- 832 eval (chase)
+# The eval camera is the splat chase camera at W x H (mrv.chase_wh: 60 deg HFOV, square pixels, centred; 832x480:
+# fx = fy = 720.533, cy = 240), with the native camera-only DrivingForward control of the 832 pilot. Redraw zones are
+# the car probe's causal camera-only tracks (runs/realook/car_probe/tracks) projected into that camera; the mesh hint
+# is rendered by the same lens-checked MetaDrive pass as the training meshes. Arms per checkpoint step:
+#   baseline  fit-warm3e5 u3000, keep everywhere (no car lesson); the pilot's eval-native832-<scene> render is reused
+#             when its whole render identity matches, otherwise rendered once and kept under eval/baseline/
+#   b1        step N, car zones redrawn from the splat hint      c2  step N, car zones redrawn from the tinted mesh
+FFGS832 = Path("runs/realook/native832/ffgs-832x480")
+NOISE832 = Path("runs/realook/noise_seed0_832x480.pt")
+PILOT832 = Path("runs/realook/native832")
+SPRITE832 = Path("runs/realook/native832/sprite_832x480.npz")
+EVAL_ARMS = {"baseline": ("u3000", None), "b1": ("step", "splat"), "c2": ("step", "mesh")}
+EVAL_LABELS = {"baseline": "u3000 · 832 baseline, no car lesson (keep everywhere)",
+               "b1": "STEP · car zone redraw, splat hint (B1)", "c2": "STEP · car zone redraw, tinted mesh (C2)"}
+
+
+def chase_camera():
+    from mrv.chase_wh import chase_cam_to_ego, k_full
+
+    return chase_cam_to_ego(), k_full(WH)
+
+
+def track_poses(ticks, tick):
+    """The probe's tracked boxes of one tick within detector range, standing on the road (its hints used ground
+    'zero'), in tracks order (pose index k = instance id in the masks)."""
+    return [dict(p, zb=0.0) for p in ticks.get(str(tick), []) if math.hypot(p["x"], p["y"]) <= MAX_RANGE_M]
+
+
+def load_eval_tracks(a, scene):
+    path = a.probe_root / "tracks" / f"{scene}.json"
+    record = json.loads(path.read_text())
+    if record.get("cull_rule") != probe.CULL_RULE:
+        raise SystemExit(f"{path}: not built under the probe's tail-corridor / ego cull rule")
+    if sorted(record.get("labels", [])) != sorted(LABELS):
+        raise SystemExit(f"{path}: labels {record.get('labels')} != {sorted(LABELS)}")
+    return record, probe.sha256_file(path)
+
+
+def eval_mesh_identity(tracks_sha, renderer):
+    return {"tracks_sha256": tracks_sha, "renderer": renderer, "camera": "chase", "wh": list(WH)}
+
+
+def stage_eval_mesh(a):
+    """envs/sim: MetaDrive meshes at the tracked boxes of every tracked tick, through the W x H chase camera."""
+    cam_to_ego, k = chase_camera()
+    renderer = mesh_renderer_digest()
+    todo = []
+    for scene in a.scenes:
+        record, tracks_sha = load_eval_tracks(a, scene)
+        identity = eval_mesh_identity(tracks_sha, renderer)
+        out = a.eval_root / "mesh" / f"{scene}.npz"
+        if out.exists() and not a.force:
+            with np.load(out) as old:
+                if probe.read_identity(old) == identity:
+                    print(f"EVAL_MESH_SKIP {scene} verified", flush=True)
+                    continue
+        ticks = sorted(map(int, record["ticks"]))
+
+        def source(record=record, ticks=ticks):
+            n = len(ticks)
+            return (np.repeat(cam_to_ego[None], n, 0), np.repeat(k[None], n, 0),
+                    [track_poses(record["ticks"], t) for t in ticks], {"ticks": np.array(ticks)})
+        todo.append((scene, identity, out, source))
+    render_meshes(a, todo)
+
+
+def draw_track_wires(image, poses, ego_to_cam, k):
+    draw = ImageDraw.Draw(image)
+    for pose in poses:
+        cam = to_camera(probe.pose_corners(pose, "detected"), ego_to_cam)
+        colour = probe.PALETTE[pose["id"] % len(probe.PALETTE)]
+        for i, j in probe.EDGES:
+            if cam[i, 2] > NEAR and cam[j, 2] > NEAR:
+                (u0, v0), (u1, v1) = pinhole_uv(cam[[i, j]], k)
+                if max(abs(u0), abs(u1), abs(v0), abs(v1)) < 4 * W:
+                    draw.line([(u0, v0), (u1, v1)], fill=colour, width=2)
+    return image
+
+
+def eval_control(a, scene):
+    """The pilot's native camera-only W x H control: (raw timeline, ticks, accepted, rgb, coverage, source record)."""
+    from vace_aligned import real_inputs
+
+    raw, rgb, coverage, _, source = real_inputs(a.ffgs832, scene, WH, "native", camera_only=True)
+    ticks = raw["ticks"].tolist()
+    if ticks != list(range(ticks[0], ticks[0] + len(ticks))):
+        raise SystemExit(f"{scene}: expected a contiguous timeline")
+    return raw, ticks, (raw["ok"] & ~raw["hard"]).numpy(), rgb, coverage, source
+
+
+def stage_eval_hints(a):
+    """.venv: per eval drive, car redraw zones (tracked boxes, depth-tested, dilated), splat-hint validity and the
+    tinted mesh hint (the probe's scene_hints rule on the chase camera), plus an alignment sheet."""
+    cam_to_ego, k = chase_camera()
+    ego_to_cam = np.linalg.inv(cam_to_ego)
+    renderer = mesh_renderer_digest()
+    rows = []
+    for scene in a.scenes:
+        record, tracks_sha = load_eval_tracks(a, scene)
+        raw, ticks, selected, rgb, coverage, source = eval_control(a, scene)
+        mesh_path = a.eval_root / "mesh" / f"{scene}.npz"
+        with np.load(mesh_path) as mesh_file:
+            if probe.read_identity(mesh_file) != eval_mesh_identity(tracks_sha, renderer):
+                raise SystemExit(f"{mesh_path} is not bound to the current tracks / renderer: rerun eval-mesh")
+            mesh = {key: mesh_file[key] for key in ("ticks", "fg", "cov", "lens_error_px")}
+        index = {int(t): i for i, t in enumerate(mesh["ticks"])}
+        n = len(ticks)
+        car = np.zeros((n, H, W), bool)
+        mesh_hint = np.zeros((n, H, W, 3), np.uint8)
+        mesh_valid = np.zeros((n, H, W), bool)
+        state = probe.ColourState()
+        fallbacks = 0
+        for i, tick in enumerate(ticks):
+            poses = track_poses(record["ticks"], tick)
+            if not poses:
+                continue
+            ids, _ = pinhole_instance_map([probe.pose_corners(p, "detected") for p in poses], ego_to_cam, k)
+            car[i] = probe.dilate(ids >= 0, a.box_dilate_px)
+            near = probe.nearest_ids(ids)
+            j = index.get(tick)
+            if j is None:
+                raise SystemExit(f"{scene} t{tick}: tracked tick without a mesh render")
+            visible = (mesh["cov"][j] >= 128) & car[i]
+            colours = {}
+            for kk, pose in enumerate(poses):
+                region = visible & (near == kk)
+                if region.any():
+                    colours[kk], fallback = state.update(
+                        pose["id"], probe.sample_colour(rgb[i], coverage[i], region, a.min_colour_px))
+                    fallbacks += fallback
+            mesh_hint[i], mesh_valid[i] = probe.tint_mesh(mesh["fg"][j], mesh["cov"][j], near, colours, car[i])
+        tracked = np.array([str(t) in record["ticks"] for t in ticks])
+        compare = selected & tracked
+        if not compare.any():
+            raise SystemExit(f"{scene}: no accepted tick has tracks")
+        splat_valid = car & coverage
+        stats = {"car_px_mean": float(car.mean()), "ticks_with_cars": int(car.any(axis=(1, 2)).sum()),
+                 "compared_ticks": int(compare.sum()), "colour_fallbacks": int(fallbacks),
+                 "mesh_px_in_car": float(mesh_valid.sum() / max(car.sum(), 1)),
+                 "splat_px_in_car": float(splat_valid.sum() / max(car.sum(), 1)),
+                 "mesh_lens_error_px": float(mesh["lens_error_px"])}
+        probe.atomic_npz(a.eval_root / "hints" / f"{scene}.npz", ticks=np.array(ticks), compare=compare, car=car,
+                         splat_valid=splat_valid, mesh_hint=mesh_hint, mesh_valid=mesh_valid)
+        probe.atomic_json(a.eval_root / "hints" / f"{scene}.json", {
+            "scene": scene, "wh": list(WH), "control": str(a.ffgs832), **source, "tracks_sha256": tracks_sha,
+            "mesh_sha256": probe.sha256_file(mesh_path), "box_dilate_px": a.box_dilate_px,
+            "min_colour_px": a.min_colour_px, "labels": sorted(LABELS), "stats": stats})
+        print(f"EVAL_HINTS {scene} {stats}", flush=True)
+        for i in probe.busiest(car, compare, 3):
+            poses = track_poses(record["ticks"], ticks[i])
+            splat = np.where(coverage[i][..., None], rgb[i], 0).astype(np.uint8)
+            wired = draw_track_wires(Image.fromarray(splat.copy()), poses, ego_to_cam, k)
+            meshed = splat.copy()
+            meshed[mesh_valid[i]] = (.75 * mesh_hint[i][mesh_valid[i]] + .25 * splat[mesh_valid[i]]).astype(np.uint8)
+            meshed[probe.outline(car[i])] = YELLOW
+            rows += [probe.label_tile(wired, f"{scene} t{ticks[i]:04d} · native {W}x{H} control + tracked boxes"),
+                     probe.label_tile(Image.fromarray(meshed), "tinted mesh hint (75%) + redraw zone (yellow)")]
+    out = a.eval_root / "report" / "eval_hints_sheet.jpg"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    probe.with_header(probe.grid(rows, 2), f"{TAG} eval zones · chase {W}x{H} · camera-only tracks").save(out, quality=90)
+    print(f"EVAL_HINTS_SHEET {out}", flush=True)
+
+
+def eval_render_digest():
+    return probe.code_digest([stage_eval, eval_contexts, probe.three_zone_video_mask, probe.pack_context,
+                              probe.encode_3zone_context, probe.window_plan, probe.pad_frames],
+                             ["vace_aligned", "train_vace_sim"], dict(frames=FRAMES, wh=WH))
+
+
+def eval_contexts(vae, rgb, coverage, hints, hint, pad, count):
+    """The probe's joined-window contexts (stride 8, last frame repeated), keep-everywhere or 3-zone."""
+    from vace_aligned import encode_context
+
+    rgb, coverage = probe.pad_frames(rgb, pad), probe.pad_frames(coverage, pad)
+    if hint is not None:
+        car = probe.pad_frames(hints["car"], pad)
+        source, valid = ((rgb, probe.pad_frames(hints["splat_valid"], pad)) if hint == "splat" else
+                         (probe.pad_frames(hints["mesh_hint"], pad), probe.pad_frames(hints["mesh_valid"], pad)))
+    windows = []
+    for j in range(count):
+        part = slice(8 * j, 8 * j + FRAMES)
+        if hint is None:
+            windows.append(encode_context(vae, rgb[part], coverage[part]))
+        else:
+            windows.append(probe.encode_3zone_context(vae, rgb[part], coverage[part], car[part], source[part],
+                                                      valid[part]))
+    return windows
+
+
+def pilot_baseline(a, scene, ticks, source, shas):
+    """The 832 pilot's u3000 native render of this drive, when it is exactly the baseline we would render now."""
+    import torch
+    from types import SimpleNamespace
+    from vace_aligned import output_identity
+
+    path = a.pilot / f"eval-native832-{scene}" / "rgb" / f"{scene}_s0.pt"
+    if not path.is_file():
+        return None, "no pilot render"
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    want = output_identity(SimpleNamespace(render_wh=WH, control_mode="native", seed=0, sample_steps=a.sample_steps,
+                                           checkpoint_sha256=shas["u3000"], revision=probe.REV,
+                                           noise_sha256=shas["noise"], blend_windows=True, text_id=None,
+                                           stills_only=False), source)
+    got = saved.get("render_identity") or {}
+    differ = sorted(key for key in set(want) | set(got) if want.get(key) != got.get(key))
+    if differ or saved.get("crop_top") != 0 or saved["ticks"].tolist() != ticks or \
+            tuple(saved["rgb"].shape) != (len(ticks), 3, H, W):
+        return None, f"pilot render differs in {differ or 'crop / timeline / shape'}"
+    return saved["rgb"].permute(0, 2, 3, 1).numpy(), str(path)
+
+
+def stage_eval(a):
+    """GPU: arms baseline / b1 / c2 on the eval drives for checkpoint --step, then the side-by-side report."""
+    import signal
+    from types import SimpleNamespace
+    import torch
+
+    probe.check_env()
+    checkpoint_path = a.fit / f"checkpoint-{a.step:05d}.pt"
+    shas = {"step": probe.sha256_file(checkpoint_path), "u3000": probe.sha256_file(U3000),
+            "noise": probe.sha256_file(a.noise832), "render": eval_render_digest()}
+    step_root = a.eval_root / f"step-{a.step:05d}"
+    bundle = {}
+
+    def load():
+        if bundle:
+            return bundle
+        from peft import LoraConfig
+        import train_vace_sim as tvs
+        from vace_aligned import FORMAT
+
+        signal.signal(signal.SIGUSR1, tvs.request_stop)
+        signal.signal(signal.SIGTERM, tvs.request_stop)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+        weights = {}
+        for name, path in (("step", checkpoint_path), ("u3000", U3000)):
+            item = torch.load(io.BytesIO(path.read_bytes()), map_location="cpu", weights_only=True)
+            found = {key: list(v) if isinstance(v, tuple) else v for key, v in item["identity"].items()}
+            want = {"revision": probe.REV, "base": tvs.BASE_REVISION, "frames": FRAMES, "conditioning": FORMAT}
+            if name == "step":
+                want["size"] = list(WH)
+            if any(found.get(key) != value for key, value in want.items()):
+                raise SystemExit(f"{path}: identity {found} differs from {want}")
+            weights[name] = item["lora"]
+        vae = tvs.load_codec(device, dtype, disable_mmap=True)
+        torch.manual_seed(0)
+        model = tvs.load_transformer(probe.REV, dtype, None, disable_mmap=True).to(device)
+        model.requires_grad_(False)
+        model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=tvs.TARGET_MODULES))
+        parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}
+        if any(set(w) != set(parameters) for w in weights.values()):
+            raise SystemExit("LoRA parameters differ from the adapter")
+        model.eval()
+        loaded = []
+
+        def use(which):
+            if not loaded or loaded[-1] != which:
+                with torch.no_grad():
+                    for name, p in parameters.items():
+                        p.copy_(weights[which][name])
+                loaded.append(which)
+                print(f"LORA {which}", flush=True)
+
+        noise = torch.load(io.BytesIO(a.noise832.read_bytes()), map_location="cpu", weights_only=True).float()
+        bundle.update(tvs=tvs, vae=vae, model=model, use=use,
+                      text=torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device),
+                      sampler=SimpleNamespace(noise=noise, noise_file=a.noise832, seed=0, revision=probe.REV,
+                                              sample_steps=a.sample_steps, sixview=False, text_neg=None,
+                                              text_region=False, text_zero=None, cfg=1.0))
+        return bundle
+
+    for scene in a.scenes:
+        raw, ticks, selected, rgb, coverage, source = eval_control(a, scene)
+        record = json.loads((a.eval_root / "hints" / f"{scene}.json").read_text())
+        if record.get("control_sha256") != source["control_sha256"]:
+            raise SystemExit(f"{scene}: eval hints were built from another control; rerun eval-hints")
+        with np.load(a.eval_root / "hints" / f"{scene}.npz") as hint_file:
+            hints = {key: hint_file[key] for key in hint_file.files}
+        if hints["ticks"].tolist() != ticks:
+            raise SystemExit(f"{scene}: eval hints are off the control timeline")
+        hints_sha = probe.sha256_file(a.eval_root / "hints" / f"{scene}.npz")
+        compare = hints["compare"]
+        count, pad = probe.window_plan(len(ticks))
+        for arm, (lora, hint) in EVAL_ARMS.items():
+            identity = {"arm": arm, "lora": lora, "checkpoint_sha256": shas[lora], "noise_sha256": shas["noise"],
+                        "control_sha256": source["control_sha256"], "geometry_mode": source["geometry_mode"],
+                        "hints_sha256": hints_sha if hint else None, "wh": list(WH), "seed": 0,
+                        "sample_steps": a.sample_steps, "revision": probe.REV, "blend_windows": True,
+                        "render_sha256": shas["render"]}
+            path = (a.eval_root / "baseline" / f"{scene}.pt") if arm == "baseline" else \
+                (step_root / "arms" / arm / f"{scene}.pt")
+            if path.is_file():
+                old = torch.load(path, map_location="cpu", weights_only=True)
+                same = {k_: v for k_, v in old["identity"].items() if k_ not in ("render", "render_sha256")}
+                if same == {k_: v for k_, v in identity.items() if k_ != "render_sha256"} and \
+                        old["identity"].get("render_sha256") in (shas["render"], "pilot"):
+                    print(f"EVAL_ARM_SKIP {scene} {arm} verified ({old['identity'].get('render', 'rendered')})",
+                          flush=True)
+                    continue
+                print(f"EVAL_ARM_STALE {scene} {arm}: {path} was made with other inputs or code; re-rendering",
+                      flush=True)
+            frames, origin = None, "rendered"
+            if arm == "baseline":
+                frames, why = pilot_baseline(a, scene, ticks, source, shas)
+                if frames is not None:
+                    origin, identity = why, dict(identity, render_sha256="pilot")
+                print(f"EVAL_BASELINE {scene}: {'reusing ' + why if frames is not None else 'rendering (' + why + ')'}",
+                      flush=True)
+            if frames is None:
+                b = load()
+                contexts = eval_contexts(b["vae"], rgb, coverage, hints, hint, pad, count)
+                b["use"](lora)
+                result = b["tvs"].sample_rgb_windows(b["model"], b["vae"], contexts, b["text"], b["sampler"])
+                if result is None:
+                    raise SystemExit("stopped by signal; nothing written for this arm")
+                frames = result[:len(ticks)]
+                del contexts
+            output = np.ascontiguousarray(frames).copy()
+            output[~compare] = 0
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"rgb": torch.from_numpy(output).permute(0, 3, 1, 2).contiguous(), "ticks": raw["ticks"],
+                        "identity": dict(identity, render=origin)}, path.with_name(f".{path.name}.partial"))
+            path.with_name(f".{path.name}.partial").replace(path)
+            print(f"EVAL_ARM_OK {scene} {arm} windows={count} ({origin})", flush=True)
+    stage_eval_report(a)
+
+
+def stage_eval_report(a):
+    """Side-by-side MP4 per drive: control + redraw zone | u3000 baseline | step N B1 | step N C2 (our car pasted)."""
+    import torch
+    from realook_composite import paste
+
+    step_root = a.eval_root / f"step-{a.step:05d}"
+    checkpoint_sha = probe.sha256_file(a.fit / f"checkpoint-{a.step:05d}.pt")
+    sprite = dict(np.load(a.sprite832))
+    out_dir = step_root / "report"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics = {"step": a.step, "checkpoint_sha256": checkpoint_sha, "wh": list(WH), "scenes": {}}
+    for scene in a.scenes:
+        _, ticks, _, rgb, coverage, _ = eval_control(a, scene)
+        with np.load(a.eval_root / "hints" / f"{scene}.npz") as hint_file:
+            compare, car = hint_file["compare"], hint_file["car"]
+        arms = {}
+        for arm in EVAL_ARMS:
+            path = (a.eval_root / "baseline" / f"{scene}.pt") if arm == "baseline" else \
+                (step_root / "arms" / arm / f"{scene}.pt")
+            item = torch.load(path, map_location="cpu", weights_only=True)
+            want = checkpoint_sha if EVAL_ARMS[arm][0] == "step" else probe.sha256_file(U3000)
+            if item["identity"]["checkpoint_sha256"] != want or item["ticks"].tolist() != ticks:
+                raise SystemExit(f"{path}: wrong checkpoint or timeline")
+            arms[arm] = item["rgb"].permute(0, 2, 3, 1).numpy()
+        used = np.flatnonzero(compare)
+
+        def mean_abs(x, y, region):
+            total = count = 0
+            for i in used:
+                m = region[i]
+                if m.any():
+                    total += float(np.abs(x[i].astype(np.int16) - y[i].astype(np.int16))[m].sum())
+                    count += int(m.sum()) * 3
+            return round(total / max(count, 1), 3)
+
+        metrics["scenes"][scene] = {
+            "compared_ticks": int(len(used)),
+            **{f"{arm}_vs_baseline_{where}": mean_abs(arms[arm], arms["baseline"], region)
+               for arm in ("b1", "c2") for where, region in (("inside_car", car), ("outside_car", ~car))}}
+
+        def frame(i):
+            control = np.where(coverage[i][..., None], rgb[i], 0).astype(np.uint8)
+            control[probe.outline(car[i])] = (255, 230, 0)
+            tiles = [probe.label_tile(Image.fromarray(control), f"native {W}x{H} splat control + car redraw zone")]
+            tiles += [probe.label_tile(Image.fromarray(paste(arms[arm][i], sprite)),
+                                       EVAL_LABELS[arm].replace("STEP", f"step {a.step}")) for arm in EVAL_ARMS]
+            return np.asarray(probe.with_header(probe.grid(tiles, 2), f"{scene} · t{ticks[i]:04d} · {TAG} car-redraw "
+                                                f"fine-tune step {a.step} · {W}x{H} · camera-only tracks"))
+
+        held = frame(used[0])
+
+        def frames():
+            nonlocal held
+            for i in range(used[0], used[-1] + 1):
+                if compare[i]:
+                    held = frame(i)
+                yield held
+
+        video = out_dir / f"{TAG}_step{a.step:05d}_{scene}.mp4"
+        probe.write_video(frames(), (held.shape[1], held.shape[0]), video)
+        stills = [Image.fromarray(frame(i)) for i in probe.busiest(car, compare, 3)]
+        sheet = Image.new("RGB", (stills[0].width, sum(s_.height for s_ in stills)))
+        for n, still in enumerate(stills):
+            sheet.paste(still, (0, n * still.height))
+        sheet.save(out_dir / f"{TAG}_step{a.step:05d}_{scene}_frames.jpg", quality=90)
+        print(f"VIDEO {video} {metrics['scenes'][scene]}", flush=True)
+    probe.atomic_json(out_dir / "metrics.json", metrics)
+    print(f"REPORT_OK step {a.step} -> {out_dir}", flush=True)
+
+
+# ---------------------------------------------------------------------------------------------------- self-test 832
+def self_test_832():
+    """MRV_CARFT_WH=832x480: crop geometry, pair-grid upscale, chase camera, packer and weights on the 832 grid."""
+    from mrv.chase_wh import chase_cam_to_ego, k_full, splat_project
+
+    assert WH == (832, 480), "run with MRV_CARFT_WH=832x480"
+    rng = np.random.default_rng(1)
+    box, scale = photo_box(1600, 900)
+    assert np.allclose(box, (20, 0, 1580, 900)) and abs(scale - 8 / 15) < 1e-12, (box, scale)
+    assert np.allclose(pair_box(), (6.4, 0, 505.6, 288)) and abs(LINEAR - 5 / 3) < 1e-9
+    assert SLOT_MIN_CELLS == 11 and (probe.W, probe.H) == (832, 480)
+    # A 3D point lands where the crop maps it, whichever way we get to the 832 grid.
+    k_full_res = np.array([[1266.4, 0, 816.3], [0, 1266.4, 491.5], [0, 0, 1]])
+    cam = rng.uniform([-10, -3, 5], [10, 3, 60], (500, 3))
+    uv_full = pinhole_uv(cam, k_full_res)
+    uv832 = pinhole_uv(cam, scaled_intrinsic(k_full_res, 1600, 900))
+    assert np.abs(uv832 - (uv_full - [20, 0]) * 8 / 15).max() < 1e-9
+    uv512 = pinhole_uv(cam, k_full_res * np.array([[.32], [.32], [1]]))
+    assert np.abs(uv832 - (uv512 - [6.4, 0]) * LINEAR).max() < 1e-9
+    # to_train_grid moves a bright dot in the pair grid to the same 832 pixel (continuous coords, pixel centres).
+    for (u, v) in ((100.5, 50.5), (300.5, 200.5), (480.5, 260.5)):
+        frame = np.zeros((1, 288, 512), np.uint8)
+        frame[0, int(v) - 2:int(v) + 3, int(u) - 2:int(u) + 3] = 255
+        up = to_train_grid(frame, "alpha")[0].astype(float)
+        yy, xx = np.mgrid[0:H, 0:W] + .5
+        got = ((xx * up).sum() / up.sum(), (yy * up).sum() / up.sum())
+        want = ((u - 6.4) * LINEAR, v * LINEAR)
+        assert abs(got[0] - want[0]) < .3 and abs(got[1] - want[1]) < .3, (got, want)
+        mask = to_train_grid(frame > 0, "mask")[0]
+        assert mask.any() and abs(np.argwhere(mask).mean(0)[1] + .5 - want[0]) < 1.0
+    rgb = rng.integers(0, 256, (FRAMES, 288, 512, 3), dtype=np.uint8)
+    assert to_train_grid(rgb, "rgb").shape == (FRAMES, H, W, 3)
+    # Chase camera: our pinhole raster at 832 == mrv.chase_wh == the probe's projection with the 832 constants.
+    chase, k = chase_cam_to_ego(), k_full(WH)
+    assert np.allclose(k, [[720.5331, 0, 416], [0, 720.5331, 240], [0, 0, 1]], atol=1e-3)
+    points = np.stack([rng.uniform(3, 50, 300), rng.uniform(-8, 8, 300), rng.uniform(0, 2, 300)], 1)
+    ours = pinhole_uv(to_camera(points, np.linalg.inv(chase)), k)
+    assert np.abs(ours - splat_project(points, WH)).max() < 1e-6
+    assert np.abs(ours - probe.chase_project_np(points)[0]).max() < 1e-6
+    lead = dict(x=12.0, y=0.5, yaw=.2, w=1.9, l=4.5, h=1.5, zb=0.0)
+    ids, _ = pinhole_instance_map([probe.pose_corners(lead, "detected")], np.linalg.inv(chase), k)
+    import cv2
+    hull = np.zeros((H, W), np.uint8)
+    corner_uv = pinhole_uv(to_camera(probe.pose_corners(lead, "detected"), np.linalg.inv(chase)), k)
+    cv2.fillConvexPoly(hull, cv2.convexHull(np.rint(corner_uv - .5).astype(np.int32)), 1)
+    iou = ((ids == 0) & (hull > 0)).sum() / ((ids == 0) | (hull > 0)).sum()
+    assert iou > .95, iou
+    # Mesh camera at 832 (photo crop camera and chase camera): Panda basis + lens + crop == pinhole.
+    cam_to_ego = np.eye(4)
+    cam_to_ego[:3, :3] = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], float)
+    cam_to_ego[:3, 3] = (1.7, 0.0, 1.5)
+    for c2e, kk in ((cam_to_ego, scaled_intrinsic(k_full_res, 1600, 900)), (chase, k)):
+        world = np.stack([rng.uniform(5, 50, 300), rng.uniform(-10, 10, 300), rng.uniform(0, 3, 300)], 1)
+        uv_mesh, _ = emulate_mesh_camera(world, c2e, kk)
+        assert np.abs(uv_mesh - pinhole_uv(to_camera(world, np.linalg.inv(c2e)), kk)).max() <= .5 / SCALE + 1e-9
+    # Packer at 832: no car == encode_context; weights on the 5x60x104 grid.
+    import torch
+    import torch.nn.functional as F
+    from types import SimpleNamespace
+    from vace_aligned import encode_context
+
+    class PoolVAE:
+        device = torch.device("cpu")
+        dtype = torch.float32
+        config = SimpleNamespace(z_dim=16, latents_mean=[0.0] * 16, latents_std=[1.0] * 16)
+
+        def encode(self, video):
+            frames = torch.cat([video[:, :, :1], video[:, :, 1:].reshape(1, 3, 4, 4, H, W).mean(3)], 2)
+            latent = F.avg_pool3d(frames, (1, 8, 8)).repeat(1, 6, 1, 1, 1)[:, :16]
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: latent))
+
+    pair = {"rgb": to_train_grid(rgb, "rgb"),
+            "alpha": to_train_grid(np.where(rng.random((FRAMES, 288, 512)) < .7, 200, 3).astype(np.uint8), "alpha"),
+            "chase_alpha": to_train_grid(np.full((FRAMES, 288, 512), 255, np.uint8), "alpha")}
+    zones = {"car": np.zeros((FRAMES, H, W), bool)}
+    rgb8, coverage, car, hint, valid = example_inputs(pair, zones, None, "splat", True, 80)
+    base = encode_context(PoolVAE(), rgb8, coverage)
+    assert base.shape == (1, 96, 5, 60, 104)
+    assert torch.equal(base, probe.encode_3zone_context(PoolVAE(), rgb8, coverage, car, hint, valid))
+    moving = np.zeros((FRAMES, H, W), bool)
+    moving[2, 100:140, 300:360] = True
+    high = np.zeros_like(moving)
+    high[:, 40:80, 40:120] = True
+    w = example_weight(moving, high, np.zeros_like(moving), 2.5)
+    assert w.shape == (1, 1, 5, 60, 104) and (w[0, 0, :, 5:10, 5:15] == 2.5).all() and (w[0, 0, 1, 13:17, 38:45] == 0).all()
+    print(f"SELF_TEST_832_OK crop (20, 0, 1580, 900) x8/15 == pair-grid (6.4, 0, 505.6, 288) x5/3, upscale lands dots "
+          f"within 0.3 px, chase pinhole == chase_wh == probe at 832, raster IoU {iou:.3f}, mesh camera within "
+          f"{.5 / SCALE} px, packer and weights on 5x60x104", flush=True)
+
+
 # ---------------------------------------------------------------------------------------------------- self-test
 def self_test():
     import ast
@@ -1287,7 +1977,7 @@ def self_test():
     assert all(CATEGORY[c] in LABELS for c in CATEGORY if c.startswith(("vehicle.car", "vehicle.bus", "human.")))
 
     # A nuScenes-like front camera: 1266 px focal at 1600 px, principal point off centre.
-    k = scaled_intrinsic([[1266.4, 0, 816.3], [0, 1266.4, 491.5], [0, 0, 1]], 1600)
+    k = scaled_intrinsic([[1266.4, 0, 816.3], [0, 1266.4, 491.5], [0, 0, 1]], 1600, 900)
     cam_to_ego = np.eye(4)
     cam_to_ego[:3, :3] = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]], float)  # cam z = ego x, cam x = -ego y
     yaw_tilt = math.radians(1.5)
@@ -1433,7 +2123,7 @@ def self_test():
     rows, _ = panda_camera_rows(cam_to_ego)
     assert np.allclose(rows @ rows.T, np.eye(3)) and np.linalg.det(rows) > 0, "Panda camera basis must be a rotation"
     try:
-        render_window(scaled_intrinsic([[1266.4, 0, 1000.0], [0, 1266.4, 491.5], [0, 0, 1]], 1600))
+        render_window(scaled_intrinsic([[1266.4, 0, 1000.0], [0, 1266.4, 491.5], [0, 0, 1]], 1600, 900))
         raise AssertionError("a principal point far off centre must be refused")
     except ValueError:
         pass
@@ -1468,7 +2158,7 @@ def self_test():
         import torch
         import torch.nn.functional as F
         from types import SimpleNamespace
-        from diffusers import WanVACEPipeline  # noqa: F401
+        from diffusers import WanVACEPipeline
     except ImportError as error:
         notes.append(f"packing equivalence skipped ({error})")
     else:
@@ -1495,6 +2185,27 @@ def self_test():
             base = encode_context(PoolVAE(), rgb, coverage)
             ours = probe.encode_3zone_context(PoolVAE(), rgb, coverage, car, hint, valid)
             assert torch.equal(base, ours), "no redraw zone must reproduce the old training/inference context exactly"
+            # encode_check (the encode stage's first-clip gate): exact on CPU; with CUDA's scalar division a * (1 / b)
+            # the inputs move by <= 1 float32 ULP and pass the tolerance; a real pixel change is refused.
+            assert encode_check(PoolVAE(), encode_context, rgb, coverage, base.to(torch.bfloat16)) == 0
+
+            def cuda_like(vae, rgb, coverage, offset=0.0):  # encode_context's body with CUDA's division by a scalar
+                video = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float().mul_(torch.tensor(1 / 127.5)).sub_(1)
+                mask = torch.from_numpy(~coverage)[None, None].float()
+                video.masked_fill_(mask.bool(), 0).add_(offset)
+                codec = SimpleNamespace(vae=vae, vae_scale_factor_temporal=4, vae_scale_factor_spatial=8,
+                                        transformer=SimpleNamespace(config=SimpleNamespace(patch_size=(1, 2, 2))))
+                latents = WanVACEPipeline.prepare_video_latents(codec, video, mask, reference_images=[[]], device=vae.device)
+                packed = WanVACEPipeline.prepare_masks(codec, mask, reference_images=[[]]).to(latents)
+                return torch.cat((latents, packed), dim=1)
+
+            assert encode_check(PoolVAE(), cuda_like, rgb, coverage, base.to(torch.bfloat16)) > 0
+            try:
+                encode_check(PoolVAE(), lambda v, r, c: cuda_like(v, r, c, 1e-3), rgb, coverage, base.to(torch.bfloat16))
+            except SystemExit as refusal:
+                assert "pixels differ" in str(refusal), refusal
+            else:
+                raise AssertionError("encode_check accepted pixels moved by 1e-3")
         zones["car"][:, 64:128, 128:192] = True                            # a car over splat
         zones["car"][:, 64:128, 320:384] = True                            # a car over a hole
         rgb, coverage, car, hint, valid = example_inputs(pair, zones, None, "splat", False, 30)
@@ -1532,7 +2243,8 @@ def self_test():
     assert .4 < sum(h == "mesh" for _, h in car) / len(car) < .6
     print("SELF_TEST_OK carft: copied helpers == realook_pairs / realook_encode, GT box pose == devkit corners, "
           "pinhole raster (hull IoU, occlusion, near clip), zones + gates (bracketing, target-view lidar, occluder wall, edge), mesh camera == pinhole within "
-          f"{.5 / SCALE} px, weights (== latent_weight without zones), 3-zone packing == encode_context without cars and "
+          f"{.5 / SCALE} px, weights (== latent_weight without zones), 3-zone packing == encode_context without cars (encode_check: exact on CPU, CUDA scalar division "
+          f"within tolerance, moved pixels refused) and "
           f"== the probe packer with cars, mesh tint, selection{' | notes: ' + '; '.join(notes) if notes else ''}",
           flush=True)
 
@@ -1540,8 +2252,9 @@ def self_test():
 # ---------------------------------------------------------------------------------------------------- cli
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=("self-test", "zones", "select", "sheet", "mesh", "mesh-sheet", "encode",
-                                     "cache-check", "eval-preflight", "report"))
+    p.add_argument("stage", choices=("self-test", "self-test-832", "zones", "select", "sheet", "mesh", "mesh-sheet",
+                                     "encode", "cache-check", "eval-preflight", "report", "eval-mesh", "eval-hints",
+                                     "eval", "eval-report"))
     p.add_argument("--root", type=Path, default=Path(f"runs/realook/{TAG}"))
     p.add_argument("--pairs", type=Path, default=Path("runs/realook/pairs"))
     p.add_argument("--old-cache", type=Path, default=Path("runs/realook/cache"))
@@ -1550,17 +2263,20 @@ def main():
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--sample", type=int, default=0, help="zones: only a deterministic sample of N clips")
     p.add_argument("--force", action="store_true")
-    p.add_argument("--box-dilate-px", type=float, default=5.0, help="== the probe default")
+    p.add_argument("--box-dilate-px", type=float, default=round(5.0 * LINEAR, 2),
+                   help="== the probe default (5 px at 512x288), scaled with the picture")
     p.add_argument("--max-photo-error", type=float, default=2.0, help="mean |resized devkit photo - pair target| /255")
     p.add_argument("--max-refused", type=int, default=20)
     p.add_argument("--min-frame-share", type=float, default=.004, help="legacy stat only (the cancelled rule's frame test)")
-    p.add_argument("--min-high-cells", type=int, default=48,
-                   help="car clip: weight-2.5 latent cells (of 5x36x64) surviving the moving / weight-0 precedence")
+    p.add_argument("--min-high-cells", type=int, default=round(48 * AREA),
+                   help="car clip: weight-2.5 latent cells (48 of 5x36x64 at 512x288, scaled by picture area) "
+                        "surviving the moving / weight-0 precedence")
     p.add_argument("--min-high-slots", type=int, default=3, help=f"car clip: latent slots (of 5) with >= {SLOT_MIN_CELLS} of them")
     p.add_argument("--mesh-share", type=float, default=.5, help="share of car clips with the mesh hint (else splat)")
     p.add_argument("--old-share", type=float, default=.5, help="share of old unchanged pairs in the training cache")
     p.add_argument("--static-weight", type=float, default=2.5)
-    p.add_argument("--min-colour-px", type=int, default=30, help="== the probe default")
+    p.add_argument("--min-colour-px", type=int, default=round(30 * AREA),
+                   help="== the probe default (30 px at 512x288), scaled by picture area")
     p.add_argument("--max-lens-error", type=float, default=1.0)
     p.add_argument("--sheet-rows", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
@@ -1573,13 +2289,22 @@ def main():
     p.add_argument("--ffgs", type=Path, default=probe.FFGS)
     p.add_argument("--sprite", type=Path, default=probe.SPRITE)
     p.add_argument("--scenes", nargs="+", default=list(probe.SCENES))
+    p.add_argument("--ffgs832", type=Path, default=FFGS832)
+    p.add_argument("--noise832", type=Path, default=NOISE832)
+    p.add_argument("--pilot", type=Path, default=PILOT832)
+    p.add_argument("--sprite832", type=Path, default=SPRITE832)
+    p.add_argument("--sample-steps", type=int, default=24)
     a = p.parse_args()
     if a.stage == "self-test":
         self_test()
         return
+    if a.stage == "self-test-832":
+        self_test_832()
+        return
     {"zones": stage_zones, "select": stage_select, "sheet": stage_sheet, "mesh": stage_mesh,
      "mesh-sheet": stage_mesh_sheet, "encode": stage_encode, "cache-check": stage_cache_check,
-     "eval-preflight": stage_eval_preflight, "report": stage_report}[a.stage](a)
+     "eval-preflight": stage_eval_preflight, "report": stage_report, "eval-mesh": stage_eval_mesh,
+     "eval-hints": stage_eval_hints, "eval": stage_eval, "eval-report": stage_eval_report}[a.stage](a)
 
 
 if __name__ == "__main__":

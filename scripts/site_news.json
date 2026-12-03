@@ -1,5 +1,13 @@
 [
  {
+  "when": "3 Dec, 10:48",
+  "text": "Both new tests are running on the cluster: the 832x480 resolution test (brick street first) and the car-clarity test, where the model is allowed to redraw only the cars and people and must keep the road and buildings. Side-by-side videos when they finish.",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 10:46",
   "text": "Why the cars stay smudged: we tell the video model to keep every pixel the cameras saw, so it copies smudged cars as they are, and its training never showed it moving cars. Two new tests: (1) higher resolution, with the 3D picture itself drawn at 832x480 instead of 512x288 (running now on the brick street first); (2) let the model redraw only the cars and people (using their known positions) while keeping the road and buildings.",
   "tags": [

@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 09:00",
+  "text": "Sharpness test 3 works: we now use the text prompt only where the cameras actually saw the street, and fill the black holes the old way. The invented lane line and bike symbol are gone on all four test drives, while buildings and crosswalks keep the extra sharpness (columns: splat input, no text, prompt everywhere, prompt only where seen). Flicker is barely above the no-text version. Next: combine this with the seam-free joined clips, which had come out softer.",
+  "img": "figs/realook_text3_compare.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 08:21",
   "text": "Sharpness test 2: a text prompt that only describes the look ('sharp, natural, photo-realistic') still sharpens the picture and drew fewer fake markings (the zebra stripes are gone), but it still paints a lane line and a bike symbol where no camera saw the road (the black holes in the splat picture). New idea now running: use the prompt only where the cameras actually saw something, and fill the holes the old way, without the prompt.",
   "img": "figs/realook_text2_compare.jpg",

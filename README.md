@@ -18,6 +18,16 @@ game rendering. This is the main line of work from 2 Dec on.
                                  └─► (next) our car pasted on as a clean 3D model
 ```
 
+![1 Dec vs tonight, Boston junction scene-0234](docs/figs/realook_morning_0234.png)
+
+![1 Dec vs tonight, Singapore scene-0043](docs/figs/realook_morning_0043.png)
+
+*Left: 1 Dec, the first real-camera run. Right: 3 Dec. Cleaned splat input, the video model trained on real photos
+(1,000 steps), and our car pasted on as a 3D model. Side-by-side videos:
+[0234](docs/videos/realook_morning_0234.mp4) · [0043](docs/videos/realook_morning_0043.mp4) ·
+[0396](docs/videos/realook_morning_0396.mp4) · [0285](docs/videos/realook_morning_0285.mp4) ·
+[0468 rain](docs/videos/realook_morning_0468.mp4)*
+
 ![Before and after cleaning the splat input, five real drives](docs/figs/realook_step0_compare.jpg)
 
 *Left: 1 Dec, the first real-camera run. Middle: the same model fed the cleaned splat render. The cleanup:
@@ -30,7 +40,7 @@ Right: a stricter keep rule, which was rejected. Videos: [rain, scene-0468](docs
 
 **The plan**, reviewed by Neon (plan) and Astra (code):
 1. **Done: clean the splat input** (`scripts/ffgs_chase.py --clean`).
-2. **Running: teach the video model on real photos.**
+2. **Done: teach the video model on real photos.**
    - No real camera ever sat behind the car. But the car's front camera sat a few metres back a moment ago, looking
      forward: almost exactly the chase view.
    - So we rebuild the 3D scene now and render it from where the front camera was. The answer is the real photo that

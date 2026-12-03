@@ -1,14 +1,16 @@
 """Paste our red car back onto real-look chase videos.
 
 The chase camera is fixed relative to our car, so the car looks the same in every frame. We cut it out once from a
-MetaDrive mesh render (beauty + foreground matte, path3_mesh_control.py), keep only the connected foreground piece at
-the bottom centre (our car, not traffic), and paste it with a soft contact shadow onto each output frame.
+MetaDrive mesh render (beauty + foreground matte, path3_mesh_control.py ego-sprite), keep the largest connected
+foreground piece after checking it against the ego car's box projected through the chase camera (EGO.json from the same
+render; mrv/chase_wh.py ego_component: no fixed pixel location, the car need not reach the bottom edge), and paste it
+with a soft contact shadow onto each output frame.
 
 The sprite's size is the render size: a 512x288 render gives a 512x288 sprite, and an 832x480 render
 (path3_mesh_control.py ego-sprite --wh 832x480, the mrv/chase_wh.py camera) gives a native 832x480 sprite. Videos are
 composited with a sprite of their own size only; a 512 sprite is never enlarged onto an 832 render.
 
-  python scripts/realook_composite.py sprite BEAUTY.png MATTE.png OUT.npz
+  python scripts/realook_composite.py sprite BEAUTY.png MATTE.png OUT.npz --ego EGO.json
   python scripts/realook_composite.py video SPRITE.npz PANELS_DIR OUT_DIR   (bottom-right panel of each 2x2 sheet MP4)
   python scripts/realook_composite.py check SPRITE_832.npz SPRITE_512.npz [--stamp OUT.json --lens EGO.json ...]
       (same car, same place, after letterbox; --stamp records the pass, with the Panda lens checks, only on success)
@@ -28,13 +30,13 @@ from PIL import Image
 from scipy import ndimage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mrv.chase_wh import BASE_WH, letterbox  # noqa: E402
+from mrv.chase_wh import BASE_WH, ego_component, letterbox  # noqa: E402
 
 HEADER = 22  # ffgs_chase.sheet() label rows
 MIN_IOU, MAX_SHIFT_PX, MAX_LENS_PX = .9, 1.0, .05  # sprite regression and Panda-lens-vs-splat limits
 
 
-def make_sprite(beauty, matte, out):
+def make_sprite(beauty, matte, out, ego_json):
     rgb = np.asarray(Image.open(beauty).convert("RGB")).astype(np.float32) / 255
     matte_rgba = np.asarray(Image.open(matte)).astype(np.float32) / 255
     if matte_rgba.shape[:2] != rgb.shape[:2]:
@@ -46,11 +48,12 @@ def make_sprite(beauty, matte, out):
     # car-only edge colour there (Astra review).
     edge = (alpha > 0) & (alpha < 1)
     rgb[edge] = matte_rgba[..., :3][edge]  # unmixed mesh colour (resolve_foreground), not premultiplied
-    labels, _ = ndimage.label(alpha > .5)
-    ours = labels[H - 10, W // 2]
-    if not ours:
-        raise ValueError("No foreground at the bottom centre: not our car")
-    keep = ndimage.binary_dilation(labels == ours, iterations=2)
+    ego = json.loads(Path(ego_json).read_text())
+    if tuple(ego["wh"]) != (W, H):
+        raise ValueError(f"{ego_json} describes a {ego['wh'][0]}x{ego['wh'][1]} render, the matte is {W}x{H}")
+    piece, report = ego_component(alpha > .5, ego["ego_box_px"])
+    print(f"SPRITE_EGO {W}x{H} " + " ".join(f"{k}={v}" for k, v in report.items()))
+    keep = ndimage.binary_dilation(piece, iterations=2)
     car = alpha * keep
     # Soft contact shadow: the car's footprint pushed down a little and blurred.
     footprint = ndimage.shift(car, (6 * scale, 0), order=1)
@@ -161,35 +164,64 @@ def verify_stamp(path):
 
 def self_test():
     """Synthetic car drawn by the same 3D camera at 512x288 and 832x480: sprites, paste and check agree."""
-    from mrv.chase_wh import k_full
+    from mrv.chase_wh import ego_box_px
+
+    lo, hi = (-2.258, -.934, 0.), (2.316, .934, 1.192)  # DefaultVehicle tight bounds, ego frame
 
     def car_images(wh):
-        k = k_full(wh)
         w, h = wh
+        u0, v0, u1, v1 = ego_box_px(lo, hi, wh)
         v, u = np.mgrid[0:h, 0:w] + .5
-        rays = np.stack([(u - k[0, 2]) / k[0, 0], (v - k[1, 2]) / k[1, 1]], -1)
-        # A car-like silhouette defined by camera rays (the same 3D shape at every size), reaching the bottom edge.
-        inside = (np.abs(rays[..., 0]) < .9 / 6.0) & (rays[..., 1] > .08) & (rays[..., 1] < .6)
+        # A car-like block inside the projected ego box (the same 3D shape at every size). Like the real car 2.4 m
+        # above the road, it ends above the bottom edge; a smaller stray piece must not be taken for it.
+        inside = (np.abs(u - (u0 + u1) / 2) < .42 * (u1 - u0)) & (v > v0 + .2 * (v1 - v0)) & (v < v1 - .15 * (v1 - v0))
+        assert not inside[-1].any()
+        stray = (u < .05 * w) & (v < .05 * h)
         beauty = np.zeros((h, w, 3), np.uint8)
-        beauty[inside] = (200, 20, 20)
+        beauty[inside | stray] = (200, 20, 20)
         matte = np.zeros((h, w, 4), np.uint8)
-        matte[..., 3] = np.where(inside, 0, 255)
-        return beauty, matte
+        matte[..., 3] = np.where(inside | stray, 0, 255)
+        return beauty, matte, inside
+
+    def ego_record(path, wh, box=None):
+        path.write_text(json.dumps({"wh": list(wh), "ego_box_px": list(box or ego_box_px(lo, hi, wh))}))
+        return path
 
     with TemporaryDirectory() as scratch:
         root = Path(scratch)
         paths = {}
         for wh in (BASE_WH, (832, 480)):
-            beauty, matte = car_images(wh)
+            beauty, matte, inside = car_images(wh)
             tag = f"{wh[0]}x{wh[1]}"
             Image.fromarray(beauty).save(root / f"{tag}.png")
             Image.fromarray(matte).save(root / f"{tag}.matte.png")
-            make_sprite(root / f"{tag}.png", root / f"{tag}.matte.png", root / f"{tag}.npz")
+            ego = ego_record(root / f"{tag}.json", wh)
+            make_sprite(root / f"{tag}.png", root / f"{tag}.matte.png", root / f"{tag}.npz", ego)
             sprite = dict(np.load(root / f"{tag}.npz"))
             assert sprite["alpha"].shape == (wh[1], wh[0])
+            assert ((sprite["alpha"] > .5) == inside).all(), "the sprite is not exactly the car piece"
             frame = paste(np.full((wh[1], wh[0], 3), 128, np.uint8), sprite)
-            assert (frame[wh[1] - 5, wh[0] // 2] == (200, 20, 20)).all()
+            rows, cols = np.nonzero(inside)
+            assert (frame[int(rows.mean()), int(cols.mean())] == (200, 20, 20)).all()
+            assert (frame[wh[1] - 3, wh[0] // 2] <= 128).all()  # below the car: road (at most darkened by the shadow)
             paths[wh] = root / f"{tag}.npz"
+            # Loud failures: an empty matte, a car far from where the camera puts it, a record of another size.
+            empty = matte.copy()
+            empty[..., 3] = 255
+            Image.fromarray(empty).save(root / "empty.matte.png")
+            u0, v0, u1, v1 = ego_box_px(lo, hi, wh)
+            far = ego_record(root / "far.json", wh, (u0 - wh[0] / 3, v0, u1 - wh[0] / 3, v1))
+            other = ego_record(root / "other.json", (64, 48))
+            for matte_path, record, why in ((root / "empty.matte.png", ego, "empty"),
+                                            (root / f"{tag}.matte.png", far, "far"),
+                                            (root / f"{tag}.matte.png", other, "describes a 64x48")):
+                try:
+                    make_sprite(root / f"{tag}.png", matte_path, root / "bad.npz", record)
+                except ValueError as error:
+                    assert why in str(error), error
+                else:
+                    raise AssertionError(f"{why} sprite accepted")
+            assert not (root / "bad.npz").exists()
         iou, shift = check(paths[(832, 480)], paths[BASE_WH])
         assert iou > .95 and shift < .75  # box resampling by 1.625 moves edges by under a pixel
         lens = []
@@ -230,6 +262,8 @@ if __name__ == "__main__":
     s.add_argument("beauty", type=Path)
     s.add_argument("matte", type=Path)
     s.add_argument("out", type=Path)
+    s.add_argument("--ego", type=Path, required=True,
+                   help="ego_WxH.json from path3_mesh_control.py ego-sprite (projected ego box at this size)")
     v = sub.add_parser("video")
     v.add_argument("sprite", type=Path)
     v.add_argument("panels", type=Path)
@@ -244,7 +278,7 @@ if __name__ == "__main__":
     sub.add_parser("self-test")
     a = p.parse_args()
     if a.mode == "sprite":
-        make_sprite(a.beauty, a.matte, a.out)
+        make_sprite(a.beauty, a.matte, a.out, a.ego)
     elif a.mode == "video":
         video(a.sprite, a.panels, a.out)
     elif a.mode == "check":

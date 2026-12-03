@@ -148,7 +148,7 @@ case "${1:-}" in
     for size in 512x288 $wh; do
       envs/sim/bin/python "$code/path3_mesh_control.py" ego-sprite --wh "$size" --out "$out/sprite"
       .venv/bin/python "$code/realook_composite.py" sprite "$out/sprite/ego_$size.png" \
-        "$out/sprite/ego_$size.matte.png" "$out/sprite_$size.npz"
+        "$out/sprite/ego_$size.matte.png" "$out/sprite_$size.npz" --ego "$out/sprite/ego_$size.json"
     done
     .venv/bin/python -m mrv.chase_wh
     .venv/bin/python "$code/realook_composite.py" self-test
@@ -219,9 +219,11 @@ EOF
     pilot_only=0
     [[ "${2:-}" == --pilot-one-drive ]] && pilot_only=1
     [[ "$mode" == submit-rest && $pilot_only == 1 ]] && { echo "submit-rest has no --pilot-one-drive" >&2; exit 2; }
-    mkdir -p "$HOME/.cache"
-    exec 9>"$HOME/.cache/mrv-slurm-submit.lock"  # one lock for every checkout and launcher of this user
-    flock -n 9 || { echo "another Slurm submission holds $HOME/.cache/mrv-slurm-submit.lock" >&2; exit 1; }
+    # One lock for every checkout and launcher of this user: same variable and default as realook_car_probe.sh.
+    lock="${MRV_SUBMIT_LOCK:-$HOME/.cache/mrv-slurm-submit.lock}"
+    mkdir -p "$(dirname "$lock")"
+    exec 9>>"$lock"
+    flock -n 9 || { echo "another Slurm submission holds $lock" >&2; exit 1; }
     for path in "$ckpt" "$noise512" "$sprite_old"; do
       [[ -f "$path" ]] || { echo "missing $path" >&2; exit 1; }
     done

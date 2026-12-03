@@ -142,17 +142,19 @@ for rel in ("runs/realook/fit-warm3e5/checkpoint-03000.pt", "runs/realook/noise_
 for name, body in (("squeue", 'cat "$STUB_QUEUE"'), ("flock", "exit 0"),
                    ("sbatch", 'echo "$*" >> "$STUB_SBATCH"; n=$(wc -l < "$STUB_SBATCH"); echo $((900 + n))')):
     (stub / name).write_text(f"#!/bin/bash\n{body}\n"); (stub / name).chmod(0o755)
-def submit(queue):
+def submit(queue, lock=None):
     (root / "queue.txt").write_text("".join(line + "\n" for line in queue))
     (root / "sbatch.txt").write_text("")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_") and k != "MRV_SUBMIT_LOCK"}
     env.update(PATH=f"{stub}:{os.environ['PATH']}", HOME=str(root / "home"), USER="tester",
-               SLURM_SUBMIT_DIR=str(launch), STUB_QUEUE=str(root / "queue.txt"), STUB_SBATCH=str(root / "sbatch.txt"))
+               SLURM_SUBMIT_DIR=str(launch), STUB_QUEUE=str(root / "queue.txt"), STUB_SBATCH=str(root / "sbatch.txt"),
+               **({"MRV_SUBMIT_LOCK": str(lock)} if lock else {}))
     done = subprocess.run(["bash", "slurm/realook_832.sh", "submit", "--pilot-one-drive"], cwd=launch, env=env,
                           capture_output=True, text=True)
     print("   ", (done.stdout + done.stderr).strip().splitlines()[-1][-100:])
     sbatched = (root / "sbatch.txt").read_text().splitlines()
-    assert (done.returncode == 0) == (len(sbatched) == 3), (done.returncode, sbatched)
+    # A refusal submits nothing at all; a pilot submission is exactly ffgs + sprite + one eval.
+    assert len(sbatched) == (3 if done.returncode == 0 else 0), (done.returncode, sbatched)
     return done.returncode == 0
 others = [f"{700 + i} dd-sweep" for i in range(10)] + [f"800_{i} halo-train" for i in range(6)] + ["810 srm-eval"]
 mrv = lambda k: [f"600_{i} mrv-vace-preview" for i in range(k)]
@@ -160,5 +162,10 @@ assert submit(others), "other projects' jobs counted against the MRV cap"
 assert submit(others + mrv(13)), "13 mrv + 3 = 16 refused"
 assert not submit(others + mrv(14)), "14 mrv + 3 = 17 submitted"
 assert not submit(mrv(2) + ["601 mrv-realook-832-ffgs"]), "duplicate real-look chain submitted"
+# The submit lock follows MRV_SUBMIT_LOCK (shared with realook_car_probe.sh), else ~/.cache/mrv-slurm-submit.lock.
+assert (root / "home" / ".cache" / "mrv-slurm-submit.lock").is_file(), "default submit lock not used"
+custom = root / "locks" / "shared.lock"
+assert submit(others, lock=custom) and custom.is_file(), "MRV_SUBMIT_LOCK ignored"
+print("  submit lock: MRV_SUBMIT_LOCK honoured, default ~/.cache/mrv-slurm-submit.lock")
 print("  submit cap counts only mrv-* jobs (13 + 3 allowed, 14 + 3 refused)")
 print("E2E2_OK")

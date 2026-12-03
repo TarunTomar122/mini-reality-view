@@ -21,12 +21,13 @@ export TMPDIR="$PWD/$run/tmp" HF_HOME="$PWD/hf" HF_HUB_OFFLINE=1 PYTHONUNBUFFERE
 export PYTHONPATH="$PWD/scripts_realook:$PWD/scripts:$PWD"
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 rev=ec4d2cb062b548996b179d493fdd05340de702a1
+cache=${MRV_CACHE:-$run/cache}  # MRV_REPAINT=1 runs use their own cache, e.g. MRV_CACHE=runs/realook/cache-repaint
 case "$1" in
   pairs)
     exec ext/DrivingForward/.venv/bin/python scripts_realook/realook_pairs.py --shard "$2" --shards "$3"
     ;;
   encode)
-    exec .venv/bin/python -u scripts_realook/realook_encode.py --shard "$2" --shards "$3"
+    exec .venv/bin/python -u scripts_realook/realook_encode.py --shard "$2" --shards "$3" --out "$cache"
     ;;
   train)
     out="$run/fit-$2"
@@ -37,7 +38,7 @@ case "$1" in
     init=(--init-checkpoint runs/vace_aligned/fit/checkpoint-03000.pt)
     [[ "${5:-warm}" == fresh ]] && init=()
     .venv/bin/python -u scripts_realook/train_vace_sim.py train --aligned-sim runs/vace_aligned/sim \
-      --photo-cache "$run/cache" "${init[@]}" "${resume[@]}" --lr "${4:-3e-5}" --warmup 100 --grad-accum 4 \
+      --photo-cache "$cache" "${init[@]}" "${resume[@]}" --lr "${4:-3e-5}" --warmup 100 --grad-accum 4 \
       --revision "$rev" --out "$out" --steps "$3" --save_every 250 --skip-previews &
     pid=$!
     trap 'kill -USR1 "$pid"; wait "$pid"; exit 0' USR1

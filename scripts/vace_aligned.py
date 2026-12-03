@@ -59,6 +59,10 @@ def encode_context(vae, rgb, coverage):
     video = torch.from_numpy(rgb).to(vae.device).permute(3, 0, 1, 2)[None].float().div_(127.5).sub_(1)
     mask = torch.from_numpy(~coverage).to(vae.device)[None, None].float()
     video.masked_fill_(mask.bool(), 0)
+    if os.environ.get("MRV_REPAINT"):
+        # Repaint conditioning (Neon): the whole splat render (holes black) is guidance the model may redraw
+        # everywhere, instead of pixels to keep. Same switch at encode, train and eval time.
+        mask = torch.ones_like(mask)
     # Use the native packer without instantiating the unused text encoder and tokenizer.
     codec = SimpleNamespace(
         vae=vae, vae_scale_factor_temporal=4, vae_scale_factor_spatial=8,

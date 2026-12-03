@@ -727,7 +727,9 @@ def run_on_device(args, device, rank):
         del payload
     transformer_files = cached_transformer_files(args.revision) if args.stage_transformer or args.verify_transformer else None
     # The shared model store is much slower at the random reads caused by mmap.
-    sequential_load = bool(args.preview_part) or (args.mode == "render" and bool(args.ffgs_control))
+    # Photo-cache fits too: an mmap load of the transformer took 18 min per shard on 3 Dec (carft832 memtest).
+    sequential_load = bool(args.preview_part) or (args.mode == "render" and bool(args.ffgs_control)) or \
+        (args.mode == "train" and bool(args.photo_cache))
     load_started = perf_counter()
     print(f"Loading Wan VAE for {args.mode}", flush=True)
     vae = load_codec(device, dtype, disable_mmap=sequential_load)

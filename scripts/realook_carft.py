@@ -73,7 +73,8 @@ OCCLUDER_MARGIN_M = 1.0
 BOX_MARGIN_M = .2              # box grown by this for the inside-point count (box / sweep timing, annotation slack)
 GROUND_CUT_M = .25             # inside points must sit this far above the box bottom (no road points in empty boxes)
 LIDAR_MAX_DT_S = .06           # nearest sweep must be within 60 ms of the camera frame (LIDAR_TOP runs at 20 Hz)
-EGO_HITS = dict(x=(-3.1, 4.4), y=1.7, z=2.5)  # probe.EGO_BOX grown 0.5 m: our own car's lidar returns are dropped
+EGO_HITS = dict(x=[-3.1, 4.4], y=1.7, z=2.5)  # probe.EGO_BOX grown 0.5 m: our own car's lidar returns are dropped
+# (a list, not a tuple: zone_settings is compared with its own JSON reload; zone_settings also normalises via JSON)
 SLOT_MIN_CELLS = 4             # a latent slot counts as supported with >= 4 surviving weight-2.5 cells
 NEAR = 0.2                     # box faces clipped at 0.2 m, as mrv.carmap.paint_box
 MAX_RANGE_M = probe.MAX_RANGE_M
@@ -284,6 +285,12 @@ ZONE_STATE = {}
 
 
 def zone_settings(a):
+    """JSON round-tripped, so it compares equal to the copy stored in zones/*.npz, summary.json and selection.json
+    (a tuple would come back as a list and every comparison would fail)."""
+    return json.loads(json.dumps(_zone_settings(a)))
+
+
+def _zone_settings(a):
     return {"labels": list(LABELS), "static_speed": STATIC_SPEED, "min_visibility": MIN_VISIBILITY,
             "min_lidar_pts": MIN_LIDAR_PTS, "min_in_image": MIN_IN_IMAGE, "min_front_pts": MIN_FRONT_PTS,
             "max_occluded": MAX_OCCLUDED, "occluder_margin_m": OCCLUDER_MARGIN_M, "box_margin_m": BOX_MARGIN_M,

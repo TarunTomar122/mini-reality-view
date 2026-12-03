@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 07:39",
+  "text": "Sharpness test 1: giving the video model a text prompt (B, C) makes the picture visibly crisper than no text (A): brick facades, barriers and building edges sharpen, and a smeared parked car cleans up. But it also invents road markings that are not there (a bike symbol, extra lane lines, zebra stripes in the rain), which our rules count as a fail. The prompt asked for 'clear lane markings', so it drew them. Re-running with a prompt that only describes the look.",
+  "img": "figs/realook_text_compare.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 06:19",
   "text": "Fixing the jumpiness. The video was made in 17-frame clips that switched every 8 frames, and every switch caused a visible jump (frame change doubled exactly there). Now neighbouring clips are rendered together and decoded as one: the jump at the switch points is gone (21 -> 12 on the brick street). Catch: some frames got softer, probably from the fresh noise each clip now starts from; trying other noise draws next. Also planned with Astra and Neon: making it live (few-step, frame-by-frame).",
   "img": "figs/realook_blend_stills.png",

@@ -172,9 +172,12 @@ def sample_rgb_windows(model, vae, contexts, text, args):
         raise ValueError(f"noise shape {tuple(noise.shape)} != {shape}")
     latents, schedulers = [], []
     for k in range(len(contexts)):
-        z = noise.to(device).clone()
         if k:
+            # Fresh, fixed noise for this window's new frames; the overlap reuses the previous window's draw.
+            z = torch.randn(shape, generator=torch.Generator().manual_seed(args.seed * 100003 + k)).to(device)
             z[:, :, 1:3] = latents[k - 1][:, :, 3:5]
+        else:
+            z = noise.to(device).clone()
         latents.append(z)
         scheduler = UniPCMultistepScheduler.from_pretrained(
             VACE, subfolder="scheduler", revision=args.revision, local_files_only=True)
@@ -182,6 +185,8 @@ def sample_rgb_windows(model, vae, contexts, text, args):
         schedulers.append(scheduler)
     with attention_context(args.sixview):
         for t in schedulers[0].timesteps:
+            if STOP:
+                return None
             velocities = [predict(model, z, t[None], c, text) for z, c in zip(latents, contexts)]
             for k in range(1, len(velocities)):
                 shared = (velocities[k - 1][:, :, 3:5] + velocities[k][:, :, 1:3]) / 2

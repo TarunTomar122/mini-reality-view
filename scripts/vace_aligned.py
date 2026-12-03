@@ -291,12 +291,18 @@ def render_real(args, vae, sample, atomic_save, stopped):
             pad = 8 * (count - 1) + FRAMES - n
             padded_rgb = np.concatenate([rgb, np.repeat(rgb[-1:], pad, 0)]) if pad > 0 else rgb
             padded_cov = np.concatenate([coverage, np.repeat(coverage[-1:], pad, 0)]) if pad > 0 else coverage
-            contexts = [preview_context(args, vae, padded_rgb[8 * j:8 * j + FRAMES], padded_cov[8 * j:8 * j + FRAMES],
-                                        f"{scene}-{8 * j:04d}") for j in range(count)]
-            if stopped():
-                return
             started = perf_counter()
-            output = args.sample_windows(contexts)[:n]
+            contexts = []
+            for j in range(count):
+                if stopped():
+                    return
+                contexts.append(preview_context(args, vae, padded_rgb[8 * j:8 * j + FRAMES],
+                                                padded_cov[8 * j:8 * j + FRAMES], f"{scene}-{8 * j:04d}"))
+            result = args.sample_windows(contexts)
+            if result is None or stopped():
+                return
+            output = result[:n].copy()
+            output[~selected] = 0  # keep the zero-fill convention for rejected ticks
             seconds, windows = perf_counter() - started, count
         for start, assigned in ({} if blend else window_assignment(len(ticks))).items():
             if stopped():

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Real-look car-clarity probe, Step 1 (scripts/realook_car_probe.py). Camera-only car masks (BEVFormer on causal
-# six-camera rigs + our causal tracker), 3-zone VACE conditioning, five arms on the exact realook baseline settings
+# Real-look car-clarity probe, Step 1 (scripts/realook_car_probe.py). Camera-only car + pedestrian masks (BEVFormer
+# on causal six-camera rigs + our causal tracker), 3-zone VACE conditioning, five arms on the exact realook baseline
+# settings
 # (u3000 = runs/realook/fit-warm3e5/checkpoint-03000.pt, fixed A6000 noise, joined windows, stitched decode, ego paste).
 #
 # Code on mlp (upload by hand, nothing else is touched):
@@ -26,7 +27,9 @@
 #   render  five arms (cached arms reused only with a matching identity; baseline parity vs the matched 0234
 #           reference) -> report (exits nonzero unless every scene x arm and every report file verifies)
 #   report  report only
-# Optional env: MRV_PROBE_ARGS (extra flags for every python stage, e.g. "--box-dilate-px 6 --with-pedestrians"),
+# The redraw mask holds vehicles AND pedestrians by default (python default; "--no-pedestrians" for vehicles only).
+# Optional env: MRV_PROBE_ARGS (extra flags for every python stage, e.g. "--box-dilate-px 6"; --bev-extractor is
+#   refused there: set MRV_BEV_EXTRACTOR instead, so the file prep executes is the file provenance binds),
 #   MRV_PROBE_ARMS (subset of: baseline b1_u3000_splat b2_base_splat c1_base_mesh3d c2_u3000_mesh3d).
 # Pull: rsync -a mlp:mini-reality-view/runs/realook/car_probe/report/ pulled/realook/car_probe/
 #SBATCH --partition=Teaching
@@ -50,12 +53,23 @@ export OMP_NUM_THREADS="$threads" OPENBLAS_NUM_THREADS="$threads" MKL_NUM_THREAD
 # The baseline keep rule must not be changed by an inherited variable (the probe refuses these too).
 unset MRV_REPAINT MRV_ALPHA_THRESHOLD MRV_COVER_ERODE MRV_TEXT MRV_NEG MRV_CFG MRV_TEXT_REGION MRV_DRIVES MRV_NOISE
 read -r -a extra <<< "${MRV_PROBE_ARGS:-}"
+for word in "${extra[@]}"; do
+  # argparse also takes unique prefixes (--bev-e, --bev-ext=...), and the last occurrence wins.
+  if [[ "$word" == --bev-e* ]]; then
+    echo "MRV_PROBE_ARGS must not set --bev-extractor ('$word'): use MRV_BEV_EXTRACTOR," \
+      "so prep runs and binds one file" >&2
+    exit 2
+  fi
+done
 arms=()
 if [[ -n "${MRV_PROBE_ARMS:-}" ]]; then read -r -a arms <<< "--arms ${MRV_PROBE_ARMS}"; fi
 scenes=(scene-0234 scene-0043)
 # One resolved extractor path: the file prep executes is the file boxes-bind / boxes-check / tracks hash.
 extractor="$(realpath -m "${MRV_BEV_EXTRACTOR:-scripts/bev_extract.py}")"
-probe() { .venv/bin/python -u "$code/realook_car_probe.py" "$@" --root "$root" --bev-extractor "$extractor" "${extra[@]}"; }
+# The resolved extractor goes last, after the extra flags, so it always wins even if the refusal above were bypassed.
+probe() {
+  .venv/bin/python -u "$code/realook_car_probe.py" "$@" --root "$root" "${extra[@]}" --bev-extractor "$extractor"
+}
 
 references() {  # matched joined-window u3000 baselines already rendered on mlp (0234 is mandatory)
   reference=()

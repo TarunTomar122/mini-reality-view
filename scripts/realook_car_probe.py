@@ -25,6 +25,8 @@ relative velocity, projected with the FF-GS chase camera (mrv.carmap.project == 
 uncropped 512x288; camera 2.4 m above the nuScenes ego origin on the ground). The Panda3D mesh pass puts the chase
 chassis at z = 0, NOT at path3's +0.537 m (that offset matches the MetaDrive answer keys, not the FF-GS render), and
 asserts its lens projection against the same camera.
+The redraw zone holds vehicles AND pedestrians by default (--no-pedestrians: vehicles only); the labels are
+recorded in tracks, hints and every arm identity, so outputs built with another label set are refused, not reused.
 Caveat: scene-0234 and scene-0043 are nuScenes *train* drives, so the BEVFormer checkpoint saw them (with labels) in
 training; inference is still camera-only, but its boxes are likely better here than on held-out drives.
 
@@ -572,8 +574,13 @@ def stage_boxes_bind(a):
 
 
 # ---------------------------------------------------------------------------------------------------- stage: tracks
+def redraw_labels(a):
+    """Detector labels in the redraw mask: cars and people by default (--no-pedestrians for vehicles only)."""
+    return sorted(set(VEHICLE_LABELS) | (set(PEDESTRIAN_LABELS) if a.with_pedestrians else set()))
+
+
 def stage_tracks(a):
-    labels = set(VEHICLE_LABELS) | (set(PEDESTRIAN_LABELS) if a.with_pedestrians else set())
+    labels = redraw_labels(a)
     manifest = json.loads((a.root / "stage1_manifest.json").read_text())
     for scene in a.scenes:
         reason = check_boxes(a, scene)
@@ -590,7 +597,7 @@ def stage_tracks(a):
         poses = track_stream(stream, latency=not a.no_latency_comp)
         counts = [len(p) for p in poses.values()]
         atomic_json(a.root / "tracks" / f"{scene}.json", {
-            "scene": scene, "labels": sorted(labels), "score": a.score, "latency_comp": not a.no_latency_comp,
+            "scene": scene, "labels": labels, "score": a.score, "latency_comp": not a.no_latency_comp,
             "source": "BEVFormer fixed_calib zero_canbus no_prev on causal six-camera rigs (camera-only)",
             "boxes_provenance_sha256": sha256_file(bound), "ticks": {str(t): p for t, p in poses.items()}})
         print(f"TRACKS {scene} ticks={len(poses)} boxes/tick median={np.median(counts):.0f} max={max(counts)}", flush=True)
@@ -889,7 +896,11 @@ def stage_hints(a):
         raw, ticks, selected, rgb, coverage = ffgs_inputs(a.ffgs, scene)
         control = control_digest(a.ffgs, scene, ticks, selected, rgb, coverage)
         tracks_path = a.root / "tracks" / f"{scene}.json"
-        tracks = json.loads(tracks_path.read_text())["ticks"]
+        track_file = json.loads(tracks_path.read_text())
+        if track_file.get("labels") != redraw_labels(a):
+            raise SystemExit(f"{tracks_path} tracks labels {track_file.get('labels')}, this run redraws "
+                             f"{redraw_labels(a)}: rerun tracks (prep) with the same MRV_PROBE_ARGS")
+        tracks = track_file["ticks"]
         mesh_path = a.root / "mesh" / f"{scene}.npz"
         mesh, identity = None, None
         if mesh_path.exists():
@@ -914,7 +925,8 @@ def stage_hints(a):
                    mesh_valid=hints["mesh_valid"],
                    splat_hint=hints["splat_hint"] if a.splat_fill == "blur" else np.zeros(0, np.uint8))
         atomic_json(a.root / "hints" / f"{scene}.json", {
-            "label": LABEL, "stats": hints["stats"], "colours": hints["colours"], "box_dilate_px": a.box_dilate_px,
+            "label": LABEL, "redraw_labels": redraw_labels(a), "stats": hints["stats"], "colours": hints["colours"],
+            "box_dilate_px": a.box_dilate_px,
             "ground": a.ground, "splat_fill": a.splat_fill, "control_sha256": control,
             "tracks_sha256": sha256_file(tracks_path), "mesh_identity": identity, "mesh_available": mesh is not None,
             "mesh_lens_error_px": float(mesh["lens_error_px"]) if mesh is not None else None,
@@ -965,10 +977,14 @@ def run_shas(a):
 
 def scene_shas(a, scene, control):
     """Per-drive inputs of every arm; refuses hints built from another FF-GS control."""
-    found = json.loads((a.root / "hints" / f"{scene}.json").read_text()).get("control_sha256")
-    if found != control:
+    record = json.loads((a.root / "hints" / f"{scene}.json").read_text())
+    if record.get("control_sha256") != control:
         raise SystemExit(f"{scene}: hints were built from another FF-GS control; rerun hints")
-    return {"hints": sha256_file(a.root / "hints" / f"{scene}.npz"), "control": control}
+    if record.get("redraw_labels") != redraw_labels(a):
+        raise SystemExit(f"{scene}: hints redraw {record.get('redraw_labels')}, this run redraws {redraw_labels(a)}; "
+                         "rerun prep, mesh and hints with the same MRV_PROBE_ARGS")
+    return {"hints": sha256_file(a.root / "hints" / f"{scene}.npz"), "control": control,
+            "labels": redraw_labels(a)}
 
 
 def arm_identity(a, arm, shas):
@@ -977,7 +993,7 @@ def arm_identity(a, arm, shas):
             "checkpoint_sha256": shas["checkpoint"] if lora == "u3000" else None, "noise_sha256": shas["noise"],
             "text_sha256": shas["base_text"] if lora == "base" else None, "blend_windows": True, "seed": a.seed,
             "sample_steps": a.sample_steps, "revision": a.revision, "control_sha256": shas["control"],
-            "hints_sha256": shas["hints"], "render_sha256": shas["render"]}
+            "redraw_labels": shas["labels"], "hints_sha256": shas["hints"], "render_sha256": shas["render"]}
 
 
 def arm_path(a, arm, scene):
@@ -1614,10 +1630,27 @@ def self_test():
         settings.allow_unmatched_reference = True
         assert baseline_parity(settings, "scene-0234", frames, ticks, compare, shas)["status"].startswith("unmatched")
         assert baseline_parity(settings, "scene-0043", frames, ticks, compare, shas) == {"status": "no reference"}
+    # Redraw labels: people by default, recorded in hints and arm identity; hints with another label set are refused.
+    with TemporaryDirectory() as scratch:
+        people = SimpleNamespace(root=Path(scratch), with_pedestrians=True, seed=0, sample_steps=24, revision=REV)
+        cars = SimpleNamespace(**dict(vars(people), with_pedestrians=False))
+        assert "pedestrian" in redraw_labels(people) and "pedestrian" not in redraw_labels(cars)
+        (people.root / "hints").mkdir()
+        atomic_npz(people.root / "hints" / "scene-0234.npz", ticks=np.arange(3))
+        atomic_json(people.root / "hints" / "scene-0234.json",
+                    {"control_sha256": "c", "redraw_labels": redraw_labels(cars)})
+        try:
+            scene_shas(people, "scene-0234", "c")
+            raise AssertionError("hints built for vehicles only must be refused by a cars+people run")
+        except SystemExit:
+            pass
+        found = scene_shas(cars, "scene-0234", "c")
+        ident = arm_identity(cars, "b1_u3000_splat", dict(found, checkpoint="k", noise="n", render="r", base_text=None))
+        assert ident["redraw_labels"] == redraw_labels(cars)
     print("SELF_TEST_OK 3-zone encoder (inactive/reactive/mask channels, baseline equivalence), FF-GS/carmap/Panda "
           f"camera agreement (0.537 m chassis would shift a lead car {shift:.1f} px), box occlusion, causal tracker with "
           "latency compensation, tint + weak-support fallback, provenance digests, strict lens check, arm verification, "
-          "baseline parity, windows, crop picks", flush=True)
+          "baseline parity, redraw labels (people by default), windows, crop picks", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------- cli
@@ -1631,7 +1664,10 @@ def main():
     p.add_argument("--dataroot", type=Path, default=Path("data/nuscenes_full"))
     p.add_argument("--boxes", type=Path, help="Directory of <scene>-boxes.json (default <root>/boxes)")
     p.add_argument("--score", type=float, default=.3, help="BEVFormer score threshold (path3_control default)")
-    p.add_argument("--with-pedestrians", action="store_true", help="Also put pedestrians in the redraw zone")
+    p.add_argument("--with-pedestrians", dest="with_pedestrians", action="store_true", default=True,
+                   help="Put pedestrians in the redraw zone with the vehicles (default)")
+    p.add_argument("--no-pedestrians", dest="with_pedestrians", action="store_false",
+                   help="Vehicles only in the redraw zone")
     p.add_argument("--no-latency-comp", action="store_true", help="Leave boxes at their exposure time")
     p.add_argument("--ground", choices=("zero", "detected"), default="zero",
                    help="Box bottoms on the ego ground plane (path3 style) or at the detected height")

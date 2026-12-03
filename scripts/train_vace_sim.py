@@ -310,6 +310,9 @@ def main():
     parser.add_argument("--control-mode", choices=CONTROL_MODES, default="native",
                         help="Real renders: native = control rendered at --render-wh; upscaled512 = the 512x288 control "
                              "letterboxed into the --render-wh camera")
+    parser.add_argument("--train-wh", type=parse_wh, default=BASE_WH, metavar="WxH",
+                        help="Photo-cache training size, e.g. 832x480 (cache latents must be [.., H/8, W/8]); "
+                             "--init-checkpoint may come from a 512x288 fit (the LoRA is resolution-agnostic)")
     parser.add_argument("--camera-only-control", dest="camera_only", action="store_true",
                         help="Real renders: refuse DrivingForward controls not exported fixed_rig_camera_only "
                              "(always on for --render-wh / --control-mode other than the 512x288 default)")
@@ -323,6 +326,8 @@ def main():
             control_mode_id(args.control_mode, args.render_wh)
         except ValueError as error:
             parser.error(str(error))
+    if args.train_wh != BASE_WH and (args.mode != "train" or not args.photo_cache):
+        parser.error("--train-wh is for --photo-cache training")
     if args.text_region and not args.text_embeds:
         parser.error("--text-region needs --text-embeds")
     if args.text_region and (not args.ffgs_control or os.environ.get("MRV_REPAINT") == "1"):
@@ -684,11 +689,13 @@ def run_on_device(args, device, rank):
         return bool(stop_signal.item())
 
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-    size = (512, 288)
+    size = tuple(getattr(args, "train_wh", BASE_WH))  # 512x288 unless a photo-cache fit asks for another size
     args.size = size
     args.out.mkdir(parents=True, exist_ok=True)
     partitions = json.loads(Path("data/temporal_lists.json").read_text())
     identity = {"revision": args.revision, "base": BASE_REVISION, "size": size, "frames": FRAMES}
+    if size != BASE_WH:
+        identity["init_size"] = BASE_WH  # warm start from a 512x288 fit; checked below
     if args.sixview:
         identity["conditioning"] = SIXVIEW_FORMAT
     if args.aligned_sim:
@@ -738,6 +745,10 @@ def run_on_device(args, device, rank):
             if args.bind_cache_content:  # resume only onto byte-identical cache files (realook_carft, Astra 3 Dec)
                 content.update(f"{path.name}\t{hashlib.sha256(payload).hexdigest()}\n".encode())
             item = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+            latent = (5, size[1] // 8, size[0] // 8)
+            if (tuple(item["x0"].shape) != (1, 16, *latent) or tuple(item["context"].shape) != (1, 96, *latent)
+                    or tuple(item["weight"].shape) != (1, 1, *latent)):
+                raise ValueError(f"{path.name}: latents {tuple(item['x0'].shape)} do not fit {wh_tag(size)} training")
             cached.append((item["x0"], item["context"], item["weight"]))
             del payload
         if args.bind_cache_content:
@@ -813,7 +824,12 @@ def run_on_device(args, device, rank):
     if checkpoint or init:
         source = checkpoint if checkpoint else init
         expected = source["identity"]
-        if any(expected.get(key) != identity.get(key) for key in ("revision", "base", "size", "frames", "conditioning")):
+        keys = ("revision", "base", "size", "frames", "conditioning")
+        if not checkpoint and "init_size" in identity:  # 832 fit warm-started from a 512 fit: same model, other size
+            keys = tuple(key for key in keys if key != "size")
+            if tuple(expected.get("size", ())) != tuple(identity["init_size"]):
+                raise ValueError(f"Init checkpoint size {expected.get('size')} != {identity['init_size']}")
+        if any(expected.get(key) != identity.get(key) for key in keys):
             raise ValueError("Checkpoint model identity changed")
         weights = source["lora"] | source.get("camera_projection", {})
         if set(weights) != set(parameters):

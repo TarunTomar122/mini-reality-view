@@ -24,7 +24,9 @@ The hint is the probe's arm-B splat (splat RGB on covered car pixels, others bla
 per clip, so both eval arms (b1 splat, c2 mesh) are trained. About half the training cache is the old pairs unchanged
 (symlinked), so the model keeps the street.
 The context is packed by realook_car_probe.encode_3zone_context (the probe's inference packer), which with an empty car
-mask is bit-identical to vace_aligned.encode_context (the realook inference/training packer); self-test asserts both.
+mask gives vace_aligned.encode_context's VAE inputs (the realook inference/training packer) bit-exactly on the CPU; on a
+GPU encode_context's pixels can sit 1 float32 ULP away (CUDA divides by a scalar as a * (1 / b)), so encode_check proves
+identical packing ops bit-exactly and bounds the context gap (self-test asserts both).
 
 Stages (slurm/realook_carft.sh chains them; outputs under --root, default runs/realook/carft2):
   zones     (.venv, CPU, devkit)  zones/<clip>.npz + zones/summary.json; checks each clip's target photos
@@ -947,9 +949,22 @@ def stage_mesh_sheet(a):
 
 # ---------------------------------------------------------------------------------------------------- stage: encode
 def encode_check(vae, encode_context, rgb, coverage, cached_context):
-    """First clip of a shard: the 3-zone packer with no car == vace_aligned.encode_context exactly (same VAE call
-    inputs), and our recomputed old-style context matches the cached one up to bf16 / GPU noise."""
+    """First clip of a shard: the 3-zone packer with no car == vace_aligned.encode_context, and our recomputed old-style
+    context matches the cached one up to bf16 / GPU noise.
+
+    The two differ in ONE place only: where the pixels are scaled. The probe packer (the eval / inference packer, which
+    the probe's render digest pins, so it stays as it is) builds video = rgb / 127.5 - 1 on the CPU (true float32
+    division); encode_context builds it on vae.device, and CUDA divides a tensor by a scalar as a * (1 / b), which can
+    land one float32 ULP away. After the bf16 cast in prepare_video_latents that is still visible for uint8 127
+    (-0.0039368 vs -0.0039063), so a splat with 127s gives a context one bf16 step off in a few cells. Hence:
+      1. CPU pixel rule: packer video / mask == encode_context's rule, bit-exact (true division on both).
+      2. Same VAE inputs -> same context: the (video, mask) encode_context hands prepare_video_latents, re-packed with
+         probe.pack_context, gives encode_context's context bit-exactly (identical packing ops, device and dtype).
+      3. Device inputs: packer mask == encode_context's mask; packer video within 2 float32 ULPs (2**-22) of it.
+      4. The packer's own context (what training stores and eval computes) vs encode_context: bit-exact when the VAE
+         inputs are identical; otherwise mean |diff| <= 1e-3 and max |diff| <= 4 VAE-dtype ULPs at the context scale."""
     import torch
+    from diffusers import WanVACEPipeline
 
     video_a, mask_a = probe.three_zone_video_mask(rgb, coverage, np.zeros_like(coverage), np.zeros_like(rgb))
     video_b = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float().div_(127.5).sub_(1)
@@ -957,16 +972,50 @@ def encode_check(vae, encode_context, rgb, coverage, cached_context):
     video_b.masked_fill_(mask_b.bool(), 0)
     if not (torch.equal(video_a, video_b) and torch.equal(mask_a, mask_b)):
         raise SystemExit("3-zone packer inputs differ from vace_aligned.encode_context with no car zone")
-    fresh = encode_context(vae, rgb, coverage).float().cpu()
-    no_car = probe.encode_3zone_context(vae, rgb, coverage, np.zeros_like(coverage), np.zeros_like(rgb)).float().cpu()
-    same = float((fresh - no_car).abs().max())  # identical VAE inputs; only GPU kernel nondeterminism may remain
-    if same > 1e-2:
-        raise SystemExit(f"no-car 3-zone context differs from encode_context by {same}")
-    diff = (fresh.to(torch.bfloat16).float() - cached_context.float()).abs()
-    print(f"ENCODE_CHECK packer inputs identical; no-car 3-zone vs encode_context max {same:.2e}; vs cached old "
+    seen = []
+    native = WanVACEPipeline.prepare_video_latents
+
+    def capture(codec, video, mask, *args, **kwargs):
+        seen.append((video.detach().clone(), mask.detach().clone()))
+        return native(codec, video, mask, *args, **kwargs)
+
+    with torch.no_grad():
+        WanVACEPipeline.prepare_video_latents = capture
+        try:
+            fresh = encode_context(vae, rgb, coverage)
+        finally:
+            WanVACEPipeline.prepare_video_latents = native
+        if len(seen) != 1:
+            raise SystemExit(f"encode_context called prepare_video_latents {len(seen)} times, expected once")
+        video_dev, mask_dev = seen[0]
+        if not torch.equal(probe.pack_context(vae, video_dev, mask_dev), fresh):
+            raise SystemExit("probe.pack_context differs from encode_context on identical VAE inputs")
+        ours_video, ours_mask = video_a.to(video_dev.device), mask_a.to(mask_dev.device)
+        if not torch.equal(ours_mask, mask_dev):
+            raise SystemExit("3-zone packer mask differs from encode_context's mask on the device")
+        pixel = float((ours_video - video_dev).abs().max())
+        if pixel > 2 ** -22:
+            raise SystemExit(f"3-zone packer pixels differ from encode_context's by {pixel:.3g} (> 2 float32 ULPs)")
+        flipped = int((ours_video.to(vae.dtype) != video_dev.to(vae.dtype)).sum())
+        no_car = probe.encode_3zone_context(vae, rgb, coverage, np.zeros_like(coverage), np.zeros_like(rgb))
+    if flipped == 0 and not torch.equal(no_car, fresh):
+        raise SystemExit("no-car 3-zone context differs from encode_context although the VAE inputs are identical")
+    gap = (fresh.float() - no_car.float()).abs()
+    scale = float(fresh.float().abs().max())
+    ulp = torch.finfo(fresh.dtype).eps * 2.0 ** math.floor(math.log2(scale)) if scale > 0 else 0.0
+    if gap.max() > 4 * ulp or gap.mean() > 1e-3:
+        raise SystemExit(f"no-car 3-zone context differs from encode_context by max {float(gap.max()):.3g} "
+                         f"(> 4 x {ulp:.3g}, the {fresh.dtype} ULP at |context| {scale:.3g}) or mean "
+                         f"{float(gap.mean()):.3g} (> 1e-3); {flipped} VAE input values differ")
+    diff = (fresh.cpu().to(torch.bfloat16).float() - cached_context.float()).abs()
+    print(f"ENCODE_CHECK packer inputs identical on CPU; pack_context == encode_context on identical inputs; device "
+          f"pixels within {pixel:.2g} ({flipped} {vae.dtype} input values differ: CUDA scalar division); no-car 3-zone "
+          f"vs encode_context max {float(gap.max()):.3g} ({float(gap.max()) / ulp if ulp else 0:.0f} ULP at |context| "
+          f"{scale:.3g}) mean {float(gap.mean()):.2e}, {int((gap > 0).sum())} of {gap.numel()} values; vs cached old "
           f"context mean {diff.mean():.5f} max {diff.max():.4f}", flush=True)
     if diff.mean() > .05:
         raise SystemExit("recomputed old-style context is far from the cached one: wrong pair / cache pairing")
+    return flipped
 
 
 def encode_code_digest():
@@ -1468,7 +1517,7 @@ def self_test():
         import torch
         import torch.nn.functional as F
         from types import SimpleNamespace
-        from diffusers import WanVACEPipeline  # noqa: F401
+        from diffusers import WanVACEPipeline
     except ImportError as error:
         notes.append(f"packing equivalence skipped ({error})")
     else:
@@ -1495,6 +1544,27 @@ def self_test():
             base = encode_context(PoolVAE(), rgb, coverage)
             ours = probe.encode_3zone_context(PoolVAE(), rgb, coverage, car, hint, valid)
             assert torch.equal(base, ours), "no redraw zone must reproduce the old training/inference context exactly"
+            # encode_check (the encode stage's first-clip gate): exact on CPU; with CUDA's scalar division a * (1 / b)
+            # the inputs move by <= 1 float32 ULP and pass the tolerance; a real pixel change is refused.
+            assert encode_check(PoolVAE(), encode_context, rgb, coverage, base.to(torch.bfloat16)) == 0
+
+            def cuda_like(vae, rgb, coverage, offset=0.0):  # encode_context's body with CUDA's division by a scalar
+                video = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float().mul_(torch.tensor(1 / 127.5)).sub_(1)
+                mask = torch.from_numpy(~coverage)[None, None].float()
+                video.masked_fill_(mask.bool(), 0).add_(offset)
+                codec = SimpleNamespace(vae=vae, vae_scale_factor_temporal=4, vae_scale_factor_spatial=8,
+                                        transformer=SimpleNamespace(config=SimpleNamespace(patch_size=(1, 2, 2))))
+                latents = WanVACEPipeline.prepare_video_latents(codec, video, mask, reference_images=[[]], device=vae.device)
+                packed = WanVACEPipeline.prepare_masks(codec, mask, reference_images=[[]]).to(latents)
+                return torch.cat((latents, packed), dim=1)
+
+            assert encode_check(PoolVAE(), cuda_like, rgb, coverage, base.to(torch.bfloat16)) > 0
+            try:
+                encode_check(PoolVAE(), lambda v, r, c: cuda_like(v, r, c, 1e-3), rgb, coverage, base.to(torch.bfloat16))
+            except SystemExit as refusal:
+                assert "pixels differ" in str(refusal), refusal
+            else:
+                raise AssertionError("encode_check accepted pixels moved by 1e-3")
         zones["car"][:, 64:128, 128:192] = True                            # a car over splat
         zones["car"][:, 64:128, 320:384] = True                            # a car over a hole
         rgb, coverage, car, hint, valid = example_inputs(pair, zones, None, "splat", False, 30)
@@ -1532,7 +1602,8 @@ def self_test():
     assert .4 < sum(h == "mesh" for _, h in car) / len(car) < .6
     print("SELF_TEST_OK carft: copied helpers == realook_pairs / realook_encode, GT box pose == devkit corners, "
           "pinhole raster (hull IoU, occlusion, near clip), zones + gates (bracketing, target-view lidar, occluder wall, edge), mesh camera == pinhole within "
-          f"{.5 / SCALE} px, weights (== latent_weight without zones), 3-zone packing == encode_context without cars and "
+          f"{.5 / SCALE} px, weights (== latent_weight without zones), 3-zone packing == encode_context without cars (encode_check: exact on CPU, CUDA scalar division "
+          f"within tolerance, moved pixels refused) and "
           f"== the probe packer with cars, mesh tint, selection{' | notes: ' + '; '.join(notes) if notes else ''}",
           flush=True)
 

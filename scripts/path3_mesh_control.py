@@ -1,4 +1,6 @@
 """Render uncropped ego-local TPV meshes from causal camera detections and road paint."""
+from __future__ import annotations
+
 import argparse
 from dataclasses import dataclass, field
 import json

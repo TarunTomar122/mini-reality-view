@@ -69,3 +69,24 @@ All fine for research. The Apache routes (CF++, Self Forcing) are preferred for 
 2. Scope's LongLive route vs going straight to the CF++ frame-wise 2-step: which is faster for us?
 3. Is control at 2.5 updates/s (hold the control across a 4-frame chunk) acceptable for a driving view? Or should we design for per-tick control from the start?
 4. Anything that makes 10 fps impossible that we have missed?
+
+## Neon review (3 Dec) — accepted changes
+- **Skip Step 2(a), Scope/LongLive.** Go straight to Causal Forcing++ `framewise-2step.pt`, extending our own `mrv/wan_causal.py` (and `mrv/wan_dmd.py` if distilling) to the VACE transformer. Borrow LongLive's 1-frame attention sink plus sliding window for drives longer than 81 frames.
+- **Add Step 2.5:** freeze the CF++ backbone and fine-tune only our VACE LoRA on the 951 real-photo clips, with causally rebuilt mask packing. This comes before any full DMD.
+- **Step 1 additions:**
+  - test text = zeros AND a cached umT5 embedding (the fast models are CFG-distilled on real text);
+  - sweep `vace_context_scale` over {0.7, 1.0, 1.3};
+  - use a second noise seed;
+  - check base-block parity between T2V-1.3B and VACE-1.3B;
+  - time 1-latent vs 5-latent forwards;
+  - profile the splat predictor's stages.
+- **Control timing:** make the packer take 4 frames per chunk. One flag switches between:
+  - held control (repeat frame 0; the fastest 1-GPU demo);
+  - buffered 10 Hz control (4 real ticks; ~250 ms average lag; the preferred final mode).
+- **Blocker:** DrivingForward is pinned to PyTorch 1.12 / CUDA 11.3 and won't run on an H200 (sm_90). Port its rasterizer (or use gsplat), or run it on a second GPU.
+- **Free speed:**
+  - the VACE edit stream is all zeros for keep conditioning, so precompute it;
+  - ffgs_chase.py: drop the double coverage render, drop the GPU syncs, batch the cameras, fp16/compile, keep tensors on the GPU;
+  - a fast decoder: LightTAE/LightVAE (Apache) or FastFrames (research).
+- **Neon's estimate:** ~12–17 fps on one A6000 and ~25–45 fps on an H200, once those are in.
+- **Pivot rule after Step 1:** if CausVid-bidirectional + our VACE keeps look and layout, go to CF++ causal. If it breaks at every text/scale setting, skip training-free transfer and distil our own model.

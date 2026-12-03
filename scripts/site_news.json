@@ -1,5 +1,13 @@
 [
  {
+  "when": "3 Dec, 22:44",
+  "text": "The bigger training set is being made: about 8,800 clips instead of 951, including about 1,000 night and 1,800 rain clips, from both the front and back cameras. Ready around 6am. The night and rain 3D pictures are rough (picture), so we're checking how much the model should learn from them.",
+  "img": "figs/pairs2_sample_front.jpg",
+  "tags": [
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 22:41",
   "text": "Our best renderer on two more drives: the brick street (0396) and a construction zone (0285) look photographic, with our car sitting naturally on the road and a road worker kept in place. Weak spots: neighbouring parked cars sometimes merge or swap, a couple of workers get lost early in 0285, and painted lettering turns to scribbles. Top-left of each picture is the real camera for comparison.",
   "img": "figs/live3_more_0396.jpg",

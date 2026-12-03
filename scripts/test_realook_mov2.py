@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -60,6 +61,28 @@ class NativePairTest(unittest.TestCase):
                 torch.testing.assert_close(video[0, :, 0, 0, 0], torch.full((3,), -1.0))
                 torch.testing.assert_close(video[0, :, 0, 0, 1], torch.zeros(3))
                 self.assertEqual(mask[0, 0, 0, 0, :3].tolist(), [1., 1., 0.])
+
+
+class VehicleEvidenceTest(unittest.TestCase):
+    def test_signed_interval_cannot_make_tiny_motion_eligible(self):
+        base = dict(static=False, bracketed=True, visibility=4, lidar_pts=10)
+        source = {"car": (SimpleNamespace(center=np.array([10., 0., 1.])), base, .3)}
+        target = {"car": (SimpleNamespace(center=np.array([10.1, 0., 1.]), name="vehicle.car"), base, .3)}
+        for dt in (2.0, -2.0):
+            self.assertEqual(list(mov.candidates(source, target, dt)), [])
+
+    def test_road_return_cannot_supply_foreground_depth(self):
+        k = np.array([[500., 0., 416.], [0., 500., 240.], [0., 0., 1.]])
+        ego_to_cam = np.array([[0., -1., 0., 0.], [0., 0., -1., 1.5],
+                               [1., 0., 0., 0.], [0., 0., 0., 1.]])
+        pose = dict(x=10., y=0., yaw=0., w=2., l=4., h=1.5, zb=0.)
+        ids, _ = carft.pinhole_instance_map([carft.probe.pose_corners(pose, "detected")], ego_to_cam, k)
+        boxes = {"car": (SimpleNamespace(wlh=np.array([2., 4., 1.5])), pose, .5)}
+        lidar = np.array([[10., 0., .05], [10., 0., .8]])
+        _, x, y, _ = carft.view_points(lidar, ego_to_cam, k)
+        foreground = mov.foreground_depth(boxes, ["car"], {"car": ids == 0}, lidar, ego_to_cam, k)["car"]
+        self.assertTrue(np.isinf(foreground[y[0], x[0]]))
+        self.assertEqual(foreground[y[1], x[1]], 10.)
 
 
 class CombinationTest(unittest.TestCase):

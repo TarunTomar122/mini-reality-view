@@ -1,6 +1,6 @@
 """Moving-vehicle redraw supervision from a fixed random sample of realook pairs.
 
-Use slurm/realook_mov.sh to export the native 832x480 hints and the contact sheets.
+Use slurm/realook_mov2.sh to export the native 832x480 hints and the contact sheets.
 The NPZs contain the native photo, base carft-style control, hint, redraw/valid masks,
 and latent weights for realook_carft.py --moving-examples.
 """
@@ -208,7 +208,8 @@ def render_warps(model, fields, view, source, target, eligible, target_masks, fo
     before_rgb, before_cover = rgb(fields)
     after_rgb, after_cover = rgb(after)
     rot_z = torch.as_tensor(ego_to_cam[2, :3], device=xyz.device, dtype=xyz.dtype)
-    z = centers @ rot_z + ego_to_cam[2, 3]
+    # The 2080 Ti CUDA stack rejects GEMV on the full cloud.
+    z = (centers * rot_z).sum(dim=-1) + ego_to_cam[2, 3]
     z_rgb = (z / DEPTH_SCALE_M).clamp(0, 1)[:, None].expand(-1, 3).contiguous()
     fx, fy, vm, proj, eye = view
     depth = model.render_gaussians(fx, fy, H, W, vm, proj, eye, centers, z_rgb, boxes, scales, opacity,
@@ -335,7 +336,10 @@ def prepare_clip(a, nusc, model, scene, path, sh_utils):
     moving = data["moving"]
     hint = np.zeros_like(photos)
     valid, blocked = (np.zeros_like(moving) for _ in range(2))
-    regression_box, regression_body = (np.zeros_like(moving) for _ in range(2)) if path.stem == GROUND_REGRESSION else (None, None)
+    if path.stem == GROUND_REGRESSION:
+        regression_box, regression_body, regression_valid = (np.zeros_like(moving) for _ in range(3))
+    else:
+        regression_box = regression_body = regression_valid = None
     redraw = moving.copy()
     metrics, counts, accepted_instances = [], Counter(), []
 
@@ -406,6 +410,8 @@ def prepare_clip(a, nusc, model, scene, path, sh_utils):
         accepted_instances.append(list(accepted))
         redraw[i] |= blocked[i]
         valid[i] &= ~blocked[i]
+        if regression_valid is not None and REGRESSION_INSTANCE in accepted:
+            regression_valid[i] = accepted[REGRESSION_INSTANCE] & ~blocked[i]
         if frame_hint is not None:
             hint[i][valid[i]] = frame_hint[valid[i]]
 
@@ -417,7 +423,7 @@ def prepare_clip(a, nusc, model, scene, path, sh_utils):
     result = dict(rgb=data["rgb"], coverage=carft.pair_coverage(data, augmented), target=photos, hint=hint,
                   valid=valid, redraw=redraw, weight=weight, blocked=blocked, meta=np.array(json.dumps(summary)))
     if regression_box is not None:
-        result.update(regression_box=regression_box, regression_body=regression_body)
+        result.update(regression_box=regression_box, regression_body=regression_body, regression_valid=regression_valid)
     return result
 
 
@@ -514,12 +520,13 @@ def report(a):
                          for tile, label in zip((d["target"][ri], body_image, bg.astype(np.uint8), heat), labels)]
                 probe.with_header(probe.grid(tiles, 2), f"{path.stem} | white-car pavement regression").save(
                     out / "scene-0397_180-regression.jpg", quality=95)
-                bad = int((valid & box & ~body).sum())
+                regression_valid = d["regression_valid"]
+                bad = int((regression_valid & ~body).sum())
                 if bad:
                     raise ValueError(f"{path.stem}: {bad} hint pixels lack independent evidence inside the regression box")
                 regression = dict(clip=path.stem, old_high_cells=1307, new_high_cells=meta["high_cells"],
                                   box_pixels=int(box.sum()), foreground_pixels=int(body.sum()),
-                                  valid_pixels=int((valid & box).sum()), unsupported_hint_pixels=bad)
+                                  valid_pixels=int(regression_valid.sum()), unsupported_hint_pixels=bad)
             if valid[i].any():
                 ys, xs = np.nonzero(pixels[i] if share.any() else valid[i])
                 cx, cy = int(np.median(xs)), int(np.median(ys))

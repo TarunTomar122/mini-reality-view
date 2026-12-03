@@ -405,15 +405,8 @@ def world_to_ego_of(nusc, sd):
     return np.linalg.inv(transform(pose["rotation"], pose["translation"]))
 
 
-def frame_boxes(nusc, sd, cam_to_ego):
-    """Redraw-label devkit boxes at this sample_data's time, as probe pose dicts in its ego frame. Off keyframes the
-    devkit interpolates between the previous and the next keyframe but hands back the NEXT annotation, and a track
-    that only appears at the next keyframe comes back unmoved. 'bracketed' = the frame is a keyframe, or the instance
-    is annotated on both bracketing keyframes; visibility / lidar_pts are then the minimum over both annotations
-    (visibility_next / lidar_pts_next keep the later one, the cancelled rule)."""
-    from path3_mesh_control import ASSET, VEHICLES, vehicle_size
-
-    world_to_ego = world_to_ego_of(nusc, sd)
+def annotated_boxes(nusc, sd):
+    """Devkit boxes with the annotations bracketing the exposure (one annotation on keyframes)."""
     sample = nusc.get("sample", sd["sample_token"])
     if sd["is_key_frame"]:
         before = None
@@ -421,16 +414,26 @@ def frame_boxes(nusc, sd, cam_to_ego):
         prev = nusc.get("sample", sample["prev"]) if sample["prev"] else None
         before = {} if prev is None or not prev["timestamp"] <= sd["timestamp"] <= sample["timestamp"] else \
             {ann["instance_token"]: ann for ann in (nusc.get("sample_annotation", t) for t in prev["anns"])}
-    poses = []
     for box in nusc.get_boxes(sd["token"]):
-        label = CATEGORY.get(box.name)
-        if label not in LABELS:
-            continue
         ann = nusc.get("sample_annotation", box.token)
         if ann["sample_token"] != sample["token"]:
             raise ValueError(f"{sd['token']}: devkit box from sample {ann['sample_token']}, not {sample['token']}")
         anns = [ann] if before is None else [ann] + ([before[ann["instance_token"]]]
                                                       if ann["instance_token"] in before else [])
+        yield box, anns, before is None
+
+
+def frame_boxes(nusc, sd, cam_to_ego):
+    """Redraw-label boxes with keyframe evidence and poses in the exposure's ego frame."""
+    from path3_mesh_control import ASSET, VEHICLES, vehicle_size
+
+    world_to_ego = world_to_ego_of(nusc, sd)
+    poses = []
+    for box, anns, key in annotated_boxes(nusc, sd):
+        label = CATEGORY.get(box.name)
+        if label not in LABELS:
+            continue
+        ann = anns[0]
         speed = float(np.linalg.norm(nusc.box_velocity(box.token)[:2]))
         pose = ego_pose_of(box.center, box.orientation.rotation_matrix, box.wlh, world_to_ego)
         if math.hypot(pose["x"] - cam_to_ego[0, 3], pose["y"] - cam_to_ego[1, 3]) > MAX_RANGE_M:
@@ -440,7 +443,7 @@ def frame_boxes(nusc, sd, cam_to_ego):
                     model=vehicle_size(pose["l"]) if asset in VEHICLES else asset,
                     speed=None if not math.isfinite(speed) else round(speed, 3),
                     static=bool(math.isfinite(speed) and speed <= STATIC_SPEED),
-                    key=before is None, bracketed=before is None or len(anns) == 2,
+                    key=key, bracketed=key or len(anns) == 2,
                     visibility=min(int(x["visibility_token"] or 0) for x in anns),
                     lidar_pts=min(int(x["num_lidar_pts"]) for x in anns),
                     visibility_next=int(ann["visibility_token"] or 0), lidar_pts_next=int(ann["num_lidar_pts"]))

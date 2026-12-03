@@ -337,9 +337,33 @@ def frame_marks(p, name, refs, outs, states):
 
 
 # ------------------------------------------------------------------------------------------------------------ report
+def render_inputs(root, names):
+    from realook_composite import verify_stamp
+    from vace_aligned import coverage_settings
+
+    verify_stamp(E.SPRITE_STAMP)
+    L.check_causvid_record(root, L.causvid_path())
+    _, noise_sha = E.load_noises()
+    threshold, erode = coverage_settings()
+    checkpoints = {key: L.sha256_file(E.CHECKPOINTS[key]["path"]) for key in set(map(E.arm_checkpoint, names))}
+    return {"noise_sha256": noise_sha, "code": E.code_hashes(),
+            "keep_rule": {"alpha_threshold": threshold, "cover_erode": erode, "repaint": False,
+                          "sprite_keep_alpha": E.SPRITE_KEEP},
+            "sprite": {"file": str(E.SPRITE), "sha256": L.sha256_file(E.SPRITE)},
+            "checkpoint_hashes": checkpoints}
+
+
 def tracks_report(a):
     L.check_env()
     root, compare = a.root, a.root / "compare"
+    names = tuple(a.arms)
+    for scene in a.scenes:
+        for name in names:
+            path = root / "arms" / name / f"{scene}.pt"
+            if not path.is_file():
+                raise FileNotFoundError(path)
+    shared = render_inputs(root, names)
+    render_dtype = None
     compare.mkdir(parents=True, exist_ok=True)
     wh = E.WH
     sprite = E.load_sprite()
@@ -350,9 +374,6 @@ def tracks_report(a):
     if detect is None:
         raise SystemExit(f"detector {detector}")
     print(f"DETECTOR {detector}", flush=True)
-    names = [n for n in a.arms if all((root / "arms" / n / f"{s}.pt").exists() for s in a.scenes)]
-    if len(names) < len(a.arms):
-        print(f"REPORT_INCOMPLETE have {names} of {list(a.arms)}", flush=True)
     summary = {"detector": detector, "arms": {n: E.ARMS[n]["label"] for n in names}, "drives": {}, "rule": {
         "classes": GROUPS, "min_score": MIN_SCORE, "min_box_wh_px": MIN_WH, "reference_covered_fraction": REF_COVERED,
         "match_iou": MATCH_IOU, "invent_iou": INVENT_IOU, "displace_distance_x_box": DISPLACE_DIST,
@@ -371,11 +392,22 @@ def tracks_report(a):
         hole = ~coverage
         luma = {p: float((rgb[p].astype(np.float32) @ np.array([.299, .587, .114], np.float32))[coverage[p]].mean())
                 if coverage[p].any() else 0.0 for p in positions}
-        outputs = {}
+        outputs, identities = {}, {}
         for name in names:
-            saved = torch.load(root / "arms" / name / f"{scene}.pt", map_location="cpu", weights_only=True)
-            if not torch.equal(saved["ticks"], raw["ticks"]):
-                raise ValueError(f"{name} {scene}: tick timeline differs from the control")
+            path = root / "arms" / name / f"{scene}.pt"
+            saved = torch.load(path, map_location="cpu", weights_only=True)
+            recorded = saved["identity"]
+            if render_dtype is None:
+                render_dtype = recorded["dtype"]
+            ck = E.arm_checkpoint(name)
+            expected = E.arm_identity(name, shared | {"dtype": render_dtype,
+                                      "checkpoint_sha256": shared["checkpoint_hashes"][ck]}, drive["source"])
+            if recorded != expected:
+                changed = sorted(k for k in recorded.keys() | expected.keys() if recorded.get(k) != expected.get(k))
+                raise ValueError(f"{path}: render identity mismatch in {changed}")
+            if not torch.equal(saved["ticks"], raw["ticks"]) or not np.array_equal(saved["rendered"].numpy(), selected):
+                raise ValueError(f"{path}: frame selection differs from the control")
+            identities[name] = recorded
             outputs[name] = saved["rgb"].permute(0, 2, 3, 1).numpy()
         found = detect(control[positions])
         ref_boxes = {p: [b for b in keep_boxes(d, wh) if fraction(coverage[p], b) >= REF_COVERED]
@@ -402,7 +434,8 @@ def tracks_report(a):
             counts, listed, states[name] = score_arm(ticks, positions, ref_boxes, out_boxes, hole)
             out_boxes_by[name] = out_boxes
             seam = E.seam_check(frames, selected)
-            arm = {"tracks": counts, "listed": listed, "worst_seam": worst_seam(frames, control, selected, ticks),
+            arm = {"identity": identities[name], "tracks": counts, "listed": listed,
+                   "worst_seam": worst_seam(frames, control, selected, ticks),
                    "seam": {k: v for k, v in seam.items() if k != "change_by_phase"},
                    "ego_colour": ego_colour(frames, ego_rgb, keep, luma, positions),
                    "ego_keep_mae": round(float(np.abs(frames[positions].astype(np.float32)[:, keep]
@@ -435,7 +468,7 @@ def tracks_report(a):
                 frame = outputs[name][j]
                 if marks:
                     frame = draw(frame, frame_marks(j, name, ref_boxes, out_boxes_by[name], states))
-                tiles.append(L.tile(frame, f"CausVid 3-step | {E.ARMS[name]['label']}"))
+                tiles.append(L.tile(frame, f"{E.arm_checkpoint(name)} | {E.ARMS[name]['label']}"))
             while len(tiles) % columns:
                 tiles.append(L.tile(np.zeros((wh[1], wh[0], 3), np.uint8), ""))
             return L.grid(tiles, columns, f"{scene} t{int(ticks[i]):04d} | {title}")
@@ -597,6 +630,8 @@ def self_test():
 
 def end_to_end_test():
     """Fake drive + fake arms + a fake detector keyed on pixel marks: the report writes MP4s, stills and counts."""
+    from unittest.mock import patch
+
     from PIL import Image
 
     global MANIFEST, DATAROOT
@@ -628,13 +663,19 @@ def end_to_end_test():
             ego_rgb[:, alpha >= .5] = 204
             E.drive_inputs = lambda scene, sp: {"raw": raw, "selected": ok.numpy(), "source": {},
                                                 "variants": {False: (rgb, coverage), True: (ego_rgb, ego_cov)}}
-            for k, name in enumerate(("c_cv3_zeros_s13_egoctl", "carft500_egoctl")):
+            names = ("c_cv3_zeros_s13_egoctl", "carft500_egoctl")
+            provenance = {"noise_sha256": {0: "noise-0"}, "code": {}, "keep_rule": {}, "sprite": {},
+                          "checkpoint_hashes": {E.arm_checkpoint(name): E.arm_checkpoint(name) for name in names}}
+            for k, name in enumerate(names):
                 frames = ego_rgb.copy()
                 frames[:, 0, 0, 0] = 2 + k
                 frames[:, 0, 0, 1] = np.arange(n)
                 frames[~ok.numpy()] = 0
-                L.atomic_torch_save({"ticks": raw["ticks"], "rgb": torch.from_numpy(frames).permute(0, 3, 1, 2)},
-                                    tmp / "root" / "arms" / name / "scene-a.pt")
+                identity = E.arm_identity(name, provenance | {"dtype": "torch.float32",
+                                          "checkpoint_sha256": E.arm_checkpoint(name)}, {})
+                path = tmp / "root" / "arms" / name / "scene-a.pt"
+                L.atomic_torch_save({"ticks": raw["ticks"], "rendered": ok, "identity": identity,
+                                     "rgb": torch.from_numpy(frames).permute(0, 3, 1, 2)}, path)
             car, ego_car = (2, 2, 30, 22, "car", .9), (26, 36, 38, 46, "car", .95)
 
             def detect(frames):  # control: one car; arm 2 (03000): the same car + ours; arm 3 (carft): only ours
@@ -646,10 +687,20 @@ def end_to_end_test():
 
             saved_min = dict(MIN_WH)
             MIN_WH.update(vehicle=(8, 8), pedestrian=(4, 8))
-            a = argparse.Namespace(root=tmp / "root", scenes=("scene-a",), arms=("c_cv3_zeros_s13_egoctl",
-                                   "carft500_egoctl"), detector=(detect, "fake"), old_root=None)
+            a = argparse.Namespace(root=tmp / "root", scenes=("scene-a",), arms=names,
+                                   detector=(detect, "fake"), old_root=None)
             try:
-                tracks_report(a)
+                with patch(f"{__name__}.render_inputs", return_value=provenance):
+                    tracks_report(a)
+                    stale = torch.load(path, weights_only=True)
+                    stale["identity"]["noise_sha256"] = "different-noise"
+                    L.atomic_torch_save(stale, path)
+                    try:
+                        tracks_report(a)
+                    except ValueError as error:
+                        assert "render identity mismatch in ['noise_sha256']" in str(error), error
+                    else:
+                        raise AssertionError("report accepted mismatched noise")
             finally:
                 MIN_WH.clear()
                 MIN_WH.update(saved_min)

@@ -20,10 +20,11 @@
 #   bash slurm/realook_live3.sh submit carft      three jobs: mrv-realook-live3-carftref (render 03000 now),
 #       mrv-realook-live3-carftwait (CPU: waits for a complete fit-carft832/checkpoint-00500.pt) and
 #       mrv-realook-live3-carft (afterok:wait, afterany:ref, --kill-on-invalid-dep=yes)
+#   bash slurm/realook_live3.sh submit-report more [SCENES] | carft  score existing renders on GPU
 #     Under the shared submission lock: refuses if squeue fails, if a job of the same name is queued or running, or if
 #     the 16-job MRV cap would be exceeded. Ids go to runs/realook/live3_jobs.tsv.
 #   bash slurm/realook_live3.sh cancel            scancel only this user's mrv-realook-live3* jobs
-#   bash slurm/realook_live3.sh report MODE       rebuild that mode's report (CPU detector if no GPU: slow)
+#   bash slurm/realook_live3.sh report MODE [SCENES]  rebuild that mode's report inside a GPU allocation
 # Pull: rsync -a --timeout=60 mlp:mini-reality-view/runs/realook/live_egoctl_more/compare/ pulled/realook/live_egoctl_more/
 #SBATCH --partition=Teaching
 #SBATCH --job-name=mrv-realook-live3
@@ -70,6 +71,13 @@ setup() {
 egoctl() { .venv/bin/python -u "$code/live_egoctl.py" "$1" "${render[@]}" --root "$root"; }
 tracks() { .venv/bin/python -u "$code/live_tracks.py" "$@" --root "$root"; }
 
+write_report() {
+  if [[ "${report[0]:-}" == egoctl ]]; then egoctl report
+  elif (( ${#report[@]} )); then tracks "${report[@]}"
+  else echo "mode $mode has no report" >&2; exit 2
+  fi
+}
+
 need_code() {
   for f in live_egoctl.py live_step1.py "$@"; do
     [[ -s "$code/$f" ]] || { echo "missing $code/$f (upload it first)" >&2; exit 2; }
@@ -111,14 +119,16 @@ from torchvision.models.detection import FasterRCNN_ResNet50_FPN_V2_Weights as W
 fasterrcnn_resnet50_fpn_v2(weights=W.COCO_V1)
 print("DETECTOR_CACHED", W.COCO_V1.url)'
     ;;
-  submit)
+  submit|submit-report)
     [[ -z "${SLURM_JOB_ID:-}" ]] || { echo "submit from the login node" >&2; exit 2; }
     what=${2:?submit egoctl|more [SCENES]|carft}
-    case "$what" in
-      egoctl) names=(mrv-realook-live3-egoctl); need_code ;;
-      more) names=(mrv-realook-live3-more); need_code ;;
-      carft) names=(mrv-realook-live3-carftref mrv-realook-live3-carftwait mrv-realook-live3-carft); need_code ;;
-      *) echo "submit egoctl|more [SCENES]|carft" >&2; exit 2 ;;
+    action=$1
+    case "$action:$what" in
+      submit:egoctl) names=(mrv-realook-live3-egoctl); need_code ;;
+      *:more|submit-report:carft) names=("mrv-realook-live3-$what"); need_code live_tracks.py ;;
+      submit:carft) names=(mrv-realook-live3-carftref mrv-realook-live3-carftwait mrv-realook-live3-carft)
+                    need_code live_tracks.py ;;
+      *) echo "submit egoctl|more [SCENES]|carft, or submit-report more [SCENES]|carft" >&2; exit 2 ;;
     esac
     for d in live_step1_egoctl live_egoctl_more live_egoctl_carft; do
       [[ -s "runs/realook/$d/causvid_verified.json" ]] || { echo "run 'bash $0 prefetch' first" >&2; exit 2; }
@@ -146,6 +156,11 @@ print("DETECTOR_CACHED", W.COCO_V1.url)'
       echo "$id"
     }
     gpu=(--gres="$gres" --cpus-per-task=6 --mem=64G --time=04:00:00)
+    if [[ "$action" == submit-report ]]; then
+      id=$(sub "${names[0]}" "${gpu[@]}" slurm/realook_live3.sh report "$what" "${3:-}")
+      echo "SUBMITTED report $what $id"
+      exit 0
+    fi
     case "$what" in
       egoctl) echo "SUBMITTED egoctl $(sub mrv-realook-live3-egoctl "${gpu[@]}" slurm/realook_live3.sh run egoctl)" ;;
       more) echo "SUBMITTED more $(sub mrv-realook-live3-more "${gpu[@]}" slurm/realook_live3.sh run more "${3:-}")" ;;
@@ -179,7 +194,7 @@ print("DETECTOR_CACHED", W.COCO_V1.url)'
   run)
     mode=${2:?run MODE}
     setup "$mode" "${3:-}"
-    need_code
+    if [[ "${report[0]:-}" == tracks ]]; then need_code live_tracks.py; else need_code; fi
     [[ "$mode" != carft ]] || checkpoint_ready
     nvidia-smi -L || true
     egoctl render &
@@ -189,21 +204,13 @@ print("DETECTOR_CACHED", W.COCO_V1.url)'
     wait "$pid" || status=$?
     trap - USR1
     (( status == 0 )) || exit "$status"
-    if (( ${#report[@]} )); then
-      if [[ "${report[0]}" == egoctl ]]; then egoctl report
-      elif [[ -s "$code/live_tracks.py" ]]; then tracks "${report[@]:1}"
-      else echo "REPORT_SKIPPED: $code/live_tracks.py not deployed (bash $0 report $mode)"
-      fi
-    fi
+    if (( ${#report[@]} )); then write_report; fi
     ;;
   report)
     mode=${2:?report MODE}
     setup "$mode" "${3:-}"
-    need_code
-    if [[ "${report[0]:-}" == egoctl ]]; then egoctl report
-    elif (( ${#report[@]} )); then need_code live_tracks.py; tracks "${report[@]:1}"
-    else echo "mode $mode has no report" >&2; exit 2
-    fi
+    if [[ "${report[0]:-}" == tracks ]]; then need_code live_tracks.py; else need_code; fi
+    write_report
     ;;
-  *) echo "usage: $0 selftest|prefetch|submit|cancel|run|report|wait-checkpoint" >&2; exit 2 ;;
+  *) echo "usage: $0 selftest|prefetch|submit|submit-report|cancel|run|report|wait-checkpoint" >&2; exit 2 ;;
 esac

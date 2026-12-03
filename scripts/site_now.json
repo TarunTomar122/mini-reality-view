@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Real-look chase view: real cameras -> 3D splatting -> VACE video model, aiming for clean, real-looking video. Cleaning the splat input already removed the white halos, edge streaks and the rain blob. Next: train the model on real photos (a camera from a moment ago gives real answers for chase-like views) at 832x480, then paste our car as a clean 3D model.",
+ "text": "Real-look chase view: real cameras -> cleaned 3D splatting -> VACE trained on real photos -> our car pasted on. Overnight it went from smeary to clean real-looking street. Now: a second training recipe that lets the model redraw the remaining confident smears.",
  "tags": [
   "video",
   "splat"
  ],
- "img": "figs/realook_step0_compare.jpg"
+ "img": "figs/realook_morning_0234.png"
 }

@@ -1,5 +1,15 @@
 [
  {
+  "when": "3 Dec, 01:39",
+  "text": "Overnight result: 1 Dec (left) vs now (right). Cleaned splat input, the video model trained on real photos, and our car pasted back as a 3D model. The lace and streaks are gone and the scenery reads as a real street. Five side-by-side videos are in the README. Training has levelled off by ~1,000 steps; a second recipe that may redraw the remaining smears is training now.",
+  "img": "figs/realook_morning_0043.png",
+  "video": "videos/realook_morning_0234.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 00:19",
   "text": "Real-look model at 1,000 training steps (right) vs 500 (middle) vs untrained (left): about level with 500, slightly cleaner in places. What is left wrong comes from splat pixels the model is told to keep exactly (smears on the right edges, a white blotch on the road). Next test: let the model repaint those weaker pixels too, now that it fills holes with real-looking street.",
   "img": "figs/realook_u1000_compare.jpg",

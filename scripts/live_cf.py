@@ -144,7 +144,7 @@ class StreamVAE:
         from mrv.wan_cond import vae_stats
 
         s.vae, s.device = vae, device
-        s.dtype = next(vae.parameters()).dtype
+        s.dtype = vae.post_quant_conv.weight.dtype
         s.mean, s.std = vae_stats(vae, device)
         s.inv_std = 1.0 / torch.tensor(vae.config.latents_std, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
         s.reset()
@@ -233,7 +233,7 @@ class LiveCF:
     def __init__(s, model, vae, text, device, scale=SCALE, sink=SINK, window=WINDOW, rope=ROPE, wh=WH,
                  first_steps=FIRST_STEPS, steps=STEPS):
         s.model, s.device, s.text, s.wh = model, device, text, wh
-        s.dtype = next(model.parameters()).dtype
+        s.dtype = model.patch_embedding.weight.dtype   # NOT next(parameters()): some are kept in fp32
         s.cv = CausalVACE(model, sink, window, rope)
         s.vs = StreamVAE(vae, device)
         s.packer = ControlPacker(s.vs, wh)
@@ -940,6 +940,7 @@ def self_test():
             self.inner = tiny(1)
             self.config, self.blocks, self.vace_blocks, self.rope = (self.inner.config, self.inner.blocks,
                                                                      self.inner.vace_blocks, self.inner.rope)
+            self.patch_embedding = self.inner.patch_embedding
             self.w = torch.nn.Parameter(torch.zeros(1))
 
         def forward(self, hidden_states, timestep, encoder_hidden_states, control_hidden_states,
@@ -990,6 +991,25 @@ def self_test():
     leaky = causality_test(live, drive, dcov, other, ocov, 14, cuts=(5, 7), modes=("buffered",), leak=True)
     assert not leaky["pass"], "the causality test must catch a feed that reads the next chunk's control"
     print("SELFTEST causality: held + buffered PASS at startup and every phase; a leaky feed FAILS", flush=True)
+
+    # 5b. mixed precision as on the GPU (bf16 weights, fp32 keep-modules): one held + one buffered run must go through
+    bf_model = tiny(3)
+    bf_model.add_adapter(LoraConfig(r=4, lora_alpha=4, target_modules=TARGET_MODULES))
+    bf_model.to(torch.bfloat16)
+    for name, module in bf_model.named_modules():  # what diffusers' _keep_in_fp32_modules leaves in fp32
+        if name.split(".")[-1] in ("time_embedder", "norm1", "norm2", "norm3") or name == "rope":
+            module.float()
+    bf_model.scale_shift_table.data = bf_model.scale_shift_table.data.float()
+    assert any(p.dtype == torch.float32 for p in bf_model.parameters())
+    bf_vae = AutoencoderKLWan(base_dim=16, z_dim=16, dim_mult=[1, 1, 1, 1], num_res_blocks=1,
+                              temperal_downsample=[False, True, True]).eval().to(torch.bfloat16)
+    bf_live = LiveCF(bf_model, bf_vae, text.to(torch.bfloat16), torch.device("cpu"), wh=(64, 64), window=2)
+    assert bf_live.dtype == torch.bfloat16 and bf_live.vs.dtype == torch.bfloat16
+    bf_live.packer.precompute_zero(3)
+    for mode in ("held", "buffered"):
+        f, lat, _ = bf_live.run(drive, dcov, 10, mode, 0)
+        assert f.shape == (10, 64, 64, 3) and lat[0].dtype == torch.float32 and len(lat) == 4
+    print("SELFTEST bf16 model + bf16 VAE with fp32 keep-modules: held + buffered runs go through", flush=True)
 
     # 6. fake end-to-end run (load, parity + swap, causality, timing, render, reuse) + report
     saved = dict(WH=WH, SCENES=SCENES, BIDIR=BIDIR, CF_RECORD=CF_RECORD)

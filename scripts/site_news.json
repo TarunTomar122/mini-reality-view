@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 00:19",
+  "text": "Real-look model at 1,000 training steps (right) vs 500 (middle) vs untrained (left): about level with 500, slightly cleaner in places. What is left wrong comes from splat pixels the model is told to keep exactly (smears on the right edges, a white blotch on the road). Next test: let the model repaint those weaker pixels too, now that it fills holes with real-looking street.",
+  "img": "figs/realook_u1000_compare.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "2 Dec, 23:40",
   "text": "Our car is back. Training on real photos teaches the model to paint plain road where our car sits, so the car is now pasted on top as a clean 3D model with a soft contact shadow (same view every frame, since the chase camera is fixed to the car). Brick-street drive, real-look model after 500 training steps.",
   "img": "figs/realook_u500_car_0396.png",

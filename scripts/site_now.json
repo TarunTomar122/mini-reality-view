@@ -1,9 +1,9 @@
 {
- "title": "Currently trying",
- "text": "Real-look chase view: real cameras -> cleaned 3D splatting -> VACE trained on real photos (3,000 steps) -> our car pasted on. Overnight result: clean, real-looking streets on all five drives. Found that one GPU type degraded the renders; all renders now on RTX A6000s.",
+ "title": "Currently working on",
+ "text": "Real-look chase view (real cameras -> 3D splatting -> video model trained on real photos -> our car pasted on). Now: (1) steady video: clip seams fixed, chasing the leftover softness; (2) sharper frames: plan by Astra, reviewed by Neon; (3) live at 10 fps: few-step, frame-by-frame plan ready.",
  "tags": [
   "video",
   "splat"
  ],
- "img": "figs/realook_morning_0043.png"
+ "img": "figs/realook_blend_stills.png"
 }

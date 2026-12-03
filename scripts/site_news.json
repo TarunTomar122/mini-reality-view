@@ -1,5 +1,15 @@
 [
  {
+  "when": "3 Dec, 18:22",
+  "text": "CausVid check: fed another drive's 3D picture, it draws that other drive, so it really follows our picture (pass). But with a different starting noise it still sometimes invents a car driving at us, always low and centre, exactly in the empty slot where our own car belongs. Next idea: put our car into that slot in the input so it has nothing to invent. Also: the 832 car training started at 18:18.",
+  "img": "figs/live1b_scene-0468.jpg",
+  "video": "videos/live1b_scene-0468.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 16:59",
   "text": "Live-speed test 1: drawing in 4 steps instead of 24 looks almost the same and is 6x faster. A ready-made fast video model (CausVid) with our trained part, in just 3 steps, makes strikingly sharp, real-looking cars out of the splat blobs, but it does not follow the 3D picture closely and sometimes invents cars (one drives at us head-on). Promising for both sharp cars and live speed if we train our part on top of it.",
   "img": "figs/live1_scene-0468.jpg",

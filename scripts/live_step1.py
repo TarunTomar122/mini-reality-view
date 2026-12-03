@@ -442,19 +442,25 @@ def forward_timing(model, vae, context, texts):
 
 
 # ------------------------------------------------------------------------------------------------------------ parity
+def t2v_index():
+    """The cached Wan2.1-T2V-1.3B-Diffusers transformer index (pinned revision); raises if it is not cached."""
+    from huggingface_hub import hf_hub_download
+    from train_vace_sim import BASE, BASE_REVISION
+
+    return Path(hf_hub_download(BASE, "transformer/diffusion_pytorch_model.safetensors.index.json",
+                                revision=BASE_REVISION, local_files_only=True))
+
+
 @torch.no_grad()
 def parity_report(model, vace_base, converted, device):
     """T2V-1.3B vs VACE-1.3B base vs CausVid: names, shapes, configs and relative weight differences."""
-    from huggingface_hub import hf_hub_download
     from safetensors import safe_open
-    from train_vace_sim import BASE, BASE_REVISION
 
     report = {"vace_base_parameters": len(vace_base), "causvid_parameters": len(converted),
               "names_and_shapes_vace_vs_causvid": "identical"}  # check_swap_names already enforced it
     t2v = None
     try:
-        index = Path(hf_hub_download(BASE, "transformer/diffusion_pytorch_model.safetensors.index.json",
-                                     revision=BASE_REVISION, local_files_only=True))
+        index = t2v_index()
         config = json.loads(index.with_name("config.json").read_text())
         t2v = {}
         for shard in sorted(set(json.loads(index.read_text())["weight_map"].values())):
@@ -489,13 +495,16 @@ def parity_report(model, vace_base, converted, device):
     for label, (left, right) in pairs.items():
         groups = {}
         total_diff = total_norm = 0.0
-        for name in sorted(set(left) & set(right)):
+        common = sorted(set(left) & set(right))
+        comparable = [n for n in common if tuple(left[n].shape) == tuple(right[n].shape)]
+        for name in comparable:
             a, b = left[name].to(device, torch.float32), right[name].to(device, torch.float32)
             diff, norm = float((a - b).norm()) ** 2, float(b.norm()) ** 2
             total_diff, total_norm = total_diff + diff, total_norm + norm
             g = groups.setdefault(group(name), [0.0, 0.0, 0])
             g[0], g[1], g[2] = g[0] + diff, g[1] + norm, g[2] + int((a == b).all())
         report[label] = {
+            "tensors_compared": len(comparable), "skipped_shape_mismatch": len(common) - len(comparable),
             "relative_l2_all": math.sqrt(total_diff / max(total_norm, 1e-30)),
             "by_group": {g: {"relative_l2": math.sqrt(d / max(n, 1e-30)), "identical_tensors": same}
                          for g, (d, n, same) in groups.items()},
@@ -1180,7 +1189,7 @@ def fake_pipeline_test():
     vae = AutoencoderKLWan(base_dim=16, z_dim=16, dim_mult=[1, 1, 1, 1], num_res_blocks=1,
                            temperal_downsample=[False, True, True]).eval()
     saved_globals = {k: globals()[k] for k in ("DEVICE", "SCHEDULER", "NOISE", "TEXT", "CONTROL", "TEACHER_EVAL",
-                                               "load_vace_with_lora", "load_causvid", "causvid_path")}
+                                               "load_vace_with_lora", "load_causvid", "causvid_path", "t2v_index")}
     saved_modules = (train_vace_sim.load_codec, train_vace_sim.UniPCMultistepScheduler, vace_aligned.real_inputs)
     with TemporaryDirectory() as temporary:
         tmp = Path(temporary)
@@ -1188,7 +1197,10 @@ def fake_pipeline_test():
         torch.save(torch.randn(1, 512, 4096, generator=torch.Generator().manual_seed(2)).bfloat16(), tmp / "pos2.pt")
         DEVICE, NOISE, TEXT, CONTROL, TEACHER_EVAL = "cpu", tmp / "noise.pt", tmp / "pos2.pt", tmp, tmp / "none-{scene}"
         SCHEDULER = lambda revision: OfflineUniPC.from_pretrained()  # noqa: E731
-        globals().update(load_vace_with_lora=fake_model, causvid_path=lambda: tmp / "causvid",
+        def no_t2v():  # never read the real HF cache (on mlp the 1536-wide T2V is there)
+            raise FileNotFoundError("fake run: no T2V")
+
+        globals().update(load_vace_with_lora=fake_model, causvid_path=lambda: tmp / "causvid", t2v_index=no_t2v,
                          load_causvid=lambda path, root: (tiny_original_state(), ["generator"]))
         train_vace_sim.load_codec = lambda *args, **kwargs: vae
         train_vace_sim.UniPCMultistepScheduler = OfflineUniPC

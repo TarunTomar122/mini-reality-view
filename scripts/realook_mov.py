@@ -259,7 +259,11 @@ def pair_frames(nusc, scene, meta, clip):
     delta = round(meta["delta_s"] * 1e6)
     if abs(delta) < MIN_SHIFT_US:
         raise ValueError(f"{clip}: source shift is below the minimum")
-    if native_pair(meta):
+    native = native_pair(meta)
+    max_sync = float(meta.get("max_sync_s", MAX_SYNC_S)) if native else MAX_SYNC_S
+    if not math.isfinite(max_sync) or max_sync <= 0:
+        raise ValueError(f"{clip}: invalid rig sync interval")
+    if native:
         cam = meta["cam"]
         short = {"CAM_FRONT": "front", "CAM_BACK": "back"}[cam]
         expected = f"{meta['scene']}_{short}_{meta['start']:03d}"
@@ -281,11 +285,12 @@ def pair_frames(nusc, scene, meta, clip):
     target_tokens = {sd["token"] for sd in targets}
     for i, (sd, rig) in enumerate(zip(targets, rigs)):
         if (rig[CAMS.index(cam)]["token"] in target_tokens
-                or any(abs(r["timestamp"] - sd["timestamp"] - delta) > MAX_SYNC_S * 1e6 for r in rig)):
+                or any(abs(r["timestamp"] - sd["timestamp"] - delta) > max_sync * 1e6 for r in rig)):
             raise ValueError(f"{clip}: invalid source rig for frame {i}")
-        if native_pair(meta):
+        if native:
             for record, channel in [(sd, cam), *zip(rig, CAMS)]:
-                if record["channel"] != channel or nusc.get("sample", record["sample_token"])["scene_token"] != scene["token"]:
+                same_scene = nusc.get("sample", record["sample_token"])["scene_token"] == scene["token"]
+                if record["channel"] != channel or not same_scene:
                     raise ValueError(f"{clip}: wrong scene or camera for frame {i}")
     return cam, targets, rigs
 

@@ -42,9 +42,13 @@ class NativePairTest(unittest.TestCase):
                 targets, rigs = [], []
                 for i, stamp in enumerate(stamps):
                     targets.append(nusc.add(f"target-{i}", stamp, camera))
-                    rigs.append({c: nusc.add(f"{c}-{i}", stamp + delta, c) for c in CAMS})
+                    rigs.append({c: nusc.add(f"{c}-{i}", stamp + delta + (75_000 if c == "CAM_BACK" else 0), c)
+                                 for c in CAMS})
                 meta = dict(version="pairs2-v1", clip=clip, scene="scene-test", cam=camera, wh=list(carft.WH),
-                            start=0, sign=sign, delta_us=abs(delta), delta_s=delta / 1e6, targets=targets, rigs=rigs)
+                            start=0, sign=sign, delta_us=abs(delta), delta_s=delta / 1e6, targets=targets, rigs=rigs,
+                            max_sync_s=.10)
+                with self.assertRaisesRegex(ValueError, "invalid source rig"):
+                    mov.pair_frames(nusc, {"token": "test-scene"}, dict(meta, max_sync_s=.06), clip)
                 channel, exposures, source_rigs = mov.pair_frames(nusc, {"token": "test-scene"}, meta, clip)
                 self.assertEqual(channel, camera)
                 self.assertEqual([sd["token"] for sd in exposures], targets)

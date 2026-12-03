@@ -48,9 +48,12 @@ case "$1" in
   eval)
     [[ -n "${4:-}" ]] && export MRV_DRIVES="$4"
     blend=(); [[ "${5:-}" == blend ]] && blend=(--blend-windows)
+    text=()  # sharpness probe: MRV_TEXT=pos.pt [MRV_NEG=neg.pt MRV_CFG=3.5]
+    [[ -n "${MRV_TEXT:-}" ]] && text=(--text-embeds "$MRV_TEXT")
+    [[ -n "${MRV_NEG:-}" ]] && text+=(--neg-embeds "$MRV_NEG" --cfg "${MRV_CFG:-1}")
     exec .venv/bin/python -u scripts_realook/train_vace_sim.py render --aligned-sim runs/vace_aligned/sim --first 22 \
       --seed "${6:-0}" --revision "$rev" --checkpoint "$3" --out "$run/eval-$2" --ffgs-control "$run/ffgs-clean" \
-      --noise-file "$run/noise_seed0_a6000.pt" "${blend[@]}"  # fixed noise: same look on every GPU type
+      --noise-file "$run/noise_seed0_a6000.pt" "${blend[@]}" "${text[@]}"  # fixed noise: same look on every GPU type
     ;;
   *) exit 2 ;;
 esac

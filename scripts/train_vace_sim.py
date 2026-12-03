@@ -149,10 +149,20 @@ def sample_rgb(model, vae, context, text, args):
         latent = torch.randn(shape, device=device, generator=generator)
     with attention_context(args.sixview):
         for t in scheduler.timesteps:
-            velocity = predict(model, latent, t[None], context, text)
+            velocity = guided(model, latent, t, context, text, args)
             latent = scheduler.step(velocity, t, latent, return_dict=False)[0]
     rgb = wan_decode(vae, latent)[0].permute(1, 2, 3, 0)
     return (rgb.add(1).mul(127.5)).round().byte().cpu().numpy()
+
+
+def guided(model, latent, t, context, text, args):
+    velocity = predict(model, latent, t[None], context, text)
+    negative = getattr(args, "text_neg", None)
+    if negative is None:
+        return velocity
+    # Classifier-free guidance on the text only; the same VACE control goes to both branches.
+    unguided = predict(model, latent, t[None], context, negative)
+    return unguided + args.cfg * (velocity - unguided)
 
 
 @torch.no_grad()
@@ -187,7 +197,7 @@ def sample_rgb_windows(model, vae, contexts, text, args):
         for t in schedulers[0].timesteps:
             if STOP:
                 return None
-            velocities = [predict(model, z, t[None], c, text) for z, c in zip(latents, contexts)]
+            velocities = [guided(model, z, t, c, text, args) for z, c in zip(latents, contexts)]
             for k in range(1, len(velocities)):
                 shared = (velocities[k - 1][:, :, 3:5] + velocities[k][:, :, 1:3]) / 2
                 velocities[k - 1][:, :, 3:5] = shared
@@ -276,6 +286,9 @@ def main():
     parser.add_argument("--swap-scene", help="Render matched and wrong-scene game cameras with the same noise")
     parser.add_argument("--sample_steps", type=int, default=24)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--text-embeds", type=Path, help="Render: cached umT5 prompt embedding (realook_text.py)")
+    parser.add_argument("--neg-embeds", type=Path, help="Render: cached negative-prompt embedding for --cfg")
+    parser.add_argument("--cfg", type=float, default=1.0, help="Render: text guidance scale (1 = off)")
     parser.add_argument("--blend-windows", action="store_true",
                         help="Real renders: denoise overlapping windows together and cross-fade (no seams)")
     parser.add_argument("--noise-file", type=Path,
@@ -747,6 +760,14 @@ def run_on_device(args, device, rank):
         raise ValueError("Unexpected VACE context channel count")
     # Keep text constant so the camera video's contribution is measurable.
     text = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
+    args.text_neg = None
+    if args.mode == "render" and getattr(args, "text_embeds", None):
+        # Sharpness probe (Neon): a real umT5 prompt, optionally with classifier-free guidance against a negative.
+        text = torch.load(args.text_embeds, map_location="cpu", weights_only=True).to(device, dtype)
+        if args.cfg > 1:
+            if not args.neg_embeds:
+                raise ValueError("--cfg > 1 needs --neg-embeds")
+            args.text_neg = torch.load(args.neg_embeds, map_location="cpu", weights_only=True).to(device, dtype)
     if args.mode == "mix-preview":
         if "real_windows_sha256" not in checkpoint["identity"]:
             raise ValueError("Expected a mixed fit checkpoint")

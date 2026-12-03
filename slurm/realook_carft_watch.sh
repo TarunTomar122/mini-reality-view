@@ -1,57 +1,111 @@
 #!/bin/bash
-# Login-host watcher for the car-redraw fine-tune: one eval job (probe arms baseline / b1 / c2 on scene-0234 and
-# scene-0043, then the 6-panel report) per checkpoint step 500, 1000, 1500, ... as soon as it is saved.
-# A step is marked only after its sbatch succeeds; a failed eval is resubmitted once; at most $MRV_CARFT_EVALS (default
-# 2) evals queued or running at a time; never above the 16-job mrv-* cap. Exits once training ended and every eval is
-# terminal.   Usage: nohup bash slurm/realook_carft_watch.sh TRAIN_JOB_ID > runs/realook/carft/watch.log 2>&1 &
+# Login-host watcher for the car-redraw fine-tune (carft2): one eval job (probe arms baseline / b1 / c2 on scene-0234
+# and scene-0043, then the 6-panel report) per checkpoint step 500, 1000, 1500, ... as soon as it is saved.
+#   Usage: nohup bash slurm/realook_carft_watch.sh TRAIN_JOB_ID [STEPS=3000] > runs/realook/carft2/watch.log 2>&1 &
+# Ground truth is the submit ledger runs/realook/carft2/jobs.tsv (slurm/realook_carft.sh writes each id the moment
+# sbatch accepts it) plus squeue, never local marks: a restarted watcher sees every accepted eval and does not
+# resubmit one that is queued, running or done.
+# A step is DONE only when its latest eval job COMPLETED and eval/step-N/report/metrics.json names the sha256 of
+# fit-carft2/checkpoint-N.pt. A failed eval (or a COMPLETED one without that report) is resubmitted once; a step
+# that failed twice is EXHAUSTED, never success. At most $MRV_CARFT_EVALS (default 2) evals open at a time.
+# Exit 0 only when training COMPLETED and every step 500..STEPS is DONE; otherwise exit 1 listing missing, open
+# (drain poll timeout), exhausted and not-yet-evaluated steps.
 cd ~/mini-reality-view || exit 2
 train_job=${1:?training job id}
-fit=runs/realook/fit-carft
-marks=runs/realook/carft/eval-marks
-mkdir -p "$marks"
-exec 8>runs/realook/carft/watch.lock
-flock -n 8 || { echo "another carft watcher is running"; exit 1; }
+steps=${2:-3000}
+every=500
+root=runs/realook/carft2
+fit=runs/realook/fit-carft2
+ledger=$root/jobs.tsv
+mkdir -p "$root"
+exec 8>"$root/watch.lock"
+flock -n 8 || { echo "another carft2 watcher is running"; exit 1; }
 state() { sacct -j "$1" -X -n -o State 2>/dev/null | head -1 | tr -d " "; }
-terminal() { case "$(state "$1")" in COMPLETED*|FAILED*|CANCELLED*|TIMEOUT*|OUT_OF_ME*|NODE_FAIL*|PREEMPTED*) return 0 ;; *) return 1 ;; esac; }
-failed() { case "$(state "$1")" in FAILED*|CANCELLED*|TIMEOUT*|OUT_OF_ME*|NODE_FAIL*|PREEMPTED*) return 0 ;; *) return 1 ;; esac; }
-open_evals() {
-  local n=0 m
-  for m in "$marks"/*; do [[ -s "$m" ]] && ! terminal "$(tail -1 "$m")" && n=$((n + 1)); done
-  echo "$n"
+terminal() { case "$1" in COMPLETED*|FAILED*|CANCELLED*|TIMEOUT*|OUT_OF_ME*|NODE_FAIL*|PREEMPTED*|BOOT_FAIL*|DEADLINE*) return 0 ;; *) return 1 ;; esac; }
+ids_for() { awk -F'\t' -v n="mrv-realook-carft-eval-$1" '$3 == n {print $4}' "$ledger" 2>/dev/null; }
+checkpoint_sha() {  # cached by size + mtime in $root/watch-sha/STEP (status runs in subshells; no shell state)
+  local f="$fit/checkpoint-$1.pt" c="$root/watch-sha/$1" key
+  key=$(stat -c '%s %Y' "$f" 2>/dev/null) || return 1
+  if [[ ! -s "$c" || "$(head -1 "$c")" != "$key" ]]; then
+    mkdir -p "$root/watch-sha"
+    { echo "$key"; sha256sum "$f" | cut -d' ' -f1; } > "$c.tmp" && mv "$c.tmp" "$c" || return 1
+  fi
+  sed -n 2p "$c"
 }
-scan() {
-  local ck step mark out
+report_ok() {  # the step's report exists and was made from exactly this checkpoint
+  local step=$1 want got
+  [[ -s "$root/eval/step-$step/report/metrics.json" ]] || return 1
+  want=$(checkpoint_sha "$step") || return 1
+  got=$(.venv/bin/python -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["checkpoint_sha256"])' \
+        "$root/eval/step-$step/report/metrics.json" 2>/dev/null)
+  [[ -n "$want" && "$got" == "$want" ]]
+}
+queue=""
+refresh_queue() { queue=$(squeue -u "$USER" -h -o "%j" 2>/dev/null) || queue="SQUEUE_FAILED"; }
+status() {  # STEP -> todo | open | done | retry | exhausted
+  local step=$1 ids last st
+  [[ "$queue" == SQUEUE_FAILED ]] && { echo open; return; }  # never submit blind
+  grep -qx "mrv-realook-carft-eval-$step" <<< "$queue" && { echo open; return; }  # in squeue, ledger or not
+  mapfile -t ids < <(ids_for "$step")
+  (( ${#ids[@]} )) || { echo todo; return; }
+  last=${ids[-1]}
+  st=$(state "$last")
+  terminal "$st" || { echo open; return; }
+  if [[ "$st" == COMPLETED* ]] && report_ok "$step"; then echo done; return; fi
+  (( ${#ids[@]} >= 2 )) && echo exhausted || echo retry
+}
+saved_steps() {
+  local ck step
   for ck in "$fit"/checkpoint-*.pt; do
     [[ -e "$ck" ]] || continue
     step=$(basename "$ck" .pt); step=${step#checkpoint-}
-    (( 10#$step % 500 == 0 )) || continue
-    mark="$marks/$step"
-    if [[ -s "$mark" ]]; then
-      failed "$(tail -1 "$mark")" || continue
-      [[ "$(wc -l < "$mark")" -ge 2 ]] && continue  # retried once already
-    fi
-    (( $(open_evals) < ${MRV_CARFT_EVALS:-2} )) || return 0
+    (( 10#$step % every == 0 )) && echo "$step"
+  done
+}
+scan() {  # submit todo / retry steps while fewer than MRV_CARFT_EVALS are open; prints nothing when idle
+  local step st open=0 out
+  refresh_queue
+  declare -A now=()
+  for step in $(saved_steps); do now[$step]=$(status "$step"); [[ "${now[$step]}" == open ]] && open=$((open + 1)); done
+  for step in $(saved_steps); do
+    [[ "${now[$step]}" == todo || "${now[$step]}" == retry ]] || continue
+    (( open < ${MRV_CARFT_EVALS:-2} )) || return 0
     if out=$(bash slurm/realook_carft.sh submit eval "$step" 2>&1); then
-      echo "$out" | awk '/^SUBMITTED/ {print $NF}' >> "$mark"
-      echo "$(date -u +%H:%M) $out"
+      echo "$(date -u +%FT%TZ) ${now[$step]} $out"
+      open=$((open + 1))
     else
-      echo "$(date -u +%H:%M) submit eval $step refused: $out"
+      echo "$(date -u +%FT%TZ) submit eval $step refused: $out"
+      open=$((open + 1))  # do not hammer sbatch; the next poll re-reads ledger + squeue
     fi
   done
 }
-until terminal "$train_job"; do scan; sleep 180; done
-for _ in $(seq 1 200); do  # drain: keep submitting until every saved step has a terminal eval
+echo "$(date -u +%FT%TZ) watching train $train_job, evals every $every to $steps; ledger $ledger"
+until terminal "$(state "$train_job")"; do scan; sleep 180; done
+train_state=$(state "$train_job")
+echo "$(date -u +%FT%TZ) training $train_job ended: $train_state"
+drained=0
+for _ in $(seq 1 "${MRV_CARFT_DRAIN_POLLS:-200}"); do
   scan
+  refresh_queue
   pending=0
-  for ck in "$fit"/checkpoint-*.pt; do
-    step=$(basename "$ck" .pt); step=${step#checkpoint-}
-    (( 10#$step % 500 == 0 )) || continue
-    m="$marks/$step"
-    if [[ ! -s "$m" ]] || ! terminal "$(tail -1 "$m")" || { failed "$(tail -1 "$m")" && [[ "$(wc -l < "$m")" -lt 2 ]]; }; then
-      pending=1
-    fi
+  for step in $(saved_steps); do
+    case "$(status "$step")" in todo|retry|open) pending=1 ;; esac
   done
-  (( pending )) || break
+  (( pending )) || { drained=1; break; }
   sleep 180
 done
-echo "$(date -u +%H:%M) training $train_job ended ($(state "$train_job")); carft watcher exiting"
+refresh_queue
+problems=()
+for ((n = every; n <= steps; n += every)); do
+  step=$(printf '%05d' "$n")
+  if [[ ! -s "$fit/checkpoint-$step.pt" ]]; then problems+=("$step:no-checkpoint"); continue; fi
+  st=$(status "$step")
+  [[ "$st" == done ]] || problems+=("$step:$st")
+done
+(( drained )) || problems+=("drain-timeout")
+[[ "$train_state" == COMPLETED* ]] || problems+=("train:$train_state")
+if (( ${#problems[@]} )); then
+  echo "$(date -u +%FT%TZ) CARFT_WATCH_INCOMPLETE ${problems[*]}"
+  exit 1
+fi
+echo "$(date -u +%FT%TZ) CARFT_WATCH_DONE every step $every..$steps evaluated against its checkpoint sha256"

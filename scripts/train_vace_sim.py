@@ -138,7 +138,15 @@ def sample_rgb(model, vae, context, text, args):
     scheduler.set_timesteps(args.sample_steps, device=device)
     generator = torch.Generator(device=device).manual_seed(args.seed)
     shape = (1, 16, context.shape[2], context.shape[3], context.shape[4])
-    latent = torch.randn(shape, device=device, generator=generator)
+    noise_file = os.environ.get("MRV_NOISE")
+    if noise_file:
+        # A saved starting noise: CUDA draws for the same seed differ by GPU type (SM count), and the render look
+        # depends heavily on that draw. Loading one fixed tensor makes renders identical across GPUs (Astra, 3 Dec).
+        latent = torch.load(noise_file, map_location="cpu", weights_only=True).float().to(device)
+        if tuple(latent.shape) != shape:
+            raise ValueError(f"{noise_file}: noise shape {tuple(latent.shape)} != {shape}")
+    else:
+        latent = torch.randn(shape, device=device, generator=generator)
     with attention_context(args.sixview):
         for t in scheduler.timesteps:
             velocity = predict(model, latent, t[None], context, text)

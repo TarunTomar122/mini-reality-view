@@ -1,6 +1,6 @@
 {
  "title": "Currently working on",
- "text": "Real-look chase view (real cameras -> 3D splatting -> video model trained on real photos -> our car pasted on). Now: (1) steady video: clip seams fixed, chasing the leftover softness; (2) sharper frames: plan by Astra, reviewed by Neon; (3) live at 10 fps: few-step, frame-by-frame plan ready.",
+ "text": "Real-look chase view (real cameras -> 3D splatting -> video model trained on real photos -> our car pasted on). Now: (1) steady video: clip seams fixed, chasing the leftover softness; (2) sharper frames: text prompt sharpens but invents markings in unseen road, testing it only on seen regions; (3) live at 10 fps: few-step, frame-by-frame plan ready.",
  "tags": [
   "video",
   "splat"

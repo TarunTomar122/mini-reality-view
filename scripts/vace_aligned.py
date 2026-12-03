@@ -550,7 +550,9 @@ def legacy_text_id(text_id):
 
 
 def render_real(args, vae, sample, atomic_save, stopped):
+    """Returns the number of accepted frames sampled and saved by this call (0 when every drive was reused)."""
     manifest = manifest_rows()
+    rendered = 0
     rgb_dir = args.out / "rgb"
     rgb_dir.mkdir(parents=True, exist_ok=True)
     timing_path = args.out / "timing.json"
@@ -604,18 +606,18 @@ def render_real(args, vae, sample, atomic_save, stopped):
             contexts = []
             for j in range(count):
                 if stopped():
-                    return
+                    return rendered
                 contexts.append(preview_context(args, vae, padded_rgb[8 * j:8 * j + FRAMES],
                                                 padded_cov[8 * j:8 * j + FRAMES], f"{scene}-{8 * j:04d}"))
             result = args.sample_windows(contexts)
             if result is None or stopped():
-                return
+                return rendered
             output = result[:n].copy()
             output[~selected] = 0  # keep the zero-fill convention for rejected ticks
             seconds, windows = perf_counter() - started, count
         for start, assigned in ({} if blend else window_assignment(len(ticks))).items():
             if stopped():
-                return
+                return rendered
             indices = [i for i in assigned if selected[i]]
             if not indices:
                 continue
@@ -650,7 +652,9 @@ def render_real(args, vae, sample, atomic_save, stopped):
         staged = timing_path.with_suffix(".tmp")
         staged.write_text(json.dumps(timing, indent=2) + "\n")
         staged.replace(timing_path)
+        rendered += int(selected.sum())
         print(f"REAL_RENDER {scene} {timing[scene]}", flush=True)
+    return rendered
 
 
 if __name__ == "__main__":

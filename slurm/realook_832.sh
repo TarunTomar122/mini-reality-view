@@ -111,8 +111,12 @@ verify_peak() {  # the pilot's 832 renders finished on the GPU and recorded thei
   .venv/bin/python - "$@" <<'EOF'
 import json, sys
 for path in sys.argv[1:]:
-    peak = json.load(open(path))
+    try:
+        peak = json.load(open(path))
+    except FileNotFoundError:
+        sys.exit(f"missing {path}: no pilot peak recorded, not releasing")
     assert not peak["stopped"] and peak["render_wh"] == [832, 480], path
+    assert peak.get("rendered_frames", 0) > 0, f"{path}: not from a run that sampled frames"
     assert 0 < peak["reserved_gib"] < peak["total_gib"], path
     print(f"PILOT_PEAK {path} reserved={peak['reserved_gib']:.2f}/{peak['total_gib']:.1f} GiB on {peak['device']}")
 EOF

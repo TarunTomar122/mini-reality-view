@@ -556,6 +556,17 @@ def load_transformer(revision, dtype, files=None, *, stage=True, disable_mmap=Fa
         return WanVACETransformer3DModel.from_pretrained(target, torch_dtype=dtype, local_files_only=True)
 
 
+def record_render_peak(out, peak):
+    """Write peak_memory.json only when this run sampled frames; a run that reused every drive keeps the record."""
+    if not peak["rendered_frames"]:
+        print("RENDER_PEAK_KEPT nothing sampled (reused render); peak_memory.json left as it was", flush=True)
+        return False
+    staged = out / "peak_memory.json.partial"
+    staged.write_text(json.dumps(peak, indent=2) + "\n")
+    staged.replace(out / "peak_memory.json")
+    return True
+
+
 @torch.no_grad()
 def render_aligned(args, model, vae, text, dev):
     from vace_aligned import SCENES, preview_context, render_real, sim_inputs, sim_panels
@@ -568,8 +579,7 @@ def render_aligned(args, model, vae, text, dev):
     args.sample_windows = lambda contexts: sample_rgb_windows(model, vae, contexts, text, args)
 
     if args.ffgs_control:
-        render_real(args, vae, sample, atomic_save, lambda: STOP)
-        return
+        return render_real(args, vae, sample, atomic_save, lambda: STOP)
     if not set(SCENES) <= set(dev):
         raise ValueError("Aligned sim evaluation requires both fixed development scenes")
     if args.first != 22 or args.seed != 0:
@@ -833,18 +843,16 @@ def run_on_device(args, device, rank):
     if args.mode == "render":
         if args.aligned_sim:
             torch.cuda.reset_peak_memory_stats(device)
-            render_aligned(args, model, vae, text, partitions["dev"])
+            rendered = render_aligned(args, model, vae, text, partitions["dev"])
             peak = {"allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30,
                     "reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30,
                     "total_gib": torch.cuda.get_device_properties(device).total_memory / 2**30,
                     "device": torch.cuda.get_device_name(device), "render_wh": list(args.render_wh),
-                    "drives": os.environ.get("MRV_DRIVES"), "stopped": STOP}
+                    "drives": os.environ.get("MRV_DRIVES"), "stopped": STOP, "rendered_frames": rendered}
             print(f"RENDER_PEAK_GIB allocated={peak['allocated_gib']:.2f} reserved={peak['reserved_gib']:.2f} "
                   f"of {peak['total_gib']:.1f} on {peak['device']}", flush=True)
             if args.ffgs_control:  # evidence for releasing more 832 drives after a pilot (slurm/realook_832.sh)
-                staged = args.out / "peak_memory.json.partial"
-                staged.write_text(json.dumps(peak, indent=2) + "\n")
-                staged.replace(args.out / "peak_memory.json")
+                record_render_peak(args.out, peak)
         elif projection is not None:
             nusc = load_nusc()
             for scene in (args.scene,) if args.scene != "both" else ("scene-0468", "scene-0043"):

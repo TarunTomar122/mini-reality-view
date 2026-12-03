@@ -216,6 +216,9 @@ def train_pair(a, clip, zones_meta=None):
     with np.load(a.pairs / f"{clip}.npz") as pair_file:
         pair = {key: pair_file[key] for key in ("rgb", "alpha", "target", "chase_alpha", "moving")}
         meta = json.loads(str(pair_file["meta"]))
+    if meta.get("version") == "pairs2-v1":
+        from realook_mov import pair_arrays
+        return pair_arrays(pair, meta), meta
     if WH == BASE_WH:
         return pair, meta
     if zones_meta is None:
@@ -394,7 +397,7 @@ def _zone_settings(a):
             "static_weight": a.static_weight, "precedence": "moving and weight-0 cells win (example_weight)",
             "box_dilate_px": a.box_dilate_px, "near": NEAR, "max_range_m": MAX_RANGE_M, "ground": "gt box bottom",
             "wh": list(WH), "slot_min_cells": SLOT_MIN_CELLS, "photo_box": photo_box(*PHOTO_WH),
-            "code": probe.code_digest([clip_zones, clip_frame_zones, gate_failures, is_target, add_evidence,
+            "code": probe.code_digest([annotated_boxes, clip_zones, clip_frame_zones, gate_failures, is_target, add_evidence,
                                        in_image_share, view_points, frame_lidar, world_to_ego_of, pinhole_instance_map,
                                        ego_pose_of, pinhole_uv, scaled_intrinsic, series, frame_boxes, example_weight,
                                        latent_cells, photo_box, to_train_grid], ["mrv.carmap"])}
@@ -482,14 +485,28 @@ def clip_zones(path):
             return meta["stats"]
     with np.load(path) as clip:
         meta = json.loads(str(clip["meta"]))
-        target, moving = clip["target"], to_train_grid(clip["moving"], "mask")
-    if f"{meta['scene']}_{meta['start']:03d}" != path.stem:
+        native = meta.get("version") == "pairs2-v1"
+        if native:
+            from realook_mov import pair_arrays, pair_frames
+            data = pair_arrays(clip, meta)
+            target, moving = data["target"], data["moving"]
+        else:
+            target, moving = clip["target"], to_train_grid(clip["moving"], "mask")
+    if not native and f"{meta['scene']}_{meta['start']:03d}" != path.stem:
         return {"clip": path.stem, "error": "clip name and meta disagree"}
     scene = by_name[meta["scene"]]
-    sds = series(nusc, scene, "CAM_FRONT")[meta["start"]:meta["start"] + FRAMES]
+    if native:
+        _, sds, _ = pair_frames(nusc, scene, meta, path.stem)
+    else:
+        sds = series(nusc, scene, "CAM_FRONT")[meta["start"]:meta["start"] + FRAMES]
     if len(sds) != FRAMES:
         return {"clip": path.stem, "error": "short CAM_FRONT stream"}
-    errors = [photo_error(a.dataroot / sds[i]["filename"], target[i]) for i in (0, FRAMES // 2, FRAMES - 1)]
+    check_frames = (0, FRAMES // 2, FRAMES - 1)
+    if native:
+        photos = photo_frames(a.dataroot, [sds[i]["filename"] for i in check_frames])
+        errors = np.abs(photos.astype(np.int16) - target[list(check_frames)]).mean(axis=(1, 2, 3)).tolist()
+    else:
+        errors = [photo_error(a.dataroot / sds[i]["filename"], target[i]) for i in check_frames]
     if max(errors) > a.max_photo_error:
         return {"clip": path.stem, "error": f"target photos do not match the devkit stream ({errors})"}
     stream = series(nusc, scene, "LIDAR_TOP")
@@ -532,7 +549,7 @@ def clip_zones(path):
         for reason in gate_failures(pose):
             failures[reason] = failures.get(reason, 0) + 1
     per_frame = lambda test: float(np.mean([sum(test(p) and p["seen_px"] > 0 for p in poses) for poses in frames]))
-    stats = {"clip": path.stem, "scene": meta["scene"], "photo_error": max(errors),
+    stats = {"clip": path.stem, "scene": meta["scene"], "native": native, "photo_error": max(errors),
              "lidar_frames": int(sum(s is not None for s in sweeps)),
              "car_share": float(car.mean()), "high_share": float(high.mean()), "zero_share": float(zero.mean()),
              "high_cells_raw": int(latent_cells(high).sum()), "high_cells": int(strong.sum()),
@@ -547,10 +564,10 @@ def clip_zones(path):
              "legacy_high_cells_vehicle": int((legacy_strong & latent_cells(legacy_veh)).sum()),
              "legacy_high_cells_pedestrian": int((legacy_strong & latent_cells(legacy_ped)).sum()),
              "legacy_targets_per_frame": per_frame(legacy_target)}
-    record = dict(clip=path.stem, scene=meta["scene"], start=meta["start"], tokens=[sd["token"] for sd in sds],
+    record = dict(clip=path.stem, scene=meta["scene"], start=meta["start"], native=native, tokens=[sd["token"] for sd in sds],
                   files=[sd["filename"] for sd in sds], photo_wh=[[sd["width"], sd["height"]] for sd in sds],
                   wh=list(WH), lidar_tokens=sweeps, pair_sha256=pair_sha, settings=settings, stats=stats)
-    probe.atomic_npz(out, ids=ids, car=car, high=high, high_ped=high_ped, zero=zero, weight=weight,
+    probe.atomic_npz(out, ids=ids, car=car, high=high, high_veh=high_veh, high_ped=high_ped, zero=zero, weight=weight,
                      cam_to_ego=cam_to_ego, k=ks, poses=np.array(json.dumps(frames)), meta=np.array(json.dumps(record)))
     return stats
 
@@ -637,8 +654,9 @@ def choose(stats, old_names, a):
     """-> (car clips [(clip, hint)], old clips [clip]); deterministic in a.seed. Ineligible clips (too few surviving
     weight-2.5 cells) are dropped BEFORE the old-pair mix is drawn, so the mix stays 1:1 with what trains."""
     car = sorted(s["clip"] for s in stats if eligible(s, a))
-    hints = [(clip, "mesh" if random.Random(f"{a.seed}:{clip}:hint").random() < a.mesh_share else "splat")
-             for clip in car]
+    moving = {s["clip"] for s in stats if s.get("moving_splat")}
+    hints = [(clip, "moving_splat" if clip in moving else
+              "mesh" if random.Random(f"{a.seed}:{clip}:hint").random() < a.mesh_share else "splat") for clip in car]
     count = min(len(old_names), round(len(car) * a.old_share / max(1e-9, 1 - a.old_share)))
     old = sorted(random.Random(f"{a.seed}:old").sample(sorted(old_names), count))
     return hints, old
@@ -647,13 +665,75 @@ def choose(stats, old_names, a):
 def support_by_hint(stats, hints):
     by_clip = {s["clip"]: s for s in stats}
     out = {}
-    for kind in ("splat", "mesh"):
+    for kind in ("splat", "mesh", "moving_splat"):
         chosen = [by_clip[clip] for clip, hint in hints if hint == kind]
         out[kind] = {"clips": len(chosen), "cells": sum(s["high_cells"] for s in chosen),
                      "vehicle_cells": sum(s["high_cells_vehicle"] for s in chosen),
                      "pedestrian_cells": sum(s["high_cells_pedestrian"] for s in chosen),
                      "pedestrian_clips": sum(s["high_cells_pedestrian"] > 0 for s in chosen)}
     return out
+
+
+def load_moving(path, pair_sha):
+    from realook_mov import warp_code, warp_settings
+
+    with np.load(path) as archive:
+        example = {key: archive[key] for key in ("weight", "redraw", "hint", "valid", "blocked")}
+        meta = json.loads(str(archive["meta"]))
+    if (meta.get("clip") != path.stem or meta.get("input_sha256") != pair_sha
+            or meta.get("warp_settings") != warp_settings() or meta.get("warp_code") != warp_code()):
+        raise SystemExit(f"{path}: stale moving example (pair, warp settings or code changed); rerun moving sample")
+    return example, meta
+
+
+def combined_moving(a, zones, motion, meta):
+    from realook_mov import WEIGHT
+
+    poses = json.loads(str(zones["poses"]))
+    unresolved = np.zeros_like(motion["blocked"])
+    for i, accepted in enumerate(meta["accepted_instances"]):
+        # Rebuild carft's zero mask with only the resolved identities removed.
+        reject = [j for j, pose in enumerate(poses[i]) if not is_target(pose) and pose["instance"] not in accepted]
+        if reject:
+            unresolved[i] = probe.dilate(np.isin(zones["ids"][i], reject), a.box_dilate_px) & zones["car"][i]
+    weight = zones["weight"].copy()
+    blocked = latent_cells(unresolved | motion["blocked"])
+    strong = (motion["weight"][0, 0] == WEIGHT) & ~blocked
+    weight[strong] = a.static_weight
+    weight[blocked] = 0
+    return weight, strong
+
+
+def weight_support(weight, a):
+    strong = weight == np.float32(a.static_weight)
+    return dict(high_cells=int(strong.sum()), high_slots=int((strong.sum(axis=(1, 2)) >= SLOT_MIN_CELLS).sum()))
+
+
+def augment_selection_stats(a, stats):
+    path = a.moving_examples / f"{stats['clip']}.npz"
+    if "error" in stats or not path.is_file():
+        return stats
+    zone_path = a.root / "zones" / path.name
+    with np.load(zone_path) as archive:
+        zones = {key: archive[key] for key in ("weight", "poses", "ids", "car")}
+        record = json.loads(str(archive["meta"]))
+    pair_sha = probe.sha256_file(a.pairs / path.name)
+    if pair_sha != record["pair_sha256"] or record["settings"] != zone_settings(a):
+        raise SystemExit(f"{zone_path}: pair or zone settings changed; rerun zones")
+    motion, meta = load_moving(path, pair_sha)
+    weight, strong = combined_moving(a, zones, motion, meta)
+    support = weight_support(weight, a)
+    new = int((strong & (zones["weight"] <= 1)).sum())
+    if not new or not eligible(support, a):
+        return stats
+    retained = (weight == a.static_weight) & (zones["weight"] == a.static_weight)
+    with np.load(zone_path) as archive:
+        veh = latent_cells(archive["high_veh"])
+        ped = latent_cells(archive["high_ped"])
+    return dict(stats, **support, moving_splat=True,
+                high_cells_vehicle=int((strong | (retained & veh)).sum()),
+                high_cells_pedestrian=int((retained & ped).sum()),
+                high_cells_raw=max(stats["high_cells_raw"], support["high_cells"]))
 
 
 def stage_select(a):
@@ -664,9 +744,12 @@ def stage_select(a):
     if WH != BASE_WH:  # old clips are re-encoded from their full-resolution photos: they need a good zones record
         good = {s_["clip"] for s_ in summary["clips"] if "error" not in s_}
         old_names = [name for name in old_names if name in good]
+    native_names = [s["clip"] for s in summary["clips"] if s.get("native") and "error" not in s]
+    old_names = sorted(set(old_names) | set(native_names))
+    stats = [augment_selection_stats(a, s) for s in summary["clips"]] if a.moving_examples else summary["clips"]
     if len(old_names) < 50:
         raise SystemExit(f"only {len(old_names)} old cache files in {a.old_cache}")
-    hints, old = choose(summary["clips"], old_names, a)
+    hints, old = choose(stats, old_names, a)
     if len(hints) < 50:
         raise SystemExit(f"only {len(hints)} clips with enough surviving weight-2.5 cells; loosen --min-high-cells")
     missing = [clip for clip, _ in hints if clip not in old_names]
@@ -684,7 +767,7 @@ def stage_select(a):
             continue
         link.unlink(missing_ok=True)
         link.symlink_to(source)
-    support = support_by_hint(summary["clips"], hints)
+    support = support_by_hint(stats, hints)
     record = {"settings": summary["settings"], "wh": list(WH), "seed": a.seed, "min_high_cells": a.min_high_cells,
               "min_high_slots": a.min_high_slots, "mesh_share": a.mesh_share, "old_share": a.old_share,
               "static_weight": a.static_weight, "old_cache": str(a.old_cache), "cache": str(a.cache),
@@ -692,7 +775,7 @@ def stage_select(a):
     probe.atomic_json(a.root / "selection.json", record)
     print(f"SELECTED car={len(hints)} old={len(old)} -> {a.cache} (car share {len(hints) / (len(hints) + len(old)):.2f})"
           f" | weight-2.5 support by hint {support}", flush=True)
-    print(describe(summary["clips"], a), flush=True)
+    print(describe(stats, a), flush=True)
 
 
 def load_selection(a):
@@ -787,7 +870,16 @@ def stage_sheet(a):
         i = 0 if slot == 0 else 4 * slot - 1  # a middle frame of the strongest latent slot
         kind = hints.get(clip, "splat")
         mesh_path = a.root / "mesh" / f"{clip}.npz"
-        if kind == "mesh" and mesh_path.exists():
+        if kind == "moving_splat":
+            pair_sha = probe.sha256_file(a.pairs / f"{clip}.npz")
+            motion, meta = load_moving(a.moving_examples / f"{clip}.npz", pair_sha)
+            augmented = coverage_choice(a, clip, json.loads(str(zones["meta"])).get("native"))
+            _, coverage, redraw, hint, valid = moving_inputs(pair, zones, motion, augmented, a.min_colour_px)
+            zones["weight"], _ = combined_moving(a, zones, motion, meta)
+            zones["car"] = redraw
+            slot = int(np.argmax((zones["weight"] == np.float32(a.static_weight)).sum(axis=(1, 2))))
+            i = 0 if slot == 0 else 4 * slot - 1
+        elif kind == "mesh" and mesh_path.exists():
             with np.load(mesh_path) as mesh_file:
                 mesh = {key: mesh_file[key] for key in ("fg", "cov")}
             hint, valid = mesh_hint(pair["rgb"], coverage, zones, mesh, a.min_colour_px)
@@ -844,6 +936,14 @@ def example_inputs(pair, zones, mesh, hint_kind, augmented, min_colour_px):
     else:
         raise ValueError(hint_kind)
     return pair["rgb"], coverage, car, hint, valid
+
+
+def moving_inputs(pair, zones, motion, augmented, min_colour_px):
+    rgb, coverage, static_redraw, hint, valid = example_inputs(pair, zones, None, "splat", augmented, min_colour_px)
+    redraw = static_redraw | motion["redraw"]
+    valid = (valid & ~motion["redraw"]) | motion["valid"]
+    hint = np.where(motion["valid"][..., None], motion["hint"], hint)
+    return rgb, coverage, redraw, hint, valid
 
 
 # ---------------------------------------------------------------------------------------------------- stage: mesh (envs/sim)
@@ -1135,9 +1235,19 @@ def encode_code_digest():
 
     return probe.code_digest([stage_encode, encode_one, encode_check, example_inputs, mesh_hint, example_weight,
                               latent_cells, pair_coverage, train_pair, to_train_grid, photo_frames, photo_box,
-                              train_vace_sim.load_codec, train_vace_sim.atomic_save, train_vace_sim.as_video],
+                              train_vace_sim.load_codec, train_vace_sim.atomic_save, train_vace_sim.as_video,
+                              combined_moving, moving_inputs, coverage_choice, codec_device_dtype, weight_support],
                              ["realook_car_probe", "vace_aligned", "mrv.wan_cond"],
                              dict(keep=KEEP, frames=FRAMES, wh=(W, H)))
+
+
+def coverage_choice(a, clip, native):
+    import torch
+
+    if native:
+        from realook_mov import coverage_choice as native_draw
+        return native_draw(clip)
+    return bool(torch.load(a.old_cache / f"{clip}.pt", map_location="cpu", weights_only=True)["meta"]["hole_augmented"])
 
 
 def example_identity(a, clip, kind, code):
@@ -1147,11 +1257,23 @@ def example_identity(a, clip, kind, code):
     with np.load(zones) as zone_file:
         record = json.loads(str(zone_file["meta"]))
     identity = {"clip": clip, "hint": kind, "wh": list(WH), "pair_sha256": probe.sha256_file(a.pairs / f"{clip}.npz"),
-                "old_sha256": probe.sha256_file(a.old_cache / f"{clip}.pt"), "zones_sha256": probe.sha256_file(zones),
+                "old_sha256": None if record.get("native") else probe.sha256_file(a.old_cache / f"{clip}.pt"), "zones_sha256": probe.sha256_file(zones),
                 "mesh_sha256": probe.sha256_file(a.root / "mesh" / f"{clip}.npz") if kind == "mesh" else None,
                 "settings_sha256": probe.digest(zone_settings(a), a.min_colour_px), "code_sha256": code}
     if record.get("pair_sha256") != identity["pair_sha256"] or record.get("settings") != zone_settings(a):
         raise SystemExit(f"{zones} was built from another pair file or zone settings: rerun zones")
+    if kind == "moving_splat":
+        if a.moving_examples is None:
+            raise SystemExit("moving_splat selection requires --moving-examples")
+        path = a.moving_examples / f"{clip}.npz"
+        with np.load(path) as example:
+            moving = json.loads(str(example["meta"]))
+        from realook_mov import warp_code, warp_settings
+        if (moving.get("clip") != clip or moving.get("input_sha256") != identity["pair_sha256"]
+                or moving.get("warp_settings") != warp_settings() or moving.get("warp_code") != warp_code()):
+            raise SystemExit(f"{path}: stale moving example; rerun moving sample")
+        identity.update(moving_sha256=probe.sha256_file(path), warp_settings=moving["warp_settings"],
+                        warp_code=moving["warp_code"], hole_augmented=coverage_choice(a, clip, record.get("native")))
     return identity
 
 
@@ -1163,6 +1285,15 @@ def cached_identity(path):
     except Exception as error:  # a torn or foreign file is rebuilt, never trusted
         print(f"ENCODE_UNREADABLE {path}: {error}", flush=True)
         return None
+
+
+def codec_device_dtype():
+    import torch
+
+    device = torch.device(os.environ.get("MRV_CARFT_DEVICE", "cuda"))
+    dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16) \
+        if device.type == "cuda" else torch.float32
+    return device, dtype
 
 
 def stage_encode(a):
@@ -1180,9 +1311,7 @@ def stage_encode(a):
     if WH != BASE_WH:
         items += [(clip, "old") for clip in selection["old"]]
     items = items[a.shard::a.shards]
-    device = torch.device(os.environ.get("MRV_CARFT_DEVICE", "cuda"))
-    dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16) \
-        if device.type == "cuda" else torch.float32
+    device, dtype = codec_device_dtype()
     vae = load_codec(device, dtype)
     code = encode_code_digest()
     renderer = mesh_renderer_digest()
@@ -1220,13 +1349,17 @@ def encode_one(a, vae, clip, kind, identity, renderer, out, check=None):
     from train_vace_sim import as_video, atomic_save
     from vace_aligned import encode_context
 
-    old = torch.load(a.old_cache / f"{clip}.pt", map_location="cpu", weights_only=True)
     with np.load(a.root / "zones" / f"{clip}.npz") as zone_file:
         zones = {key: zone_file[key] for key in zone_file.files}
-    pair, meta = train_pair(a, clip, json.loads(str(zones["meta"])))
-    if (old["meta"]["scene"], old["meta"]["start"]) != (meta["scene"], meta["start"]):
+    record = json.loads(str(zones["meta"]))
+    pair, meta = train_pair(a, clip, record)
+    native = bool(record.get("native"))
+    old = None if native else torch.load(a.old_cache / f"{clip}.pt", map_location="cpu", weights_only=True)
+    if old is not None and (old["meta"]["scene"], old["meta"]["start"]) != (meta["scene"], meta["start"]):
         raise SystemExit(f"{clip}: old cache entry belongs to {old['meta']['scene']} {old['meta']['start']}")
-    augmented = bool(old["meta"]["hole_augmented"])
+    augmented = coverage_choice(a, clip, native) if native else bool(old["meta"]["hole_augmented"])
+    if kind == "moving_splat" and augmented != identity["hole_augmented"]:
+        raise SystemExit(f"{clip}: moving coverage choice changed")
     mesh = None
     if kind == "mesh":
         mesh_path = a.root / "mesh" / f"{clip}.npz"
@@ -1237,6 +1370,9 @@ def encode_one(a, vae, clip, kind, identity, renderer, out, check=None):
     if kind == "old":
         empty = {"car": np.zeros((FRAMES, H, W), bool)}
         rgb, coverage, car_zone, hint, valid = example_inputs(pair, empty, None, "splat", augmented, a.min_colour_px)
+    elif kind == "moving_splat":
+        motion, moving_meta = load_moving(a.moving_examples / f"{clip}.npz", identity["pair_sha256"])
+        rgb, coverage, car_zone, hint, valid = moving_inputs(pair, zones, motion, augmented, a.min_colour_px)
     else:
         rgb, coverage, car_zone, hint, valid = example_inputs(pair, zones, mesh, kind, augmented, a.min_colour_px)
     if check is not None:
@@ -1248,11 +1384,17 @@ def encode_one(a, vae, clip, kind, identity, renderer, out, check=None):
         weight = example_weight(pair["moving"], empty, empty, a.static_weight)
         context = encode_context(vae, rgb, coverage).cpu().to(torch.bfloat16)
     else:
-        weight = example_weight(pair["moving"], zones["high"], zones["zero"], a.static_weight)
-        if not np.array_equal(weight[0, 0], zones["weight"]):
-            raise SystemExit(f"{clip}: loss weight differs from the zones stage's final weight (selection basis)")
-        if not (weight == np.float32(a.static_weight)).sum() >= a.min_high_cells:
-            raise SystemExit(f"{clip}: fewer than {a.min_high_cells} weight-{a.static_weight} cells; not eligible")
+        if kind == "moving_splat":
+            combined, strong = combined_moving(a, zones, motion, moving_meta)
+            if not (strong & (zones["weight"] <= 1)).any():
+                raise SystemExit(f"{clip}: moving example adds no high-weight cells; rerun select")
+            weight = combined[None, None]
+        else:
+            weight = example_weight(pair["moving"], zones["high"], zones["zero"], a.static_weight)
+            if not np.array_equal(weight[0, 0], zones["weight"]):
+                raise SystemExit(f"{clip}: loss weight differs from the zones stage's final weight (selection basis)")
+        if not eligible(weight_support(weight[0, 0], a), a):
+            raise SystemExit(f"{clip}: combined weight map does not meet the cell and slot thresholds")
         context = probe.encode_3zone_context(vae, rgb, coverage, car_zone, hint, valid).cpu().to(torch.bfloat16)
     if WH == BASE_WH:
         x0 = old["x0"]
@@ -1309,7 +1451,10 @@ def stage_cache_check(a):
             clip = name[4:-3]
             if item["meta"].get("identity") != example_identity(a, clip, hints[clip], code):
                 return name, "stale: identity differs from the current pair / zones / mesh / settings / code", None, None
-            strong = int((item["weight"] == a.static_weight).sum())
+            support = weight_support(item["weight"][0, 0].numpy(), a)
+            if not eligible(support, a):
+                return name, "weight map fails the cell and slot thresholds", None, None
+            strong = support["high_cells"]
         return name, None, hashlib.sha256(payload).hexdigest(), strong
 
     with ThreadPoolExecutor(8) as pool:
@@ -2255,10 +2400,12 @@ def main():
     p.add_argument("stage", choices=("self-test", "self-test-832", "zones", "select", "sheet", "mesh", "mesh-sheet",
                                      "encode", "cache-check", "eval-preflight", "report", "eval-mesh", "eval-hints",
                                      "eval", "eval-report"))
-    p.add_argument("--root", type=Path, default=Path(f"runs/realook/{TAG}"))
+    p.add_argument("--root", type=Path)
     p.add_argument("--pairs", type=Path, default=Path("runs/realook/pairs"))
     p.add_argument("--old-cache", type=Path, default=Path("runs/realook/cache"))
-    p.add_argument("--cache", type=Path, default=Path(f"runs/realook/cache-{TAG}"))
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--moving-examples", type=Path,
+                   help="832 only: moving-warp NPZ directory; uses separate prep and cache roots by default")
     p.add_argument("--dataroot", type=Path, default=Path("data/nuscenes_full"))
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--sample", type=int, default=0, help="zones: only a deterministic sample of N clips")
@@ -2295,6 +2442,11 @@ def main():
     p.add_argument("--sprite832", type=Path, default=SPRITE832)
     p.add_argument("--sample-steps", type=int, default=24)
     a = p.parse_args()
+    if a.moving_examples and WH != (832, 480):
+        p.error("--moving-examples requires MRV_CARFT_WH=832x480")
+    tag = "carft832-mov2" if a.moving_examples else TAG
+    a.root = a.root or Path(f"runs/realook/{tag}")
+    a.cache = a.cache or Path(f"runs/realook/cache-{tag}")
     if a.stage == "self-test":
         self_test()
         return

@@ -12,11 +12,26 @@ The owner's pick is the **real-look** chase view: the real street seen from a ca
 game rendering. This is the main line of work from 2 Dec on.
 
 ```
-6 real cameras ─► DrivingForward (feed-forward Gaussian splatting, one pass, ~0.25 s/frame)
+6 real cameras ─► DrivingForward (feed-forward Gaussian splatting, one pass, ~0.24 s/frame)
                      └─► cleaned render from the virtual chase camera (7.5 m behind, 2.4 m up) + hole mask
-                           └─► Wan 2.1 VACE 1.3B + LoRA: repairs smears, fills holes, smooth 17-frame video
-                                 └─► (next) our car pasted on as a clean 3D model
+                           └─► Wan 2.1 VACE 1.3B + LoRA trained on real photos: repairs smears, fills holes (~1 s/frame)
+                                 └─► our car pasted on as a clean 3D model with a soft shadow
 ```
+
+### What we are working on now (3 Dec)
+
+| Focus | Why | Status |
+|---|---|---|
+| **1. Steady video** | Frames changed too much. Most of the jumping came from the seams between the model's 17-frame clips. | Clips now rendered together, so the seam jump is gone (21 → 12 on the brick street). Some frames got softer; testing noise seeds. Next: longer clips (49–81 frames), steadier splat input. |
+| **2. Sharper frames** | The look is right, but detail is soft. | Astra is diagnosing the causes and ranking fixes; Neon reviews the plan. Candidates: noise choice, a text prompt, 832×480, a sharpness-aware training loss, a video sharpening pass. |
+| **3. Live (10 fps)** | Today it is offline at ~0.8 fps, and it needs future frames. | Plan by Astra, reviewed by Neon ([PLAN-realook-live.md](council/PLAN-realook-live.md)). Few-step (2–4 instead of 24), frame-by-frame generation on Causal Forcing++, plus a faster splat front end. Estimate: ~12–17 fps on one A6000, 25–45 fps on an H200. |
+
+![Seams fixed: separate clips vs joined](docs/figs/realook_blend_stills.png)
+
+*Left: separate 17-frame clips (jumps every 0.8 s). Right: clips rendered together; no seams, but softer in places
+(being fixed). [Video, brick street](docs/videos/realook_blend_0396.mp4).*
+
+### Results so far
 
 ![1 Dec vs tonight, Boston junction scene-0234](docs/figs/realook_morning_0234.png)
 
@@ -48,11 +63,11 @@ Right: a stricter keep rule, which was rejected. Videos: [rain, scene-0468](docs
      camera took.
    - Moving cars are left out of the loss.
    - Code: `scripts/realook_pairs.py`, `scripts/realook_encode.py`, `scripts/train_vace_sim.py --photo-cache`, `slurm/realook.sh`.
-3. **Next:**
-   - paste our car as a clean 3D model with a soft shadow;
-   - blend overlapping video windows so there are no jumps;
-   - move to the video model's native 832×480;
-   - test NVIDIA's ArtiFixer as a repair pass.
+3. **Done: paste our car back** as a clean 3D cut-out with a soft contact shadow (`scripts/realook_composite.py`).
+4. **Found and fixed: the render look depended on the GPU.** Each GPU type turns the same seed into a different
+   starting noise, and that noise sets how sharp the result looks. Every render now loads one saved noise
+   (`--noise-file`), so all GPUs give the same look.
+5. **Now:** steady video, sharper frames, and live speed (see the table above).
 
 The honest limit: there is no real chase-view answer key, so quality is judged by eye. We also use a stand-in check
 on real photos: render a view a real camera actually took, and compare.
@@ -83,7 +98,7 @@ for our old best model, Model A. [Full MP4: rainy unseen drive scene-0905](docs/
 | 7 | Pretrained video models: Wan 2.1 (1.3B), then Wan 2.1 VACE fed by feed-forward Gaussian splat (FF-GS) renders | closed: never beat Model A on car placement (best FF-GS → VACE 0.236 vs A 0.442) |
 | 8 | **V1: camera-only 3D meshes + empty-road VACE 4k + causal tracker** | **done: certified win.** About +22 car-F1 points over Model A on both dev-val and the sealed final exam, winning on 5 of 5 final-exam drives |
 | 9 | **V2: true 3D road from MapTRv2, cast shadows, aligned barriers, camera-only odometry and a detector with memory** | paused (truck-mask bug found and fixed in a test, 2 Dec) |
-| 10 | **Real-look chase view: cleaned DrivingForward splats → VACE trained on real photos** | **main line from 2 Dec: input cleanup done, real-photo training running** |
+| 10 | **Real-look chase view: cleaned DrivingForward splats → VACE trained on real photos → our car pasted on** | **main line: overnight result done (3 Dec); now steady video, sharpness and live speed** |
 
 **Now (2 Dec):** V1 passed its sealed final exam. V2 replaces the video model's painted road with a real 3D
 MetaDrive road (asphalt, lane markings, zebra crossings) built from a camera-only map model, adds directional shadows

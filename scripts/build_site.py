@@ -30,19 +30,18 @@ now = json.load(open(P("scripts", "site_now.json"))) if os.path.exists(P("script
 if now and now.get("img") and not os.path.exists(P("docs", now["img"])):
     now.pop("img")
 first = min((key(x["when"]) for x in news), default=(11, 24, 0, 0))
-# ---- "How the pipeline works": one real frame (scene-0098, 9.5 s), the actual image in and out of every step ----
+# ---- "How the pipeline works": the real-look pipeline on one real frame (scene-0234, tick 90) ----
 def _card(img, tag, label, cls):
     return (f'<figure class="hc {cls}"><img src="figs/how_{img}.jpg" alt="{label}" data-zoom loading="lazy">'
             f'<figcaption><b>{tag}</b> {label}</figcaption></figure>')
 _A = '<div class="ha" aria-hidden="true">&rarr;</div>'
 HOW = (f'<section class="how" id="how"><h2 class="sec">How the pipeline works</h2>'
-       f'<p class="lede">One real frame, every step: six cameras in, chase view out.</p>'
+       f'<p class="lede">One real frame, every step: six real cameras in, a real-looking chase view of our car out.</p>'
        f'<div class="hflow">'
-       f'<div class="hcol">{_card("cams", "In", "6 real cameras", "io")}</div>{_A}'
-       f'<div class="hcol two">{_card("boxes", "1A", "3D boxes (BEVFormer)", "per")}{_card("road", "1B", "road paint (SegFormer)", "per")}</div>{_A}'
-       f'<div class="hcol two">{_card("meshX", "1C", "game 3D models", "ren")}{_card("matteM", "1C", "lock mask (white = kept)", "ren")}</div>{_A}'
-       f'<div class="hcol">{_card("final", "2", "VACE paints the rest &rarr; chase view", "gen")}</div>'
-       f'<div class="hcol ref">{_card("key", "Target", "game answer key", "exa")}</div>'
+       f'<div class="hcol">{_card("rl_cams", "In", "6 real cameras", "io")}</div>{_A}'
+       f'<div class="hcol">{_card("rl_splat", "1", "3D splatting (DrivingForward), seen from 7.5 m behind; black = unseen", "per")}</div>{_A}'
+       f'<div class="hcol">{_card("rl_vace", "2", "video model (Wan VACE, trained on real photos) repairs and fills", "gen")}</div>{_A}'
+       f'<div class="hcol">{_card("rl_final", "3", "our car pasted on &rarr; chase view", "io")}</div>'
        f'</div></section>')
 data = json.dumps({"news": news, "now": now, "tags": TAGS, "day0": [first[0], first[1]]}).replace("</", "<\\/")
 

@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 20:40",
+  "text": "Teaching moving cars too: in our training pairs the 3D picture is from about 2 s away, so moving cars do not line up. Now each moving car's part of the 3D picture is moved along with its real box, so it lands on the photographed car (picture: real photo, moved car, learn-from zones in green). Adds moving-car lessons to roughly 1 in 6 clips.",
+  "img": "figs/mov_vehicle_crops.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 20:36",
   "text": "The 3D-picture step is now 6x faster: 0.09 s per frame instead of 0.55-0.58 s, with the same picture (checked pixel by pixel). Biggest wins: loading camera images in the background, doing all six cameras in one batch on the GPU, and skipping a huge calculation that was almost all zeros. On its own it can now keep up with about 11 frames a second; together with the fast video model, about 9.",
   "tags": [

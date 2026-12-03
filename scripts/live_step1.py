@@ -602,25 +602,50 @@ def parity_report(model, vace_base, converted, device):
 
 
 # ------------------------------------------------------------------------------------------------------------ render
-def load_vace_with_lora(device, dtype):
+# Training identities a LoRA checkpoint may carry (train_vace_sim.run_on_device), by training size. Every case also
+# needs the same revision / base / frames / conditioning, the same LoRA keys and the same tensor shapes.
+CHECKPOINT_CASES = {
+    (512, 288): {},                          # the 512x288 fits (fit-warm3e5 and before)
+    (832, 480): {"init_size": (512, 288)},   # carft832: an 832x480 photo-cache fit warm-started from a 512x288 fit
+}
+
+
+def _plain(value):
+    return [_plain(v) for v in value] if isinstance(value, (tuple, list)) else value
+
+
+def load_vace_with_lora(device, dtype, path=None, size=(512, 288), step=None):
+    """VACE base + our LoRA from a train_vace_sim checkpoint (default CHECKPOINT, a 512x288 fit). size picks the
+    CHECKPOINT_CASES entry the checkpoint must match; step, if given, must equal the checkpoint's saved step."""
     from peft import LoraConfig
     from train_vace_sim import BASE_REVISION, TARGET_MODULES, load_transformer
     from vace_aligned import FORMAT
 
-    payload = CHECKPOINT.read_bytes()
+    size = tuple(size)
+    if size not in CHECKPOINT_CASES:
+        raise ValueError(f"no checkpoint case for training size {size}")
+    payload = Path(path or CHECKPOINT).read_bytes()
     checkpoint_sha256 = hashlib.sha256(payload).hexdigest()
     checkpoint = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
     del payload
-    identity = {"revision": REV, "base": BASE_REVISION, "size": (512, 288), "frames": FRAMES, "conditioning": FORMAT}
+    identity = {"revision": REV, "base": BASE_REVISION, "size": size, "frames": FRAMES, "conditioning": FORMAT}
+    identity |= CHECKPOINT_CASES[size]
     expected = checkpoint["identity"]
-    if any(expected.get(key) != identity.get(key) for key in identity):  # as train_vace_sim.run_on_device
+    if any(_plain(expected.get(key)) != _plain(identity.get(key)) for key in identity):  # as train_vace_sim
         raise ValueError("Checkpoint model identity changed")
+    if size == (512, 288) and "init_size" in expected:
+        raise ValueError("a warm-started fit at another size is not a 512x288 checkpoint")
+    if step is not None and checkpoint.get("step") != step:
+        raise ValueError(f"checkpoint step {checkpoint.get('step')} != {step}")
     model = load_transformer(REV, dtype, None, stage=False, disable_mmap=True).to(device)
     model.requires_grad_(False)
     model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=TARGET_MODULES))
     parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}
     if set(checkpoint["lora"]) != set(parameters):
         raise ValueError("Checkpoint trainable parameters differ")
+    shapes = sorted(name for name, p in parameters.items() if tuple(checkpoint["lora"][name].shape) != tuple(p.shape))
+    if shapes:
+        raise ValueError(f"Checkpoint tensor shapes differ: {shapes[:5]}")
     with torch.no_grad():
         for name, p in parameters.items():
             p.copy_(checkpoint["lora"][name])

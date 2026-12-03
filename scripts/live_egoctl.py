@@ -41,7 +41,13 @@ This is a heuristic: the report also writes flagged stills with the boxes drawn,
 
 Licence: CausVid code and weights are CC BY-NC-SA 4.0: research only, non-commercial.
 
-  python scripts/live_egoctl.py render|report|self-test [--root runs/realook/live_step1_egoctl]
+More drives / checkpoints (04 Dec plan): --scenes picks the drives (any drive with a native 832 control), --arms the
+arms; every arm names its LoRA checkpoint (CHECKPOINTS), and one render call loads exactly one checkpoint. The carft832
+arms use runs/realook/fit-carft832/checkpoint-00500.pt (an 832x480 fit warm-started from fit-warm3e5 03000; loaded
+through live_step1's explicit 832 checkpoint case) with everything else identical to the 03000 ego arms (controls,
+ticks, noises, sampler). The track-level report for these runs is scripts/live_tracks.py.
+
+  python scripts/live_egoctl.py render|report|self-test [--root ROOT] [--scenes a,b] [--arms x,y]
 (slurm/realook_live3.sh chains them; outputs: ROOT/arms/<arm>/<scene>.pt, ROOT/compare/)
 """
 import argparse
@@ -86,12 +92,25 @@ VEHICLES = ("car", "bus", "truck")
 MIN_SCORE, MIN_BOX_WH, SLOT_FRACTION = 0.5, (40, 30), 0.4
 DETECTOR = "torchvision fasterrcnn_resnet50_fpn_v2 COCO_V1"
 
+CHECKPOINTS = {  # name: LoRA checkpoint, its training size (live_step1.CHECKPOINT_CASES) and the step it must hold
+    "warm3e5-03000": dict(path=RUN / "fit-warm3e5/checkpoint-03000.pt", size=(512, 288), step=None),
+    "carft832-00500": dict(path=RUN / "fit-carft832/checkpoint-00500.pt", size=(832, 480), step=500),
+}
 ARMS = {
     "c_cv3_zeros_s13": dict(ego=False, noise=0, label="no ego in control, noise 0"),
     "c_cv3_zeros_s13_n1": dict(ego=False, noise=1, label="no ego in control, noise 1"),
     "c_cv3_zeros_s13_egoctl": dict(ego=True, noise=0, label="OUR CAR in control (keep), noise 0"),
     "c_cv3_zeros_s13_egoctl_n1": dict(ego=True, noise=1, label="OUR CAR in control (keep), noise 1"),
+    "carft500_egoctl": dict(ego=True, noise=0, checkpoint="carft832-00500",
+                            label="carft832 step 500, OUR CAR in control (keep), noise 0"),
+    "carft500_egoctl_n1": dict(ego=True, noise=1, checkpoint="carft832-00500",
+                               label="carft832 step 500, OUR CAR in control (keep), noise 1"),
 }
+DEFAULT_ARMS = tuple(name for name in ARMS if "checkpoint" not in ARMS[name])  # the 03 Dec test
+
+
+def arm_checkpoint(name):
+    return ARMS[name].get("checkpoint", "warm3e5-03000")
 COMMON = dict(backbone="causvid_bidir2", sampler="causvid", steps=3, text=TEXT, scale=SCALE,
               timesteps=list(L.CAUSVID_TIMESTEPS), shift=L.CAUSVID_SHIFT, render_wh=list(WH),
               windows="joined: stride 8, shared slots 3:5 <-> 1:3, averaged x0, shared re-noise, stitched decode")
@@ -158,7 +177,7 @@ def code_hashes():
 
 
 def arm_identity(name, shared, control):
-    spec = {k: v for k, v in ARMS[name].items() if k != "label"}
+    spec = {k: v for k, v in ARMS[name].items() if k != "label"}  # a carft arm's spec names its checkpoint
     identity = {"render_version": RENDER_VERSION, "arm": name, "spec": spec | COMMON, "control": control,
                 "noise_sha256": shared["noise_sha256"][spec["noise"]], "checkpoint_sha256": shared["checkpoint_sha256"],
                 "revision": L.REV, "causvid_sha256": L.CAUSVID_SHA256, "dtype": shared["dtype"],
@@ -282,16 +301,22 @@ def render(a):
                             "sprite_keep_alpha": SPRITE_KEEP},
               "sprite": {"file": str(SPRITE), "sha256": L.sha256_file(SPRITE)}}
 
-    print("LOADING VAE + VACE + LoRA", flush=True)
+    arms, scenes = list(a.arms), list(a.scenes)
+    checkpoints = {arm_checkpoint(name) for name in arms}
+    if len(checkpoints) != 1:
+        raise SystemExit(f"one render call loads one checkpoint; these arms need {sorted(checkpoints)}")
+    ck = CHECKPOINTS[checkpoints.pop()]
+    print(f"LOADING VAE + VACE + LoRA {ck['path']} (trained at {ck['size'][0]}x{ck['size'][1]})", flush=True)
     vae = train_vace_sim.load_codec(device, dtype, disable_mmap=True)
-    model, shared["checkpoint_sha256"] = L.load_vace_with_lora(device, dtype)
+    model, shared["checkpoint_sha256"] = L.load_vace_with_lora(device, dtype, path=ck["path"], size=ck["size"],
+                                                               step=ck["step"])
     text = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
     print(f"MODELS_LOADED {perf_counter() - started:.1f}s", flush=True)
 
     drives, todo = {}, {}
-    for scene in SCENES:
+    for scene in scenes:
         drives[scene] = drive_inputs(scene, sprite)
-        for name in ARMS:
+        for name in arms:
             identity = arm_identity(name, shared, drives[scene]["source"])
             if not L.reusable(root / "arms" / name / f"{scene}.pt", identity):
                 todo.setdefault(scene, []).append((name, identity))
@@ -482,10 +507,11 @@ def report(a):
         "seam: mean |frame t+1 - t| (0-255) at the old independent-window switch points vs elsewhere; joined windows "
         "should give seam_over_other ~ 1 (03 Dec independent 24-step renders: ~1.9)",
         f"CausVid licence: {L.CAUSVID_LICENSE}"]}
-    names = [n for n in ARMS if all((root / "arms" / n / f"{s}.pt").exists() for s in SCENES)]
-    if len(names) < len(ARMS):
+    scenes = list(a.scenes)
+    names = [n for n in a.arms if all((root / "arms" / n / f"{s}.pt").exists() for s in scenes)]
+    if len(names) < len(a.arms):
         print(f"REPORT_INCOMPLETE have {names}", flush=True)
-    for scene in SCENES:
+    for scene in scenes:
         drive = drive_inputs(scene, sprite)
         raw, selected, ticks = drive["raw"], drive["selected"], drive["raw"]["ticks"].numpy()
         (rgb, coverage), (ego_rgb, ego_cov) = drive["variants"][False], drive["variants"][True]
@@ -695,7 +721,8 @@ def self_test():
         rgb = g.integers(0, 255, (n, 64, 64, 3), dtype=np.uint8)
         return raw, rgb, coverage, None, {"control_sha256": f"fake-{scene}", "geometry_mode": "fixed_rig_camera_only"}
 
-    def fake_model(device, dtype):
+    def fake_model(device, dtype, path=None, size=(512, 288), step=None):
+        assert Path(path) == CHECKPOINTS["warm3e5-03000"]["path"] and tuple(size) == (512, 288) and step is None
         model = L.tiny_vace()
         model.requires_grad_(False)
         model.add_adapter(LoraConfig(r=4, lora_alpha=4, target_modules=TARGET_MODULES))
@@ -742,9 +769,16 @@ def self_test():
             except ValueError:
                 pass
             NOISE0 = tmp / "noise0.pt"
-            a = argparse.Namespace(root=tmp / "live", detector=None)
+            a = argparse.Namespace(root=tmp / "live", detector=None, scenes=SCENES, arms=DEFAULT_ARMS)
+            try:
+                render(argparse.Namespace(root=tmp / "mixed", detector=None, scenes=SCENES,
+                                          arms=("c_cv3_zeros_s13_egoctl", "carft500_egoctl")))
+                raise AssertionError("arms of two checkpoints in one render call must be refused")
+            except SystemExit as error:
+                assert "one checkpoint" in str(error)
             render(a)
-            paths = {(n, s): tmp / "live" / "arms" / n / f"{s}.pt" for n in ARMS for s in SCENES}
+            paths = {(n, s): tmp / "live" / "arms" / n / f"{s}.pt" for n in DEFAULT_ARMS for s in SCENES}
+            assert not (tmp / "live" / "arms" / "carft500_egoctl").exists()
             assert all(p.exists() for p in paths.values())
             out = {k: torch.load(p, weights_only=True) for k, p in paths.items()}
             first = out["c_cv3_zeros_s13_egoctl", SCENES[0]]
@@ -789,7 +823,7 @@ def self_test():
                 a.detector = (fake_detect_ego, "fake detector (our car only)")
                 report(a)
                 summary = json.loads((tmp / "live" / "compare" / "summary.json").read_text())
-                for name in ARMS:
+                for name in DEFAULT_ARMS:
                     d = summary["arms"][name]["drives"][SCENES[0]]
                     assert d["frames_flagged_outside_sprite"] == 0, name
                     # in the fed hole: our car's box is a hole for the no-ego arms only
@@ -803,7 +837,7 @@ def self_test():
             payload["identity"]["sprite"] = {"file": "x", "sha256": "other"}
             torch.save(payload, paths["c_cv3_zeros_s13_egoctl", SCENES[1]])
             try:
-                render(argparse.Namespace(root=tmp / "live", detector=None))
+                render(argparse.Namespace(root=tmp / "live", detector=None, scenes=SCENES, arms=DEFAULT_ARMS))
                 raise AssertionError("a changed identity must be refused")
             except ValueError as error:
                 assert "sprite" in str(error)
@@ -815,13 +849,90 @@ def self_test():
              realook_composite.verify_stamp) = saved_m
     print("SELFTEST fake end-to-end: 4 arms x 2 drives rendered, reused, reported (MP4s, stills, counts), "
           "identity change refused", flush=True)
+    checkpoint_cases_test()
     print("SELFTEST_OK", flush=True)
+
+
+def checkpoint_cases_test():
+    """live_step1.load_vace_with_lora on tiny models: the 512 and 832 cases load; identity, step, key and shape
+    mismatches are refused."""
+    from peft import LoraConfig
+    import train_vace_sim
+    from train_vace_sim import BASE_REVISION, TARGET_MODULES
+    from vace_aligned import FORMAT
+
+    saved = train_vace_sim.load_transformer
+    train_vace_sim.load_transformer = lambda *args, **kwargs: L.tiny_vace()
+    try:
+        reference = L.tiny_vace()
+        reference.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=TARGET_MODULES))
+        lora = {n: torch.randn(p.shape, generator=torch.Generator().manual_seed(i))
+                for i, (n, p) in enumerate(reference.named_parameters()) if p.requires_grad}
+        base = {"revision": L.REV, "base": BASE_REVISION, "frames": L.FRAMES, "conditioning": FORMAT}
+        with TemporaryDirectory() as temporary:
+            tmp = Path(temporary)
+
+            def save(name, identity, step=500, weights=None):
+                torch.save({"step": step, "identity": identity, "lora": weights or lora}, tmp / name)
+                return tmp / name
+
+            ok512 = save("512.pt", base | {"size": (512, 288)}, step=3000)
+            ok832 = save("832.pt", base | {"size": (832, 480), "init_size": (512, 288), "init_sha256": "x"})
+            model, sha = L.load_vace_with_lora("cpu", torch.float32, path=ok512)
+            name = next(iter(lora))
+            assert torch.equal(dict(model.named_parameters())[name].detach(), lora[name])
+            assert sha == L.sha256_file(ok512)
+            model, _ = L.load_vace_with_lora("cpu", torch.float32, path=ok832, size=(832, 480), step=500)
+            assert torch.equal(dict(model.named_parameters())[name].detach(), lora[name])
+            wrong = {
+                "832 file as 512": (ok832, (512, 288), None),
+                "512 file as 832": (ok512, (832, 480), None),
+                "832 at the wrong step": (ok832, (832, 480), 250),
+                "832 without init_size": (save("a.pt", base | {"size": (832, 480)}), (832, 480), None),
+                "832 from a 640 init": (save("b.pt", base | {"size": (832, 480), "init_size": (640, 352)}),
+                                        (832, 480), None),
+                "other revision": (save("c.pt", base | {"size": (832, 480), "init_size": (512, 288), "revision": "r"}),
+                                   (832, 480), None),
+                "other conditioning": (save("d.pt", base | {"size": (512, 288), "conditioning": "sixview"}),
+                                       (512, 288), None),
+                "missing key": (save("e.pt", base | {"size": (512, 288)},
+                                     weights={k: v for k, v in lora.items() if k != name}), (512, 288), None),
+                "wrong shape": (save("f.pt", base | {"size": (512, 288)},
+                                     weights=lora | {name: torch.zeros(1, *lora[name].shape)}), (512, 288), None),
+                "unknown size": (ok512, (640, 352), None),
+            }
+            for label, (path, size, step) in wrong.items():
+                try:
+                    L.load_vace_with_lora("cpu", torch.float32, path=path, size=size, step=step)
+                except ValueError:
+                    continue
+                raise AssertionError(f"{label}: must be refused")
+    finally:
+        train_vace_sim.load_transformer = saved
+    print("SELFTEST checkpoint cases: 512 and 832 load; identity / step / key / shape mismatches refused", flush=True)
+
+
+def scene_list(text):
+    scenes = tuple(s for s in text.split(",") if s)
+    if not scenes or any(not s.startswith("scene-") for s in scenes):
+        raise argparse.ArgumentTypeError(f"expected scene-XXXX[,scene-YYYY...], got {text!r}")
+    return scenes
+
+
+def arm_list(text):
+    arms = tuple(s for s in text.split(",") if s)
+    unknown = [s for s in arms if s not in ARMS]
+    if not arms or unknown:
+        raise argparse.ArgumentTypeError(f"unknown arms {unknown}; known: {list(ARMS)}")
+    return arms
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("stage", choices=("render", "report", "self-test"))
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--scenes", type=scene_list, default=SCENES, help="comma-separated drives")
+    parser.add_argument("--arms", type=arm_list, default=DEFAULT_ARMS, help="comma-separated arms")
     a = parser.parse_args()
     a.detector = None
     signal.signal(signal.SIGUSR1, L.request_stop)

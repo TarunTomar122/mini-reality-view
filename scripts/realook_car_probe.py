@@ -81,6 +81,7 @@ SPRITE = Path("runs/realook/composite/sprite.npz")
 # Honest label stamped on every sheet, video and metadata file of this diagnostic (Astra review, 3 Dec).
 LABEL = "causal camera detections, legacy pose-compensated FF-GS, nuScenes detector-training scenes"
 BEV_EXTRACTOR = Path("scripts/bev_extract.py")
+REQUIRED_REFERENCE_SCENES = ("scene-0234",)  # a matched joined-window u3000 baseline exists on mlp for these
 BEV_CHECKPOINT = Path("bev/ckpts/bevformer_r101_dcn_24ep.pth")
 BEV_CONFIG = Path("bev/BEVFormer/projects/configs/bevformer/bevformer_base.py")
 ARMS = {  # name: (LoRA, car hint)    hint None = the current keep-everywhere conditioning (vace_aligned.encode_context)
@@ -524,7 +525,8 @@ def boxes_paths(a, scene):
 
 def boxes_provenance(a, scene):
     rows = json.loads((a.root / "stage1_manifest.json").read_text())[scene]
-    return {"scene": scene, "manifest_rows_sha256": digest(rows), "extractor_sha256": sha256_file(a.bev_extractor),
+    return {"scene": scene, "manifest_rows_sha256": digest(rows), "extractor": str(a.bev_extractor.resolve()),
+            "extractor_sha256": sha256_file(a.bev_extractor),
             "checkpoint_sha256": sha256_file(a.bev_checkpoint), "config_sha256": sha256_file(a.bev_config),
             "args": bev_args(a), "label": LABEL}
 
@@ -1018,7 +1020,16 @@ def preflight_references(a, shas):
     """Fail before any GPU work when a supplied reference is not like-for-like (unless explicitly allowed)."""
     import torch
 
+    if "baseline" in a.arms:
+        for scene in set(a.scenes) & set(REQUIRED_REFERENCE_SCENES):
+            if not [ref for ref in a.reference if scene in ref.name and ref.is_file() and ref.stat().st_size]:
+                if not a.allow_unmatched_reference:
+                    raise SystemExit(f"{scene}: the matched joined-window baseline reference is required and missing "
+                                     f"(got {[str(r) for r in a.reference]}); --allow-unmatched-reference to proceed")
+                print(f"REFERENCE_MISSING {scene}: allowed by --allow-unmatched-reference", flush=True)
     for ref in a.reference:
+        if not ref.is_file():
+            continue  # reported above for required drives; parity records it per drive
         old = torch.load(ref, map_location="cpu", weights_only=True)
         bad = reference_config({k: v for k, v in old.items() if k != "rgb"}, shas, a)
         if bad and not a.allow_unmatched_reference:
@@ -1030,8 +1041,12 @@ def baseline_parity(a, scene, frames, ticks, compare, shas):
     """Mean |baseline - reference| over shared compared ticks (reference crop rows only), enforced <= --baseline-tol."""
     import torch
 
-    refs = [ref for ref in a.reference if scene in ref.name]
+    refs = [ref for ref in a.reference if scene in ref.name and ref.is_file() and ref.stat().st_size]
     if not refs:
+        if scene in REQUIRED_REFERENCE_SCENES:
+            if not a.allow_unmatched_reference:
+                raise SystemExit(f"{scene}: matched baseline reference required but missing")
+            return {"status": "required reference missing, parity not enforced (--allow-unmatched-reference)"}
         return {"status": "no reference"}
     old = torch.load(refs[0], map_location="cpu", weights_only=True)
     bad = reference_config({k: v for k, v in old.items() if k != "rgb"}, shas, a)
@@ -1251,6 +1266,7 @@ def stage_report(a):
     from realook_composite import paste
 
     shas = run_shas(a)
+    preflight_references(a, shas)
     sprite = dict(np.load(a.sprite))
     report = a.root / "report"
     report.mkdir(parents=True, exist_ok=True)
@@ -1530,7 +1546,25 @@ def self_test():
     frames[2] = 0
     identity = {"arm": "baseline", "control_sha256": "c", "hints_sha256": "h"}
     shas = {"checkpoint": "k", "noise": "n"}
-    settings = SimpleNamespace(sample_steps=24, revision=REV, baseline_tol=1.0, allow_unmatched_reference=False)
+    settings = SimpleNamespace(sample_steps=24, revision=REV, baseline_tol=1.0, allow_unmatched_reference=False,
+                               arms=["baseline"], scenes=["scene-0234", "scene-0043"], reference=[])
+    for check in (lambda: preflight_references(settings, shas),
+                  lambda: baseline_parity(settings, "scene-0234", None, [], None, shas)):
+        try:
+            check()
+            raise AssertionError("a missing scene-0234 reference must be refused")
+        except SystemExit:
+            pass
+    settings.reference = [Path("/nonexistent/scene-0234_s0.pt")]
+    try:
+        preflight_references(settings, shas)
+        raise AssertionError("a nonexistent scene-0234 reference must be refused")
+    except SystemExit:
+        pass
+    settings.allow_unmatched_reference = True
+    preflight_references(settings, shas)
+    assert baseline_parity(settings, "scene-0234", None, [], None, shas)["status"].startswith("required reference missing")
+    settings.allow_unmatched_reference = False
     with TemporaryDirectory() as scratch:
         path = Path(scratch) / "scene-0234_s0.pt"
         save = lambda rgb, ident: torch.save({"rgb": torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous(),

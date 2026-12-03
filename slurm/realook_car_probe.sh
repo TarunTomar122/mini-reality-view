@@ -53,13 +53,17 @@ read -r -a extra <<< "${MRV_PROBE_ARGS:-}"
 arms=()
 if [[ -n "${MRV_PROBE_ARMS:-}" ]]; then read -r -a arms <<< "--arms ${MRV_PROBE_ARMS}"; fi
 scenes=(scene-0234 scene-0043)
-probe() { .venv/bin/python -u "$code/realook_car_probe.py" "$@" --root "$root" "${extra[@]}"; }
+# One resolved extractor path: the file prep executes is the file boxes-bind / boxes-check / tracks hash.
+extractor="$(realpath -m "${MRV_BEV_EXTRACTOR:-scripts/bev_extract.py}")"
+probe() { .venv/bin/python -u "$code/realook_car_probe.py" "$@" --root "$root" --bev-extractor "$extractor" "${extra[@]}"; }
 
-references() {  # matched joined-window u3000 baselines already rendered on mlp (currently 0234 only)
+references() {  # matched joined-window u3000 baselines already rendered on mlp (0234 is mandatory)
   reference=()
   for s in "${scenes[@]}"; do
     f="runs/realook/eval-warm3e5-03000-blend-scene-${s#scene-}/rgb/${s}_s0.pt"
-    if [[ -s "$f" ]]; then reference+=("$f"); fi
+    # 0234 is always passed, present or not: the probe refuses a missing or unmatched one unless
+    # --allow-unmatched-reference is given in MRV_PROBE_ARGS. Other drives have no joined-window reference yet.
+    if [[ "$s" == scene-0234 || -s "$f" ]]; then reference+=("$f"); fi
   done
 }
 
@@ -91,6 +95,9 @@ case "${1:-}" in
       echo "16-job cap: $used jobs of $USER queued/running (arrays expanded), this chain needs $need" >&2; exit 3
     fi
     ledger="$root/submitted_jobs.tsv"
+    if ! { mkdir -p "$root" && : >> "$ledger" && [[ -w "$ledger" ]]; }; then
+      echo "cannot write the job ledger $ledger: not submitting" >&2; exit 4
+    fi
     chain="carprobe-$(date -u +%Y%m%dT%H%M%SZ)"
     submit_job() {  # NAME SBATCH-FLAGS...: prints the id; records it the moment sbatch accepts; never retries
       local name=$1 id
@@ -100,7 +107,10 @@ case "${1:-}" in
         return 4
       fi
       id=${id%%;*}
-      printf '%s\t%s\t%s\t%s\n' "$chain" "$(date -u +%FT%TZ)" "$name" "$id" >> "$ledger"
+      if ! printf '%s\t%s\t%s\t%s\n' "$chain" "$(date -u +%FT%TZ)" "$name" "$id" >> "$ledger"; then
+        echo "ACCEPTED job $id ($name, chain $chain) but failed to write the ledger $ledger: stopping before dependants" >&2
+        return 4
+      fi
       echo "$id"
     }
     prep=$(submit_job mrv-realook-carprobe-prep --gres=gpu:nvidia_geforce_rtx_2080_ti:1 \
@@ -149,7 +159,7 @@ case "${1:-}" in
         set -u
         export PYTHONPATH="$PWD"
         cd bev/BEVFormer
-        python ../../scripts/bev_extract.py "${bevargs[@]}" --scenes_file "$root/bev_scenes.txt" --workers 2 \
+        python "$extractor" "${bevargs[@]}" --scenes_file "$root/bev_scenes.txt" --workers 2 \
           --out "$root/boxes" --boxes_out "$root/boxes"
       )
       probe boxes-bind --scenes "${unverified[@]}"
@@ -168,7 +178,7 @@ case "${1:-}" in
       --reference "${reference[@]}" "${extra[@]}" &
     pid=$!
     # Time limit: let the sampler stop, reap it, and fail the job; an interrupted chain is never a success.
-    trap 'kill -USR1 "$pid" 2>/dev/null; wait "$pid"; echo "render interrupted by USR1: failing the job" >&2; exit 75' USR1
+    trap 'kill -USR1 "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; echo "render interrupted by USR1: failing the job" >&2; exit 75' USR1
     wait "$pid"
     trap - USR1
     probe report "${arms[@]}" --reference "${reference[@]}"

@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 09:37",
+  "text": "Correction: looked at side by side as a video, the text-prompt versions are almost the same as no text. The prompt only removed the fake markings it caused itself; the sharpness gain is too small to see and costs 2-3x render time. Dropping it. Moving to bigger levers: higher resolution (832x480) and sharper splat colours.",
+  "video": "videos/realook_text3_side.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 09:00",
   "text": "Sharpness test 3 works: we now use the text prompt only where the cameras actually saw the street, and fill the black holes the old way. The invented lane line and bike symbol are gone on all four test drives, while buildings and crosswalks keep the extra sharpness (columns: splat input, no text, prompt everywhere, prompt only where seen). Flicker is barely above the no-text version. Next: combine this with the seam-free joined clips, which had come out softer.",
   "img": "figs/realook_text3_compare.jpg",

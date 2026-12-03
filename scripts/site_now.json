@@ -1,6 +1,6 @@
 {
  "title": "Currently working on",
- "text": "Real-look chase view (real cameras -> 3D splatting -> video model trained on real photos -> our car pasted on). Now: (1) steady video: clip seams fixed, adding the prompt to the softer joined clips; (2) sharper frames: prompt applied only where cameras saw the street, sharper with no invented markings; (3) live at 10 fps: few-step, frame-by-frame plan ready.",
+ "text": "Real-look chase view. Now: (1) steady video: clip seams fixed, frames softer; (2) sharper frames: text prompt gave too small a gain, dropped; moving to higher resolution (832x480) and sharper splat colours; (3) live at 10 fps: few-step, frame-by-frame plan ready.",
  "tags": [
   "video",
   "splat"

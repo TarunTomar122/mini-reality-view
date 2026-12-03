@@ -1,5 +1,13 @@
 [
  {
+  "when": "3 Dec, 20:20",
+  "text": "More training data: we only use about a third of nuScenes today (3 clips per drive, front camera only). Using every stretch of every drive plus the back camera gives about 5,300 clips instead of 951, with five times more night and rain. Building that now, drawn natively at 832. Later: a second dataset (Argoverse 2) for thousands more.",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 19:57",
   "text": "Best result so far: the fast CausVid model at 832x480, with our own red car placed into its input. The made-up car in our lane is gone on every frame, parked cars and trucks look photographic, our car sits on the road with a real shadow, and joining the clips removed the 8-frame jumps. No new training needed, and only 3 drawing steps (compare the last column: today's model).",
   "img": "figs/live3_egoctl_scene-0234.jpg",

@@ -1,5 +1,15 @@
 [
  {
+  "when": "3 Dec, 06:19",
+  "text": "Fixing the jumpiness. The video was made in 17-frame clips that switched every 8 frames, and every switch caused a visible jump (frame change doubled exactly there). Now neighbouring clips are rendered together and decoded as one: the jump at the switch points is gone (21 -> 12 on the brick street). Catch: some frames got softer, probably from the fresh noise each clip now starts from; trying other noise draws next. Also planned with Astra and Neon: making it live (few-step, frame-by-frame).",
+  "img": "figs/realook_blend_stills.png",
+  "video": "videos/realook_blend_0396.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 04:59",
   "text": "Big overnight find: the small H200 GPU slices we used to render the test videos were quietly making them worse. The same model rendered on an RTX A6000 is far sharper and more faithful (picture: same checkpoint, two GPUs, plus the final model). The final real-look model (3,000 steps on real photos, our car pasted on) vs 1 Dec: no lace, no smears, real-looking streets on all five drives. Videos in the README.",
   "img": "figs/realook_morning_all.jpg",

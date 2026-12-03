@@ -1,5 +1,12 @@
 [
  {
+  "when": "3 Dec, 12:18",
+  "text": "Timed every step of making the 3D picture from the six cameras: 0.63 s per frame today, and live needs 0.04 s. Surprise: 62% of that is just reading and shrinking the camera JPEG files, which disappears in a live car where frames arrive in memory. The network itself takes about 0.2 s, mostly the part that predicts the 3D splats; that is the real work to speed up.",
+  "tags": [
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 11:55",
   "text": "Started the first live-speed test: today's 24 drawing steps vs 4 steps vs a ready-made fast video model with our trained part, plus timing of every stage. The car-clarity test caught a problem before rendering: a real car driving right behind us was marked to be redrawn, covering the bottom of the picture. Fixing that first.",
   "tags": [

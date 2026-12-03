@@ -30,7 +30,8 @@ training; inference is still camera-only, but its boxes are likely better here t
 
 Stages (slurm/realook_car_probe.sh chains them; outputs under --root, default runs/realook/car_probe):
   manifest  causal 10 Hz rig manifest on the exact realook tick / t_us timeline (.venv, nuScenes devkit)
-  (bev)     BEVFormer boxes, done by the launcher with envs/bev + scripts/bev_extract.py
+  (bev)     BEVFormer boxes, done by the launcher with envs/bev + scripts/bev_extract.py (args: stage bev-args);
+            boxes-bind binds them to manifest / extractor / checkpoint / config / flags, boxes-check reports
   tracks    causal smoothing + latency compensation -> tracks/<scene>.json             (.venv)
   mesh      Panda3D meshes in the FF-GS chase frame -> mesh/<scene>.npz                 (envs/sim, 2080 Ti)
   hints     car masks, splat + tinted-mesh hints, box_check_<scene>.png, box_and_mesh_alignment.jpg  (.venv)
@@ -77,6 +78,11 @@ U3000 = Path("runs/realook/fit-warm3e5/checkpoint-03000.pt")
 NOISE = Path("runs/realook/noise_seed0_a6000.pt")
 FFGS = Path("runs/realook/ffgs-clean")
 SPRITE = Path("runs/realook/composite/sprite.npz")
+# Honest label stamped on every sheet, video and metadata file of this diagnostic (Astra review, 3 Dec).
+LABEL = "causal camera detections, legacy pose-compensated FF-GS, nuScenes detector-training scenes"
+BEV_EXTRACTOR = Path("scripts/bev_extract.py")
+BEV_CHECKPOINT = Path("bev/ckpts/bevformer_r101_dcn_24ep.pth")
+BEV_CONFIG = Path("bev/BEVFormer/projects/configs/bevformer/bevformer_base.py")
 ARMS = {  # name: (LoRA, car hint)    hint None = the current keep-everywhere conditioning (vace_aligned.encode_context)
     "baseline": ("u3000", None),
     "b1_u3000_splat": ("u3000", "splat"),
@@ -289,13 +295,18 @@ def luma(rgb):
     return rgb[..., :3].astype(np.float32) @ np.array([.299, .587, .114], np.float32)
 
 
-def sample_colour(rgb, coverage, region, min_px):
-    """Median colour of covered, non-hole (not exactly black) splat pixels in a car's visible silhouette."""
+def sample_colour(rgb, coverage, region, min_px, min_fraction=.3):
+    """Median colour of covered, non-hole (not exactly black) splat pixels in a car's eroded visible interior, or None
+    when support is weak (under min_px pixels, or under min_fraction of the interior seen by the splat): the caller
+    then keeps the track's last reliable colour instead of mixing in road or shadow."""
     from scipy.ndimage import binary_erosion
 
     core = binary_erosion(region, structure=disk(1)) if region.sum() > 4 * min_px else region
-    pixels = rgb[core & coverage & rgb.any(-1)]
-    return np.median(pixels, 0) if len(pixels) >= min_px else None
+    usable = core & coverage & rgb.any(-1)
+    support = int(usable.sum())
+    if support < min_px or support < min_fraction * int(core.sum()):
+        return None
+    return np.median(rgb[usable], 0)
 
 
 class ColourState:
@@ -351,11 +362,11 @@ def gentle_fill(rgb, valid, region, sigma=3.0, min_weight=.15):
     return out, valid | add
 
 
-# ---------------------------------------------------------------------------------------------------- io helpers
+# ---------------------------------------------------------------------------------------------------- io + provenance
 def atomic_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = path.with_name(f".{path.name}.partial")
-    staged.write_text(json.dumps(data, indent=1) + "\n")
+    staged.write_text(json.dumps(data, indent=1, default=str) + "\n")
     staged.replace(path)
 
 
@@ -367,11 +378,56 @@ def atomic_npz(path, **arrays):
 
 
 def sha256_file(path):
-    digest = hashlib.sha256()
+    digest_ = hashlib.sha256()
     with open(path, "rb") as payload:
         for block in iter(lambda: payload.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+            digest_.update(block)
+    return digest_.hexdigest()
+
+
+def digest(*parts):
+    """SHA-256 over arrays (dtype, shape and bytes), bytes, or JSON-able values, in order."""
+    h = hashlib.sha256()
+    for part in parts:
+        if isinstance(part, np.ndarray):
+            h.update(repr((part.dtype.str, part.shape)).encode())
+            h.update(np.ascontiguousarray(part).tobytes())
+        elif isinstance(part, bytes):
+            h.update(part)
+        else:
+            h.update(json.dumps(part, sort_keys=True, default=str).encode())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def module_file(name):
+    import importlib.util
+
+    spec = importlib.util.find_spec(name)  # locates without importing
+    if spec is None or not spec.origin:
+        raise ImportError(f"cannot locate module {name}")
+    return Path(spec.origin)
+
+
+def code_digest(functions, modules=(), extra=None):
+    import inspect
+
+    return digest([inspect.getsource(f) for f in functions],
+                  [(name, sha256_file(module_file(name))) for name in modules], extra)
+
+
+def renderer_digest():
+    """Everything that decides a mesh pixel: our Panda placement / lens / matte code, path3 assets and the camera."""
+    return code_digest([stage_mesh, place_mesh, resolve_coverage, panda_pixels, mesh_lens_error], ["path3_mesh_control"],
+                       dict(wh=(W, H), position=CHASE_POSITION, hpr=CHASE_HPR, chassis_z=MESH_CHASSIS_Z,
+                            hfov=CH_HFOV_DEG, max_range=MAX_RANGE_M))
+
+
+def render_digest():
+    """Everything that decides an arm's pixels besides its inputs: the encoders, sampler and window plan."""
+    return code_digest([three_zone_video_mask, pack_context, encode_3zone_context, stage_render, render_arm,
+                        arm_inputs, window_plan, pad_frames], ["vace_aligned", "train_vace_sim"],
+                       dict(frames=FRAMES, wh=(W, H)))
 
 
 def check_env():
@@ -391,10 +447,26 @@ def ffgs_inputs(ffgs, scene):
     return raw, ticks, (raw["ok"] & ~raw["hard"]).numpy(), rgb, coverage
 
 
+def control_digest(ffgs, scene, ticks, selected, rgb, coverage):
+    """The effective FF-GS control of one drive: ticks, accepted ticks, RGB, keep mask and both source files
+    (the uncropped render with its opacity, and the reference render whose ok/hard flags select ticks)."""
+    from vace_aligned import RAW
+
+    return digest(np.asarray(ticks), selected, rgb, coverage, sha256_file(ffgs / "rgb" / f"{scene}_s0.pt"),
+                  sha256_file(RAW / "rgb" / f"{scene}_s0.pt"))
+
+
 def font(size):
     from stage1_preview import font as load
 
     return load(size)
+
+
+def with_header(image, text, size=14):
+    out = Image.new("RGB", (image.width, image.height + 22), (8, 10, 14))
+    out.paste(image, (0, 22))
+    ImageDraw.Draw(out).text((8, 3), text, fill=(255, 255, 255), font=font(size))
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------- stage: manifest
@@ -435,12 +507,78 @@ def stage_manifest(a):
     atomic_json(a.root / "manifest_report.json", report)
 
 
+# ---------------------------------------------------------------------------------------------------- stage: boxes
+BEV_FLAGS = ("--split", "train", "--fixed_calib", "--zero_canbus", "--no_prev", "--no_feats", "--boxes_per_scene")
+
+
+def bev_args(a):
+    """scripts/bev_extract.py arguments besides --scenes_file / --out / --boxes_out / --workers. The launcher runs
+    exactly these (stage bev-args), and every box file's provenance binds them."""
+    return [*BEV_FLAGS, "--config", str(a.bev_config.resolve()), "--ckpt", str(a.bev_checkpoint.resolve()),
+            "--sweep_manifest", str((a.root / "stage1_manifest.json").resolve())]
+
+
+def boxes_paths(a, scene):
+    return a.boxes / f"{scene}-boxes.json", a.boxes / f"{scene}-boxes.provenance.json"
+
+
+def boxes_provenance(a, scene):
+    rows = json.loads((a.root / "stage1_manifest.json").read_text())[scene]
+    return {"scene": scene, "manifest_rows_sha256": digest(rows), "extractor_sha256": sha256_file(a.bev_extractor),
+            "checkpoint_sha256": sha256_file(a.bev_checkpoint), "config_sha256": sha256_file(a.bev_config),
+            "args": bev_args(a), "label": LABEL}
+
+
+def check_boxes(a, scene):
+    """None when the cached boxes are bound to the current manifest, extractor, checkpoint, config and flags."""
+    path, bound = boxes_paths(a, scene)
+    if not path.is_file():
+        return "missing"
+    if not bound.is_file():
+        return "no provenance"
+    expected = dict(boxes_provenance(a, scene), boxes_sha256=sha256_file(path))
+    found = json.loads(bound.read_text())
+    differ = sorted(k for k in expected.keys() | found.keys() if expected.get(k) != found.get(k))
+    return f"provenance differs in {differ}" if differ else None
+
+
+def stage_bev_args(a):
+    print(" ".join(bev_args(a)))
+
+
+def stage_boxes_check(a):
+    """Status lines only (exit 0): the launcher moves unverified files aside and re-extracts; tracks enforce."""
+    for scene in a.scenes:
+        reason = check_boxes(a, scene)
+        print(f"BOXES_VERIFIED {scene}" if reason is None else f"BOXES_UNVERIFIED {scene} {reason}", flush=True)
+
+
+def stage_boxes_bind(a):
+    """Bind freshly extracted boxes to their inputs, after checking they cover every causal manifest tick."""
+    manifest = json.loads((a.root / "stage1_manifest.json").read_text())
+    for scene in a.scenes:
+        path, bound = boxes_paths(a, scene)
+        if bound.exists():
+            raise SystemExit(f"{bound} exists: provenance is written once, right after extraction")
+        boxes = json.loads(path.read_text())
+        off = [r["tick"] for r in manifest[scene]
+               if boxes.get(f"{scene}/t{r['tick']:04d}", {}).get("t_us") != r["t_us"]]
+        if off:
+            raise SystemExit(f"{scene}: boxes miss or mistime {len(off)} manifest ticks, e.g. {off[:5]}")
+        atomic_json(bound, dict(boxes_provenance(a, scene), boxes_sha256=sha256_file(path)))
+        print(f"BOXES_BOUND {scene} ticks={len(manifest[scene])}", flush=True)
+
+
 # ---------------------------------------------------------------------------------------------------- stage: tracks
 def stage_tracks(a):
     labels = set(VEHICLE_LABELS) | (set(PEDESTRIAN_LABELS) if a.with_pedestrians else set())
     manifest = json.loads((a.root / "stage1_manifest.json").read_text())
     for scene in a.scenes:
-        boxes = json.loads((a.boxes / f"{scene}-boxes.json").read_text())
+        reason = check_boxes(a, scene)
+        if reason is not None:
+            raise SystemExit(f"{scene}: BEVFormer boxes not verified ({reason}); rerun the prep stage")
+        path, bound = boxes_paths(a, scene)
+        boxes = json.loads(path.read_text())
         stream = []
         for row in manifest[scene]:
             frame = boxes[f"{scene}/t{row['tick']:04d}"]
@@ -452,8 +590,7 @@ def stage_tracks(a):
         atomic_json(a.root / "tracks" / f"{scene}.json", {
             "scene": scene, "labels": sorted(labels), "score": a.score, "latency_comp": not a.no_latency_comp,
             "source": "BEVFormer fixed_calib zero_canbus no_prev on causal six-camera rigs (camera-only)",
-            "boxes_sha256": sha256_file(a.boxes / f"{scene}-boxes.json"),
-            "ticks": {str(t): p for t, p in poses.items()}})
+            "boxes_provenance_sha256": sha256_file(bound), "ticks": {str(t): p for t, p in poses.items()}})
         print(f"TRACKS {scene} ticks={len(poses)} boxes/tick median={np.median(counts):.0f} max={max(counts)}", flush=True)
 
 
@@ -486,9 +623,45 @@ def panda_pixels(camera, frame, points):
     return np.array(uv)
 
 
+def mesh_lens_error(expected, depth, got):
+    """Max |Panda - FF-GS| pixel error over the probe points the FF-GS camera sees in frame. Every such point must
+    project in Panda too: a NaN there is a failure, never skipped."""
+    inside = (depth > .5) & (expected[:, 0] >= 1) & (expected[:, 0] < W - 1) & (expected[:, 1] >= 1) & (expected[:, 1] < H - 1)
+    if inside.sum() < 4:
+        raise SystemExit("lens check needs at least four in-frame probe points")
+    lost = inside & ~np.isfinite(got).all(1)
+    if lost.any():
+        raise SystemExit(f"Panda lens rejected {int(lost.sum())} probe points the FF-GS camera sees in frame")
+    return float(np.abs(got[inside] - expected[inside]).max())
+
+
+def mesh_identity(a, scene, renderer=None):
+    return {"tracks_sha256": sha256_file(a.root / "tracks" / f"{scene}.json"), "ground": a.ground,
+            "renderer_sha256": renderer or renderer_digest(), "chassis_z": MESH_CHASSIS_Z, "supersample": 2}
+
+
+def read_identity(npz):
+    return json.loads(str(npz["identity"])) if "identity" in npz else None
+
+
+def place_mesh(node, pose, bounds, ground):
+    """Scale a mesh to its box (w, l, h) and put its bounds centre on the box footprint centre, bottom on the ground."""
+    low, high = bounds
+    size = np.maximum(high - low, 1e-3)
+    s = np.clip(np.array([pose["w"], pose["l"], pose["h"]]) / size, .5, 2.5)
+    centre = np.array([(low[0] + high[0]) / 2 * s[0], (low[1] + high[1]) / 2 * s[1], low[2] * s[2]])
+    c, sn = math.cos(pose["yaw"]), math.sin(pose["yaw"])
+    rotated = np.array([c * centre[0] - sn * centre[1], sn * centre[0] + c * centre[1], centre[2]])
+    z0 = pose["zb"] if ground == "detected" else 0.0
+    node.setScale(*s)
+    node.setH(math.degrees(pose["yaw"]))
+    node.setPos(-pose["y"] - rotated[0], pose["x"] - rotated[1], z0 - rotated[2])
+
+
 def stage_mesh(a):
     """MetaDrive meshes (path3_mesh_control.load_models) at the tracked boxes, rendered by a chase camera whose chassis
-    sits at z = 0 (FF-GS frame), 2x supersampled, with path3's foreground matte."""
+    sits at z = 0 (FF-GS frame), 2x supersampled, with path3's foreground matte. A cached mesh file is reused only when
+    its identity (tracks digest, ground mode, renderer digest) matches; otherwise it is rebuilt."""
     from metadrive.component.sensors.rgb_camera import RGBCamera
     from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
     from metadrive.envs.scenario_env import ScenarioEnv
@@ -499,6 +672,20 @@ def stage_mesh(a):
         if not hasattr(p3, name):
             raise SystemExit(f"path3_mesh_control.{name} missing: put the repo's current path3_mesh_control.py first "
                              "on PYTHONPATH (slurm/realook_car_probe.sh uses scripts_carprobe/)")
+    renderer = renderer_digest()
+    todo = []
+    for scene in a.scenes:
+        identity = mesh_identity(a, scene, renderer)
+        out_path = a.root / "mesh" / f"{scene}.npz"
+        if out_path.exists() and not a.force:
+            with np.load(out_path) as old:
+                if read_identity(old) == identity:
+                    print(f"MESH_SKIP {scene} verified", flush=True)
+                    continue
+            print(f"MESH_REBUILD {scene}: cached mesh is not bound to the current tracks / ground / renderer", flush=True)
+        todo.append((scene, identity, out_path))
+    if not todo:
+        return
     loadPrcFileData("", "load-display p3headlessgl")
     scale = 2
     env = ScenarioEnv(dict(use_render=False, image_observation=True, norm_pixel=False,
@@ -539,18 +726,13 @@ def stage_mesh(a):
         camera.cam.setHpr(*CHASE_HPR)
         probe = np.array([(x, y, z) for x in (4., 10., 25.) for y in (-4., 0., 4.) for z in (0., 1.5)])
         expected, depth = chase_project_np(probe)
-        got = panda_pixels(camera, engine.origin, probe)  # meshes are placed under engine.origin
-        lens_error = float(np.nanmax(np.abs(got - expected)[depth > .5]))
+        lens_error = mesh_lens_error(expected, depth, panda_pixels(camera, engine.origin, probe))  # meshes hang there
         print(f"MESH_LENS_CHECK max_error_px={lens_error:.4f} chassis_z={MESH_CHASSIS_Z}", flush=True)
         if not lens_error < a.max_lens_error:
             raise SystemExit(f"Panda chase camera is {lens_error:.2f} px off the FF-GS chase projection")
         instances = {asset: [] for asset in models}  # shared by both drives: every tick hides all of them first
-        for scene in a.scenes:
-            out_path = a.root / "mesh" / f"{scene}.npz"
+        for scene, identity, out_path in todo:
             tracks = json.loads((a.root / "tracks" / f"{scene}.json").read_text())["ticks"]
-            if out_path.exists() and not a.force:
-                print(f"MESH_SKIP {scene} exists", flush=True)
-                continue
             ticks = sorted(map(int, tracks))
             fg = np.zeros((len(ticks), H, W, 3), np.uint8)
             cov = np.zeros((len(ticks), H, W), np.uint8)
@@ -569,18 +751,8 @@ def stage_mesh(a):
                     if index == len(pool):
                         pool.append(models[asset].copyTo(engine.origin))
                         pool[-1].setTag(tag, p3.FOREGROUND)
-                    node = pool[index]
-                    low, high = bounds[asset]
-                    size = np.maximum(high - low, 1e-3)
-                    s = np.clip(np.array([pose["w"], pose["l"], pose["h"]]) / size, .5, 2.5)
-                    centre = np.array([(low[0] + high[0]) / 2 * s[0], (low[1] + high[1]) / 2 * s[1], low[2] * s[2]])
-                    c, sn = math.cos(pose["yaw"]), math.sin(pose["yaw"])
-                    rotated = np.array([c * centre[0] - sn * centre[1], sn * centre[0] + c * centre[1], centre[2]])
-                    z0 = pose["zb"] if a.ground == "detected" else 0.0
-                    node.setScale(*s)
-                    node.setH(math.degrees(pose["yaw"]))
-                    node.setPos(-pose["y"] - rotated[0], pose["x"] - rotated[1], z0 - rotated[2])
-                    node.show()
+                    place_mesh(pool[index], pose, bounds[asset], a.ground)
+                    pool[index].show()
                 if i == 0:
                     engine.graphicsEngine.renderFrame()  # as path3_mesh_control.render: settle buffers first
                 image = camera.perceive(to_float=False, new_parent_node=chassis, position=CHASE_POSITION,
@@ -591,14 +763,14 @@ def stage_mesh(a):
                 if tick % 25 == 0:
                     print(f"MESH {scene} t{tick:04d} meshes={sum(counts.values())}", flush=True)
             atomic_npz(out_path, ticks=np.array(ticks), fg=fg, cov=cov, lens_error_px=np.float32(lens_error),
-                       chassis_z=np.float32(MESH_CHASSIS_Z))
+                       identity=np.array(json.dumps(identity, sort_keys=True)))
             print(f"MESH_OK {scene} {out_path}", flush=True)
     finally:
         close_engine()
 
 
 # ---------------------------------------------------------------------------------------------------- stage: hints
-def scene_hints(a, scene, ticks, rgb, coverage, tracks, mesh):
+def scene_hints(a, ticks, rgb, coverage, tracks, mesh):
     """Per tick: box instances, dilated car mask, splat-hint validity and the tinted mesh hint (all [T,288,512])."""
     count = len(ticks)
     ids = np.full((count, H, W), -1, np.int16)
@@ -613,21 +785,24 @@ def scene_hints(a, scene, ticks, rgb, coverage, tracks, mesh):
         frame_ids, _ = instance_map(poses, a.ground)
         ids[i] = frame_ids
         car[i] = dilate(frame_ids >= 0, a.box_dilate_px)
+        near = nearest_ids(frame_ids)
+        j = mesh_index.get(tick)
+        visible = (mesh["cov"][j] >= 128) & car[i] if j is not None else None
         tick_colours = {}
         for k, pose in enumerate(poses):
-            region = frame_ids == k
+            # Colour support = FF-GS pixels inside the car's rendered, visible mesh (not the whole cuboid), so road and
+            # shadow around the body do not bleed into the tint; without a mesh render, the visible box faces.
+            region = visible & (near == k) if visible is not None else frame_ids == k
             if not region.any():
                 continue
             colour, fallback = state.update(pose["id"], sample_colour(rgb[i], coverage[i], region, a.min_colour_px))
             fallbacks += fallback
             tick_colours[k] = colour
         colours[str(tick)] = {str(poses[k]["id"]): [round(float(c), 1) for c in v] for k, v in tick_colours.items()}
-        if mesh is None or tick not in mesh_index:
+        if j is None:
             missing_mesh += bool(poses)
             continue
-        j = mesh_index[tick]
-        mesh_hint[i], mesh_valid[i] = tint_mesh(mesh["fg"][j], mesh["cov"][j], nearest_ids(frame_ids),
-                                                tick_colours, car[i])
+        mesh_hint[i], mesh_valid[i] = tint_mesh(mesh["fg"][j], mesh["cov"][j], near, tick_colours, car[i])
     splat_valid = car & coverage
     splat_hint = rgb
     if a.splat_fill == "blur":
@@ -706,39 +881,56 @@ def busiest(car, selected, count):
 
 def stage_hints(a):
     rows = []
+    report = a.root / "report"
+    report.mkdir(parents=True, exist_ok=True)
     for scene in a.scenes:
         raw, ticks, selected, rgb, coverage = ffgs_inputs(a.ffgs, scene)
-        tracks_doc = json.loads((a.root / "tracks" / f"{scene}.json").read_text())
-        tracks = tracks_doc["ticks"]
+        control = control_digest(a.ffgs, scene, ticks, selected, rgb, coverage)
+        tracks_path = a.root / "tracks" / f"{scene}.json"
+        tracks = json.loads(tracks_path.read_text())["ticks"]
         mesh_path = a.root / "mesh" / f"{scene}.npz"
-        mesh = dict(np.load(mesh_path)) if mesh_path.exists() else None
-        if mesh is None and not a.allow_missing_mesh:
+        mesh, identity = None, None
+        if mesh_path.exists():
+            mesh = dict(np.load(mesh_path))
+            identity = mesh_identity(a, scene)
+            if read_identity(mesh) != identity:
+                raise SystemExit(f"{mesh_path} is not bound to the current tracks / ground / renderer: rerun mesh")
+            if mesh["ticks"].tolist() != sorted(map(int, tracks)):
+                raise SystemExit(f"{mesh_path} does not cover every tracked tick")
+        elif not a.allow_missing_mesh:
             raise SystemExit(f"{mesh_path} missing (run the mesh stage, or --allow-missing-mesh for splat-only arms)")
-        hints = scene_hints(a, scene, ticks, rgb, coverage, tracks, mesh)
-        atomic_npz(a.root / "hints" / f"{scene}.npz", ticks=np.array(ticks), ids=hints["ids"], car=hints["car"],
-                   splat_valid=hints["splat_valid"], mesh_hint=hints["mesh_hint"], mesh_valid=hints["mesh_valid"],
+        hints = scene_hints(a, ticks, rgb, coverage, tracks, mesh)
+        # Compared ticks: accepted FF-GS ticks that also have a causal camera rig (and so boxes). The rest are zeroed
+        # in every arm, baseline included, so all arms are compared on exactly the same ticks.
+        tracked = np.array([str(t) in tracks for t in ticks])
+        compare = selected & tracked
+        excluded = [t for t, s, k in zip(ticks, selected, tracked) if s and not k]
+        if not compare.any():
+            raise SystemExit(f"{scene}: no accepted tick has camera detections")
+        atomic_npz(a.root / "hints" / f"{scene}.npz", ticks=np.array(ticks), compare=compare, ids=hints["ids"],
+                   car=hints["car"], splat_valid=hints["splat_valid"], mesh_hint=hints["mesh_hint"],
+                   mesh_valid=hints["mesh_valid"],
                    splat_hint=hints["splat_hint"] if a.splat_fill == "blur" else np.zeros(0, np.uint8))
         atomic_json(a.root / "hints" / f"{scene}.json", {
-            "stats": hints["stats"], "colours": hints["colours"], "box_dilate_px": a.box_dilate_px,
-            "ground": a.ground, "splat_fill": a.splat_fill, "tracks_sha256": sha256_file(a.root / "tracks" / f"{scene}.json"),
-            "mesh_lens_error_px": float(mesh["lens_error_px"]) if mesh is not None else None})
-        print(f"HINTS {scene} {hints['stats']}", flush=True)
-        picks = busiest(hints["car"], selected, 4)
+            "label": LABEL, "stats": hints["stats"], "colours": hints["colours"], "box_dilate_px": a.box_dilate_px,
+            "ground": a.ground, "splat_fill": a.splat_fill, "control_sha256": control,
+            "tracks_sha256": sha256_file(tracks_path), "mesh_identity": identity, "mesh_available": mesh is not None,
+            "mesh_lens_error_px": float(mesh["lens_error_px"]) if mesh is not None else None,
+            "compared_ticks": int(compare.sum()), "excluded_ticks": excluded})
+        print(f"HINTS {scene} {hints['stats']} compared={int(compare.sum())} excluded={excluded}", flush=True)
         tiles = []
-        for i in picks:
+        for i in busiest(hints["car"], compare, 4):
             boxes, mesh_tile, _ = overlay_tiles(rgb, coverage, hints, i, tracks.get(str(ticks[i]), []), a.ground)
             tiles += [label_tile(boxes, f"{scene} t{ticks[i]:04d} · FF-GS + camera-only BEVFormer boxes"),
                       label_tile(mesh_tile, "tinted 3D meshes (75%) + car_mask outline")]
-        report = a.root / "report"
-        report.mkdir(parents=True, exist_ok=True)
-        grid(tiles, 2).save(report / f"box_check_{scene}.png")
-        for i in busiest(hints["car"], selected, 3):
+        with_header(grid(tiles, 2), f"{scene} · box check · {LABEL}").save(report / f"box_check_{scene}.png")
+        for i in busiest(hints["car"], compare, 3):
             boxes, mesh_tile, zones = overlay_tiles(rgb, coverage, hints, i, tracks.get(str(ticks[i]), []), a.ground)
             rows += [label_tile(boxes, f"{scene} t{ticks[i]:04d} · projected 3D boxes"),
                      label_tile(mesh_tile, "tinted mesh hint over splat"),
                      label_tile(zones, "zones: keep / hole (blue) / car redraw (red)")]
-    grid(rows, 3).save(a.root / "report" / "box_and_mesh_alignment.jpg", quality=92)
-    print(f"ALIGNMENT_SHEET {a.root / 'report' / 'box_and_mesh_alignment.jpg'}", flush=True)
+    with_header(grid(rows, 3), f"box & mesh alignment · {LABEL}").save(report / "box_and_mesh_alignment.jpg", quality=92)
+    print(f"ALIGNMENT_SHEET {report / 'box_and_mesh_alignment.jpg'}", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------- stage: render
@@ -764,138 +956,228 @@ def arm_inputs(hint, rgb, hints):
     return hints["car"], hints["mesh_hint"], hints["mesh_valid"]
 
 
+def run_shas(a):
+    return {"checkpoint": sha256_file(a.checkpoint), "noise": sha256_file(a.noise_file), "render": render_digest(),
+            "base_text": sha256_file(a.base_text_embeds) if a.base_text_embeds else None}
+
+
+def scene_shas(a, scene, control):
+    """Per-drive inputs of every arm; refuses hints built from another FF-GS control."""
+    found = json.loads((a.root / "hints" / f"{scene}.json").read_text()).get("control_sha256")
+    if found != control:
+        raise SystemExit(f"{scene}: hints were built from another FF-GS control; rerun hints")
+    return {"hints": sha256_file(a.root / "hints" / f"{scene}.npz"), "control": control}
+
+
+def arm_identity(a, arm, shas):
+    lora, hint = ARMS[arm]
+    return {"arm": arm, "lora": lora, "hint": hint, "label": LABEL,
+            "checkpoint_sha256": shas["checkpoint"] if lora == "u3000" else None, "noise_sha256": shas["noise"],
+            "text_sha256": shas["base_text"] if lora == "base" else None, "blend_windows": True, "seed": a.seed,
+            "sample_steps": a.sample_steps, "revision": a.revision, "control_sha256": shas["control"],
+            "hints_sha256": shas["hints"], "render_sha256": shas["render"]}
+
+
+def arm_path(a, arm, scene):
+    return a.root / "arms" / arm / f"{scene}_s{a.seed}.pt"
+
+
+def verify_arm(path, identity, ticks, compare):
+    """A rendered arm is usable only with the expected identity, timeline, shape and dtype, and a non-blank frame on
+    every compared tick. Returns frames [T, 288, 512, 3] uint8."""
+    import torch
+
+    if not path.is_file():
+        raise SystemExit(f"missing arm output {path}")
+    item = torch.load(path, map_location="cpu", weights_only=True)
+    if item.get("identity") != identity:
+        found = item.get("identity") or {}
+        differ = sorted(k for k in identity.keys() | found.keys() if identity.get(k) != found.get(k))
+        raise SystemExit(f"{path} belongs to another configuration (differs in {differ}); move it away to re-render")
+    rgb = item["rgb"]
+    if item["ticks"].tolist() != list(ticks) or rgb.dtype != torch.uint8 or tuple(rgb.shape) != (len(ticks), 3, H, W):
+        raise SystemExit(f"{path}: timeline, dtype or shape is wrong ({rgb.dtype}, {tuple(rgb.shape)})")
+    frames = rgb.permute(0, 2, 3, 1).numpy()
+    blank = [t for t, used, frame in zip(ticks, compare, frames) if used and not frame.any()]
+    if blank:
+        raise SystemExit(f"{path}: blank frames on compared ticks {blank[:5]}")
+    return frames
+
+
+def reference_config(old, shas, a):
+    """Fields that make an earlier realook eval render a like-for-like joined-window baseline; returns mismatches."""
+    from vace_aligned import legacy_text_id
+
+    expect = {"checkpoint_sha256": shas["checkpoint"], "noise_sha256": shas["noise"], "blend_windows": True,
+              "text_id": None, "sample_steps": a.sample_steps, "revision": a.revision}
+    found = dict(old, text_id=legacy_text_id(old.get("text_id")))
+    return {key: [found.get(key), value] for key, value in expect.items() if found.get(key) != value}
+
+
+def preflight_references(a, shas):
+    """Fail before any GPU work when a supplied reference is not like-for-like (unless explicitly allowed)."""
+    import torch
+
+    for ref in a.reference:
+        old = torch.load(ref, map_location="cpu", weights_only=True)
+        bad = reference_config({k: v for k, v in old.items() if k != "rgb"}, shas, a)
+        if bad and not a.allow_unmatched_reference:
+            raise SystemExit(f"{ref} is not a like-for-like baseline reference: {bad} "
+                             "(--allow-unmatched-reference records it instead of enforcing parity)")
+
+
+def baseline_parity(a, scene, frames, ticks, compare, shas):
+    """Mean |baseline - reference| over shared compared ticks (reference crop rows only), enforced <= --baseline-tol."""
+    import torch
+
+    refs = [ref for ref in a.reference if scene in ref.name]
+    if not refs:
+        return {"status": "no reference"}
+    old = torch.load(refs[0], map_location="cpu", weights_only=True)
+    bad = reference_config({k: v for k, v in old.items() if k != "rgb"}, shas, a)
+    if old["ticks"].tolist() != list(ticks):
+        bad["ticks"] = "differ"
+    if bad:
+        if not a.allow_unmatched_reference:
+            raise SystemExit(f"{refs[0]} is not a like-for-like baseline reference: {bad}")
+        return {"reference": str(refs[0]), "status": "unmatched, parity not enforced", "mismatched": bad}
+    use = compare & (old["ok"] & ~old["hard"]).numpy()
+    crop = H - old["rgb"].shape[2]
+    total, count = 0.0, 0
+    for i in np.flatnonzero(use):
+        ours = frames[i, crop:].astype(np.int16)
+        theirs = old["rgb"][i].permute(1, 2, 0).numpy().astype(np.int16)
+        total += float(np.abs(ours - theirs).sum())
+        count += ours.size
+    mae = total / max(count, 1)
+    result = {"reference": str(refs[0]), "status": "matched", "mae_per_channel": mae, "tolerance": a.baseline_tol,
+              "frames": int(use.sum())}
+    print(f"BASELINE_PARITY {scene} {result}", flush=True)
+    if not use.any() or not mae <= a.baseline_tol:
+        raise SystemExit(f"{scene}: baseline parity failed ({mae:.3f}/255 > {a.baseline_tol} or no shared ticks)")
+    return result
+
+
+def render_arm(bundle, sampler, contexts, lora, text):
+    """One arm: the realook joined-window sampler on precomputed contexts, with the arm's LoRA."""
+    bundle["use_lora"](lora)
+    result = bundle["tvs"].sample_rgb_windows(bundle["model"], bundle["vae"], contexts, text, sampler)
+    if result is None:
+        raise SystemExit("stopped by signal; nothing written for this arm")
+    return result
+
+
 def stage_render(a):
     import torch
-    from peft import LoraConfig
-    import train_vace_sim as tvs
-    from vace_aligned import FORMAT, encode_context
 
     check_env()
-    signal.signal(signal.SIGUSR1, tvs.request_stop)  # slurm --signal: finish nothing half-written, exit cleanly
-    signal.signal(signal.SIGTERM, tvs.request_stop)
-    device = torch.device(os.environ.get("MRV_PROBE_DEVICE", "cuda"))  # cpu only for the orchestration dry run
-    dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16) \
-        if device.type == "cuda" else torch.float32
-    payload = a.noise_file.read_bytes()
-    noise_sha = hashlib.sha256(payload).hexdigest()
-    noise = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True).float()
-    payload = a.checkpoint.read_bytes()
-    checkpoint_sha = hashlib.sha256(payload).hexdigest()
-    checkpoint = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
-    del payload
-    identity = {"revision": a.revision, "base": tvs.BASE_REVISION, "size": [W, H], "frames": FRAMES,
-                "conditioning": FORMAT}
-    found = {key: list(v) if isinstance(v, tuple) else v for key, v in checkpoint["identity"].items()}
-    if any(found.get(key) != value for key, value in identity.items()):
-        raise ValueError(f"Checkpoint identity {found} differs from {identity}")
-    vae = tvs.load_codec(device, dtype, disable_mmap=True)
-    torch.manual_seed(a.seed)  # as train_vace_sim.run_on_device (LoRA A init; overwritten or B = 0 either way)
-    model = tvs.load_transformer(a.revision, dtype, None, disable_mmap=True).to(device)
-    model.requires_grad_(False)
-    model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=tvs.TARGET_MODULES))
-    parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}
-    if set(checkpoint["lora"]) != set(parameters):
-        raise ValueError("u3000 LoRA parameters differ from the adapter")
-    model.eval()
-    text_dim = model.config.text_dim
-    zero_text = torch.zeros((1, 1, text_dim), dtype=dtype, device=device)
-    base_text = zero_text
-    if a.base_text_embeds:
-        base_text = torch.load(a.base_text_embeds, map_location="cpu", weights_only=True).to(device, dtype)
-    sampler = SimpleNamespace(noise=noise, noise_file=a.noise_file, seed=a.seed, revision=a.revision,
-                              sample_steps=a.sample_steps, sixview=False, text_neg=None, text_region=False,
-                              text_zero=None, cfg=1.0)
-    loaded = None
+    shas = run_shas(a)
+    preflight_references(a, shas)
+    bundle = {}
 
-    def use_lora(which):
-        nonlocal loaded
-        if loaded == which:
-            return
-        with torch.no_grad():
-            for name, p in parameters.items():
-                p.copy_(checkpoint["lora"][name] if which == "u3000" else torch.zeros_like(p))
-        loaded = which
-        print(f"LORA {which}", flush=True)
+    def load():
+        """Model, VAE and LoRA swapper, loaded only when an arm actually needs rendering."""
+        if bundle:
+            return bundle
+        from peft import LoraConfig
+        import train_vace_sim as tvs
+        from vace_aligned import FORMAT
 
-    arms = sorted(a.arms, key=lambda arm: ARMS[arm][0] != "u3000")  # one LoRA swap
+        signal.signal(signal.SIGUSR1, tvs.request_stop)  # slurm --signal: stop sampling, write nothing half-done
+        signal.signal(signal.SIGTERM, tvs.request_stop)
+        device = torch.device(os.environ.get("MRV_PROBE_DEVICE", "cuda"))  # cpu only for the orchestration dry run
+        dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16) \
+            if device.type == "cuda" else torch.float32
+        checkpoint = torch.load(io.BytesIO(a.checkpoint.read_bytes()), map_location="cpu", weights_only=True)
+        identity = {"revision": a.revision, "base": tvs.BASE_REVISION, "size": [W, H], "frames": FRAMES,
+                    "conditioning": FORMAT}
+        found = {key: list(v) if isinstance(v, tuple) else v for key, v in checkpoint["identity"].items()}
+        if any(found.get(key) != value for key, value in identity.items()):
+            raise ValueError(f"Checkpoint identity {found} differs from {identity}")
+        vae = tvs.load_codec(device, dtype, disable_mmap=True)
+        torch.manual_seed(a.seed)  # as train_vace_sim.run_on_device (LoRA A init; overwritten or B = 0 either way)
+        model = tvs.load_transformer(a.revision, dtype, None, disable_mmap=True).to(device)
+        model.requires_grad_(False)
+        model.add_adapter(LoraConfig(r=16, lora_alpha=16, target_modules=tvs.TARGET_MODULES))
+        parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}
+        if set(checkpoint["lora"]) != set(parameters):
+            raise ValueError("u3000 LoRA parameters differ from the adapter")
+        model.eval()
+        zero = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
+        base_text = zero if not a.base_text_embeds else \
+            torch.load(a.base_text_embeds, map_location="cpu", weights_only=True).to(device, dtype)
+        loaded = []
+
+        def use_lora(which):
+            if loaded and loaded[-1] == which:
+                return
+            with torch.no_grad():
+                for name, p in parameters.items():
+                    p.copy_(checkpoint["lora"][name] if which == "u3000" else torch.zeros_like(p))
+            loaded.append(which)
+            print(f"LORA {which}", flush=True)
+
+        noise = torch.load(io.BytesIO(a.noise_file.read_bytes()), map_location="cpu", weights_only=True).float()
+        bundle.update(tvs=tvs, vae=vae, model=model, use_lora=use_lora, text={"u3000": zero, "base": base_text},
+                      sampler=SimpleNamespace(noise=noise, noise_file=a.noise_file, seed=a.seed, revision=a.revision,
+                                              sample_steps=a.sample_steps, sixview=False, text_neg=None,
+                                              text_region=False, text_zero=None, cfg=1.0))
+        return bundle
+
+    arms = sorted(a.arms, key=lambda arm: ARMS[arm][0] != "u3000")  # baseline first (parity), one LoRA swap
+    parity = {}
     for scene in a.scenes:
         raw, ticks, selected, rgb, coverage = ffgs_inputs(a.ffgs, scene)
-        hint_file = np.load(a.root / "hints" / f"{scene}.npz")
-        hints = {key: hint_file[key] for key in hint_file.files}
+        scene_sha = dict(shas, **scene_shas(a, scene, control_digest(a.ffgs, scene, ticks, selected, rgb, coverage)))
+        with np.load(a.root / "hints" / f"{scene}.npz") as hint_file:
+            hints = {key: hint_file[key] for key in hint_file.files}
         if hints["ticks"].tolist() != ticks:
             raise ValueError(f"{scene}: hints are off the FF-GS timeline")
+        compare = hints["compare"]
         n = len(ticks)
         count, pad = window_plan(n)
-        padded = {"rgb": pad_frames(rgb, pad), "coverage": pad_frames(coverage, pad)}
         contexts = {}
         for arm in arms:
             lora, hint = ARMS[arm]
-            path = a.root / "arms" / arm / f"{scene}_s{a.seed}.pt"
-            arm_identity = {"arm": arm, "lora": lora, "hint": hint, "checkpoint_sha256": checkpoint_sha if lora == "u3000" else None,
-                            "noise_sha256": noise_sha, "blend_windows": True, "seed": a.seed, "sample_steps": a.sample_steps,
-                            "revision": a.revision, "text": "zeros" if lora == "u3000" or not a.base_text_embeds else
-                            sha256_file(a.base_text_embeds),
-                            "hints_sha256": None if hint is None else sha256_file(a.root / "hints" / f"{scene}.npz")}
+            identity = arm_identity(a, arm, scene_sha)
+            path = arm_path(a, arm, scene)
             if path.exists():
-                if torch.load(path, map_location="cpu", weights_only=True)["identity"] != arm_identity:
-                    raise ValueError(f"{path} belongs to another configuration; move it away to re-render")
-                print(f"ARM_SKIP {scene} {arm}", flush=True)
-                continue
-            if hint not in contexts:
-                spec = arm_inputs(hint, rgb, hints)
-                if spec is not None:
-                    spec = tuple(pad_frames(x, pad) for x in spec)
-                windows = []
-                for j in range(count):
-                    part = slice(8 * j, 8 * j + FRAMES)
-                    if spec is None:
-                        windows.append(encode_context(vae, padded["rgb"][part], padded["coverage"][part]))
-                    else:
-                        car, hint_rgb, valid = (x[part] for x in spec)
-                        windows.append(encode_3zone_context(vae, padded["rgb"][part], padded["coverage"][part],
-                                                            car, hint_rgb, valid))
-                contexts[hint] = windows
-            use_lora(lora)
-            text = zero_text if lora == "u3000" else base_text
-            result = tvs.sample_rgb_windows(model, vae, contexts[hint], text, sampler)
-            if result is None:
-                raise SystemExit("stopped")
-            output = result[:n].copy()
-            output[~selected] = 0
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tvs.atomic_save({"rgb": torch.from_numpy(output).permute(0, 3, 1, 2).contiguous(), "ticks": raw["ticks"],
-                             "ok": raw["ok"], "hard": raw["hard"], "identity": arm_identity, "uncropped": True}, path)
-            print(f"ARM_OK {scene} {arm} windows={count}", flush=True)
-            if arm == "baseline" and a.reference:
-                compare_reference(a.reference, scene, output, selected, checkpoint_sha, noise_sha)
+                frames = verify_arm(path, identity, ticks, compare)
+                print(f"ARM_SKIP {scene} {arm} verified", flush=True)
+            else:
+                bundle = load()
+                if hint not in contexts:
+                    from vace_aligned import encode_context
 
-
-def compare_reference(references, scene, output, selected, checkpoint_sha, noise_sha):
-    """Reproducibility of the baseline against an earlier realook eval render of the same configuration."""
-    import torch
-
-    for ref in references:
-        if scene not in ref.name:
-            continue
-        old = torch.load(ref, map_location="cpu", weights_only=True)
-        same = (old.get("checkpoint_sha256") == checkpoint_sha and old.get("noise_sha256") == noise_sha and
-                old.get("blend_windows") and old.get("text_id") is None)
-        crop = H - old["rgb"].shape[2]
-        new = torch.from_numpy(output[:, crop:]).permute(0, 3, 1, 2)
-        mae = (new[selected].float() - old["rgb"][selected].float()).abs().mean().item()
-        print(f"BASELINE_REPRO {scene} same_config={same} mae={mae:.3f}/255 vs {ref}", flush=True)
+                    spec = arm_inputs(hint, rgb, hints)
+                    spec = None if spec is None else tuple(pad_frames(x, pad) for x in spec)
+                    padded_rgb, padded_cov = pad_frames(rgb, pad), pad_frames(coverage, pad)
+                    windows = []
+                    for j in range(count):
+                        part = slice(8 * j, 8 * j + FRAMES)
+                        if spec is None:
+                            windows.append(encode_context(bundle["vae"], padded_rgb[part], padded_cov[part]))
+                        else:
+                            car, hint_rgb, valid = (x[part] for x in spec)
+                            windows.append(encode_3zone_context(bundle["vae"], padded_rgb[part], padded_cov[part],
+                                                                car, hint_rgb, valid))
+                    contexts[hint] = windows
+                result = render_arm(bundle, bundle["sampler"], contexts[hint], lora, bundle["text"][lora])
+                output = result[:n].copy()
+                output[~compare] = 0  # same ticks dropped in every arm
+                path.parent.mkdir(parents=True, exist_ok=True)
+                bundle["tvs"].atomic_save({"rgb": torch.from_numpy(output).permute(0, 3, 1, 2).contiguous(),
+                                           "ticks": raw["ticks"], "ok": raw["ok"], "hard": raw["hard"],
+                                           "identity": identity, "uncropped": True}, path)
+                frames = verify_arm(path, identity, ticks, compare)
+                print(f"ARM_OK {scene} {arm} windows={count}", flush=True)
+            if arm == "baseline":
+                parity[scene] = baseline_parity(a, scene, frames, ticks, compare, scene_sha)
+    atomic_json(a.root / "arms" / "parity.json", parity)
+    print(f"RENDER_COMPLETE {len(a.scenes)} scenes x {len(arms)} arms verified", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------- stage: report
-def load_arm(root, arm, scene, seed):
-    import torch
-
-    path = root / "arms" / arm / f"{scene}_s{seed}.pt"
-    if not path.exists():
-        return None
-    return torch.load(path, map_location="cpu", weights_only=True)["rgb"].permute(0, 2, 3, 1).numpy()
-
-
 def crop_candidates(ids, tracks, ticks, selected, rgb, coverage):
     from path3_mesh_control import angle_delta
 
@@ -964,23 +1246,29 @@ def write_video(frames_iter, size, path):
 
 
 def stage_report(a):
+    """Side-by-side videos and car crops, only from verified arms (every requested scene x arm, matching identity and
+    timeline), with baseline parity re-checked; exits nonzero unless every expected output exists."""
     from realook_composite import paste
 
+    shas = run_shas(a)
     sprite = dict(np.load(a.sprite))
     report = a.root / "report"
     report.mkdir(parents=True, exist_ok=True)
+    metadata = {"label": LABEL, "arms": list(a.arms), "run": shas, "scenes": {}}
+    expected = [report / "box_and_mesh_alignment.jpg"]
     for scene in a.scenes:
         raw, ticks, selected, rgb, coverage = ffgs_inputs(a.ffgs, scene)
-        hint_file = np.load(a.root / "hints" / f"{scene}.npz")
-        car, ids, mesh_hint, mesh_valid = (hint_file[k] for k in ("car", "ids", "mesh_hint", "mesh_valid"))
-        splat_valid = hint_file["splat_valid"]
+        scene_sha = dict(shas, **scene_shas(a, scene, control_digest(a.ffgs, scene, ticks, selected, rgb, coverage)))
+        hints_doc = json.loads((a.root / "hints" / f"{scene}.json").read_text())
+        with np.load(a.root / "hints" / f"{scene}.npz") as hint_file:
+            compare, car, ids, mesh_hint, mesh_valid, splat_valid = (
+                hint_file[k] for k in ("compare", "car", "ids", "mesh_hint", "mesh_valid", "splat_valid"))
         tracks = json.loads((a.root / "tracks" / f"{scene}.json").read_text())["ticks"]
-        arms = {arm: load_arm(a.root, arm, scene, a.seed) for arm in a.arms}
-        arms = {arm: frames for arm, frames in arms.items() if frames is not None}
-        if not arms:
-            print(f"REPORT_SKIP {scene}: no rendered arms", flush=True)
-            continue
-        first, last = np.flatnonzero(selected)[[0, -1]]
+        identities = {arm: arm_identity(a, arm, scene_sha) for arm in a.arms}
+        arms = {arm: verify_arm(arm_path(a, arm, scene), identities[arm], ticks, compare) for arm in a.arms}
+        parity = (baseline_parity(a, scene, arms["baseline"], ticks, compare, scene_sha) if "baseline" in arms
+                  else {"status": "baseline not requested"})
+        first, last = np.flatnonzero(compare)[[0, -1]]
 
         def control(i):
             tile = np.where(coverage[i][..., None], rgb[i], 0).astype(np.uint8)
@@ -988,9 +1276,9 @@ def stage_report(a):
             return tile
 
         def frame(i):
-            tiles = [label_tile(Image.fromarray(control(i)), f"FF-GS control + car_mask · t{ticks[i]:04d}")]
+            tiles = [label_tile(Image.fromarray(control(i)), "FF-GS control + car_mask")]
             tiles += [label_tile(Image.fromarray(paste(arms[arm][i], sprite)), ARM_LABELS[arm]) for arm in arms]
-            return np.asarray(grid(tiles, 3))
+            return np.asarray(with_header(grid(tiles, 3), f"{scene} · t{ticks[i]:04d} · {LABEL}"))
 
         held = frame(first)
         shape = held.shape
@@ -998,13 +1286,14 @@ def stage_report(a):
         def frames():
             nonlocal held
             for i in range(first, last + 1):
-                if selected[i]:
+                if compare[i]:
                     held = frame(i)
                 yield held
 
-        write_video(frames(), (shape[1], shape[0]), report / f"{scene}_side_by_side.mp4")
-        print(f"VIDEO {report / f'{scene}_side_by_side.mp4'}", flush=True)
-        picks = pick_crops(crop_candidates(ids, tracks, ticks, selected, rgb, coverage))
+        video = report / f"{scene}_side_by_side.mp4"
+        write_video(frames(), (shape[1], shape[0]), video)
+        print(f"VIDEO {video}", flush=True)
+        picks = pick_crops(crop_candidates(ids, tracks, ticks, compare, rgb, coverage))
         for spec in a.crop:
             name, tick, x0, y0, x1, y1 = spec.split(":")
             if name == scene and int(tick) in ticks:
@@ -1014,7 +1303,8 @@ def stage_report(a):
         for pick in picks:
             i = pick["i"]
             splat = np.where(splat_valid[i][..., None], rgb[i], 0).astype(np.uint8)
-            columns = [("FF-GS", control(i)), ("splat hint", splat), ("mesh hint", np.where(mesh_valid[i][..., None], mesh_hint[i], 0).astype(np.uint8))]
+            columns = [("FF-GS", control(i)), ("splat hint", splat),
+                       ("mesh hint", np.where(mesh_valid[i][..., None], mesh_hint[i], 0).astype(np.uint8))]
             columns += [(arm.split("_")[0], paste(frames_[i], sprite)) for arm, frames_ in arms.items()]
             tiles = [label_tile(crop_tile(image, pick["box"]), label, 11) for label, image in columns]
             row = Image.new("RGB", (sum(t.width for t in tiles) + 150, tiles[0].height), (18, 22, 28))
@@ -1025,14 +1315,27 @@ def stage_report(a):
                 row.paste(tile, (x, 0))
                 x += tile.width
             rows.append(row)
-        if rows:
-            sheet = Image.new("RGB", (max(r.width for r in rows), sum(r.height for r in rows)), (10, 10, 10))
-            y = 0
-            for row in rows:
-                sheet.paste(row, (0, y))
-                y += row.height
-            sheet.save(report / f"{scene}_car_crops.jpg", quality=93)
-            print(f"CROPS {report / f'{scene}_car_crops.jpg'} {[(p['tick'], p['why']) for p in picks]}", flush=True)
+        if not rows:
+            raise SystemExit(f"{scene}: no car large enough for a crop on any compared tick")
+        sheet = Image.new("RGB", (max(r.width for r in rows), sum(r.height for r in rows)), (10, 10, 10))
+        y = 0
+        for row in rows:
+            sheet.paste(row, (0, y))
+            y += row.height
+        crops = report / f"{scene}_car_crops.jpg"
+        with_header(sheet, f"{scene} · car crops · {LABEL}").save(crops, quality=93)
+        print(f"CROPS {crops} {[(p['tick'], p['why']) for p in picks]}", flush=True)
+        metadata["scenes"][scene] = {"identities": identities, "parity": parity, "compared_ticks": int(compare.sum()),
+                                     "excluded_ticks": hints_doc["excluded_ticks"], "hint_stats": hints_doc["stats"],
+                                     "crops": [{k: (int(v) if isinstance(v, np.integer) else v) for k, v in p.items()
+                                                if k in ("tick", "id", "why")} for p in picks]}
+        expected += [video, crops, report / f"box_check_{scene}.png"]
+    atomic_json(report / "metadata.json", metadata)
+    expected.append(report / "metadata.json")
+    missing = [str(p) for p in expected if not p.is_file() or p.stat().st_size == 0]
+    if missing:
+        raise SystemExit(f"report incomplete, missing {missing}")
+    print(f"REPORT_COMPLETE {len(expected)} files · {LABEL}", flush=True)
     print("PULL rsync -a mlp:mini-reality-view/runs/realook/car_probe/report/ pulled/realook/car_probe/", flush=True)
 
 
@@ -1193,15 +1496,101 @@ def self_test():
              dict(id=3, area=1200, luma=120.0, ahead=False, same=False, oncoming=True)]
     picks = {p["why"]: p["id"] for p in pick_crops(items)}
     assert picks == {"largest": 2, "darkest": 1, "oncoming": 3}, picks
+    # Weak colour support keeps the last reliable estimate (road / shadow must not bleed into the tint).
+    sparse = np.zeros((H, W, 3), np.uint8)
+    sparse[10:16, 10:16] = (200, 200, 200)                                # 36 px seen out of a 2,400 px interior
+    assert sample_colour(sparse, np.ones((H, W), bool), region, 30) is None
+
+    # Provenance digests: stable, and sensitive to every part.
+    base_parts = (np.arange(4), np.zeros((2, 2), bool), {"a": 1})
+    assert digest(*base_parts) == digest(*base_parts)
+    assert digest(np.arange(4), np.zeros((2, 2), bool), {"a": 2}) != digest(*base_parts)
+    assert digest(np.arange(4).astype(np.int32)) != digest(np.arange(4).astype(np.int64)), "dtype is part of the digest"
+    assert renderer_digest() == renderer_digest() and len(render_digest()) == 64
+
+    # Lens check: an in-frame probe point the Panda lens drops is a failure, an out-of-frame one is not.
+    probe_pts = np.array([(x, y, z) for x in (4., 10., 25.) for y in (-4., 0., 4.) for z in (0., 1.5)] + [(10., 60., 0.)])
+    want, want_depth = chase_project_np(probe_pts)
+    got = want.copy()
+    got[-1] = np.nan                                                      # 60 m to the left: outside the frame
+    assert mesh_lens_error(want, want_depth, got) == 0.0
+    got[0] = np.nan
+    try:
+        mesh_lens_error(want, want_depth, got)
+        raise AssertionError("a dropped in-frame lens point must fail")
+    except SystemExit:
+        pass
+
+    # Arm verification and baseline parity.
+    from tempfile import TemporaryDirectory
+
+    ticks = list(range(5))
+    compare = np.array([True, True, False, True, True])
+    frames = rng.integers(1, 255, (5, H, W, 3), dtype=np.uint8)
+    frames[2] = 0
+    identity = {"arm": "baseline", "control_sha256": "c", "hints_sha256": "h"}
+    shas = {"checkpoint": "k", "noise": "n"}
+    settings = SimpleNamespace(sample_steps=24, revision=REV, baseline_tol=1.0, allow_unmatched_reference=False)
+    with TemporaryDirectory() as scratch:
+        path = Path(scratch) / "scene-0234_s0.pt"
+        save = lambda rgb, ident: torch.save({"rgb": torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous(),
+                                              "ticks": torch.tensor(ticks), "identity": ident}, path)
+        save(frames, identity)
+        assert np.array_equal(verify_arm(path, identity, ticks, compare), frames)
+        for bad_rgb, bad_identity, bad_ticks in ((frames, dict(identity, hints_sha256="x"), ticks),
+                                                 (frames, identity, ticks[1:] + [9]),
+                                                 (np.where(np.arange(5)[:, None, None, None] == 1, 0, frames).astype(np.uint8), identity, ticks)):
+            save(bad_rgb, bad_identity)
+            try:
+                verify_arm(path, identity, bad_ticks, compare)
+                raise AssertionError("verify_arm accepted a wrong identity, timeline or a blank compared frame")
+            except SystemExit:
+                pass
+        try:
+            verify_arm(Path(scratch) / "missing.pt", identity, ticks, compare)
+            raise AssertionError("a missing arm must fail")
+        except SystemExit:
+            pass
+        reference = Path(scratch) / "scene-0234_ref.pt"
+        crop = frames[:, 32:].copy()
+        crop[0] = np.clip(crop[0].astype(int) + 1, 0, 255).astype(np.uint8)  # small, legal drift
+        record = {"rgb": torch.from_numpy(crop).permute(0, 3, 1, 2).contiguous(), "ticks": torch.tensor(ticks),
+                  "ok": torch.ones(5, dtype=torch.bool), "hard": torch.zeros(5, dtype=torch.bool),
+                  "checkpoint_sha256": "k", "noise_sha256": "n", "blend_windows": True, "text_id": None,
+                  "sample_steps": 24, "revision": REV}
+        torch.save(record, reference)
+        settings.reference = [reference]
+        result = baseline_parity(settings, "scene-0234", frames, ticks, compare, shas)
+        assert result["status"] == "matched" and 0 < result["mae_per_channel"] <= 1.0 and result["frames"] == 4
+        preflight_references(settings, shas)
+        torch.save(dict(record, rgb=torch.from_numpy(255 - crop).permute(0, 3, 1, 2).contiguous()), reference)
+        try:
+            baseline_parity(settings, "scene-0234", frames, ticks, compare, shas)
+            raise AssertionError("parity beyond tolerance must fail")
+        except SystemExit:
+            pass
+        torch.save(dict(record, noise_sha256="other"), reference)
+        for check in (lambda: preflight_references(settings, shas),
+                      lambda: baseline_parity(settings, "scene-0234", frames, ticks, compare, shas)):
+            try:
+                check()
+                raise AssertionError("an unmatched reference must be refused by default")
+            except SystemExit:
+                pass
+        settings.allow_unmatched_reference = True
+        assert baseline_parity(settings, "scene-0234", frames, ticks, compare, shas)["status"].startswith("unmatched")
+        assert baseline_parity(settings, "scene-0043", frames, ticks, compare, shas) == {"status": "no reference"}
     print("SELF_TEST_OK 3-zone encoder (inactive/reactive/mask channels, baseline equivalence), FF-GS/carmap/Panda "
           f"camera agreement (0.537 m chassis would shift a lead car {shift:.1f} px), box occlusion, causal tracker with "
-          "latency compensation, tint, windows, crop picks", flush=True)
+          "latency compensation, tint + weak-support fallback, provenance digests, strict lens check, arm verification, "
+          "baseline parity, windows, crop picks", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------------- cli
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=("self-test", "manifest", "tracks", "mesh", "hints", "render", "report"))
+    p.add_argument("stage", choices=("self-test", "manifest", "bev-args", "boxes-check", "boxes-bind", "tracks", "mesh",
+                                     "hints", "render", "report"))
     p.add_argument("--root", type=Path, default=Path("runs/realook/car_probe"))
     p.add_argument("--scenes", nargs="+", default=list(SCENES))
     p.add_argument("--ffgs", type=Path, default=FFGS, help="Cleaned uncropped FF-GS control (realook baseline)")
@@ -1231,6 +1620,13 @@ def main():
     p.add_argument("--reference", type=Path, nargs="*", default=[],
                    help="Earlier realook eval .pt renders to compare the baseline arm against")
     p.add_argument("--sprite", type=Path, default=SPRITE)
+    p.add_argument("--baseline-tol", type=float, default=1.0,
+                   help="Max mean |baseline - matched reference| per channel (0-255) on shared compared ticks")
+    p.add_argument("--allow-unmatched-reference", action="store_true",
+                   help="Record, instead of refusing, a --reference whose config is not like-for-like")
+    p.add_argument("--bev-extractor", type=Path, default=BEV_EXTRACTOR)
+    p.add_argument("--bev-checkpoint", type=Path, default=BEV_CHECKPOINT)
+    p.add_argument("--bev-config", type=Path, default=BEV_CONFIG)
     p.add_argument("--crop", action="append", default=[], help="Manual crop scene:tick:x0:y0:x1:y1 (uncropped px)")
     a = p.parse_args()
     a.boxes = a.boxes or a.root / "boxes"
@@ -1238,7 +1634,8 @@ def main():
         self_test()
         return
     a.root.mkdir(parents=True, exist_ok=True)
-    {"manifest": stage_manifest, "tracks": stage_tracks, "mesh": stage_mesh, "hints": stage_hints,
+    {"manifest": stage_manifest, "bev-args": stage_bev_args, "boxes-check": stage_boxes_check,
+     "boxes-bind": stage_boxes_bind, "tracks": stage_tracks, "mesh": stage_mesh, "hints": stage_hints,
      "render": stage_render, "report": stage_report}[a.stage](a)
 
 

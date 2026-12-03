@@ -13,12 +13,19 @@
 #
 # Usage (login node, from ~/mini-reality-view):
 #   bash slurm/realook_car_probe.sh submit      chain: prep (2080 Ti) -> mesh (2080 Ti) -> render (A6000, + report)
+#       Under an account-wide submission lock ($MRV_SUBMIT_LOCK, default ~/.cache/mrv-slurm-submit.lock; share it with
+#       other mrv-* launchers): refuses if squeue fails, if any mrv-realook-carprobe-* job is queued or running, or if
+#       fewer than 3 of the 16 job slots are free (all of $USER's jobs, every directory, arrays expanded). Each accepted
+#       job id is appended to runs/realook/car_probe/submitted_jobs.tsv at once; no blind retries.
 #   bash slurm/realook_car_probe.sh selftest    CPU self-test with the cluster .venv
 #   bash slurm/realook_car_probe.sh cancel      scancel only this user's mrv-realook-carprobe-* jobs
 # Stages (run inside the jobs; also resubmittable one by one with the same sbatch flags as `submit`):
-#   prep    causal manifest -> BEVFormer boxes (skipped if present) -> tracks
+#   prep    causal manifest -> BEVFormer boxes (reused only when bound to the current manifest, extractor, checkpoint,
+#           config and flags; unverified files are moved aside and re-extracted) -> tracks
 #   mesh    Panda3D meshes in the FF-GS chase frame -> hints + alignment sheets
-#   render  five arms -> report (side-by-side MP4s, car crops)          report  report only
+#   render  five arms (cached arms reused only with a matching identity; baseline parity vs the matched 0234
+#           reference) -> report (exits nonzero unless every scene x arm and every report file verifies)
+#   report  report only
 # Optional env: MRV_PROBE_ARGS (extra flags for every python stage, e.g. "--box-dilate-px 6 --with-pedestrians"),
 #   MRV_PROBE_ARMS (subset of: baseline b1_u3000_splat b2_base_splat c1_base_mesh3d c2_u3000_mesh3d).
 # Pull: rsync -a mlp:mini-reality-view/runs/realook/car_probe/report/ pulled/realook/car_probe/
@@ -48,6 +55,14 @@ if [[ -n "${MRV_PROBE_ARMS:-}" ]]; then read -r -a arms <<< "--arms ${MRV_PROBE_
 scenes=(scene-0234 scene-0043)
 probe() { .venv/bin/python -u "$code/realook_car_probe.py" "$@" --root "$root" "${extra[@]}"; }
 
+references() {  # matched joined-window u3000 baselines already rendered on mlp (currently 0234 only)
+  reference=()
+  for s in "${scenes[@]}"; do
+    f="runs/realook/eval-warm3e5-03000-blend-scene-${s#scene-}/rgb/${s}_s0.pt"
+    if [[ -s "$f" ]]; then reference+=("$f"); fi
+  done
+}
+
 need_code() {
   for f in realook_car_probe.py path3_mesh_control.py; do
     [[ -s "$code/$f" ]] || { echo "missing $code/$f (upload it first)" >&2; exit 2; }
@@ -58,14 +73,43 @@ case "${1:-}" in
   submit)
     need_code
     [[ -z "${SLURM_JOB_ID:-}" ]] || { echo "submit from the login node" >&2; exit 2; }
-    common=(--parsable --export=ALL --partition=Teaching --exclude=damnii10,damnii11)
-    prep=$(sbatch "${common[@]}" -J mrv-realook-carprobe-prep --gres=gpu:nvidia_geforce_rtx_2080_ti:1 \
+    lock="${MRV_SUBMIT_LOCK:-$HOME/.cache/mrv-slurm-submit.lock}"
+    mkdir -p "$(dirname "$lock")"
+    exec 9>>"$lock"
+    flock -w 120 9 || { echo "another submission holds $lock" >&2; exit 3; }
+    if ! queue=$(squeue -u "$USER" -r -h -o "%i %j"); then
+      echo "squeue failed: not submitting" >&2; exit 3
+    fi
+    if awk '$2 ~ /^mrv-realook-carprobe-/ {found = 1} END {exit !found}' <<< "$queue"; then
+      echo "mrv-realook-carprobe-* jobs are already queued or running:" >&2
+      awk '$2 ~ /^mrv-realook-carprobe-/' <<< "$queue" >&2
+      exit 3
+    fi
+    used=$(grep -c . <<< "$queue" || true)
+    need=3
+    if (( used + need > 16 )); then
+      echo "16-job cap: $used jobs of $USER queued/running (arrays expanded), this chain needs $need" >&2; exit 3
+    fi
+    ledger="$root/submitted_jobs.tsv"
+    chain="carprobe-$(date -u +%Y%m%dT%H%M%SZ)"
+    submit_job() {  # NAME SBATCH-FLAGS...: prints the id; records it the moment sbatch accepts; never retries
+      local name=$1 id
+      shift
+      if ! id=$(sbatch --parsable --export=ALL --partition=Teaching --exclude=damnii10,damnii11 -J "$name" "$@"); then
+        echo "sbatch refused $name; ids already accepted for $chain are in $ledger (bash slurm/realook_car_probe.sh cancel)" >&2
+        return 4
+      fi
+      id=${id%%;*}
+      printf '%s\t%s\t%s\t%s\n' "$chain" "$(date -u +%FT%TZ)" "$name" "$id" >> "$ledger"
+      echo "$id"
+    }
+    prep=$(submit_job mrv-realook-carprobe-prep --gres=gpu:nvidia_geforce_rtx_2080_ti:1 \
       --cpus-per-task=4 --mem=48G --time=02:00:00 slurm/realook_car_probe.sh prep)
-    mesh=$(sbatch "${common[@]}" -J mrv-realook-carprobe-mesh --dependency=afterok:"$prep" \
+    mesh=$(submit_job mrv-realook-carprobe-mesh --dependency=afterok:"$prep" \
       --gres=gpu:nvidia_geforce_rtx_2080_ti:1 --cpus-per-task=2 --mem=24G --time=01:30:00 slurm/realook_car_probe.sh mesh)
-    render=$(sbatch "${common[@]}" -J mrv-realook-carprobe-render --dependency=afterok:"$mesh" \
+    render=$(submit_job mrv-realook-carprobe-render --dependency=afterok:"$mesh" \
       --gres=gpu:nvidia_rtx_a6000:1 --cpus-per-task=4 --mem=64G --time=04:00:00 slurm/realook_car_probe.sh render)
-    echo "SUBMITTED prep=$prep mesh=$mesh render=$render (logs/mrv-realook-carprobe-*-<id>.out)"
+    echo "SUBMITTED $chain prep=$prep mesh=$mesh render=$render (ledger $ledger)"
     ;;
   selftest)
     need_code
@@ -78,15 +122,26 @@ case "${1:-}" in
     need_code
     probe self-test
     probe manifest
-    missing=()
-    for s in "${scenes[@]}"; do
-      if [[ ! -s "$root/boxes/$s-boxes.json" ]]; then missing+=("$s"); fi
-    done
-    if (( ${#missing[@]} )); then
-      # Camera-only BEVFormer on each tick's six causal exposures: fixed rig calibration (no recorded ego poses),
-      # zeroed CAN bus, no previous BEV (single frame), boxes only. Both drives are in the nuScenes train split.
-      mkdir -p "$root/boxes"
-      printf '%s\n' "${missing[@]}" > "$root/bev_scenes.txt"
+    status=$(probe boxes-check)
+    echo "$status"
+    unverified=()
+    while read -r tag scene _; do
+      if [[ "$tag" == BOXES_UNVERIFIED ]]; then unverified+=("$scene"); fi
+    done <<< "$status"
+    if (( ${#unverified[@]} )); then
+      # Never reuse boxes that are not bound to this manifest / extractor / checkpoint / config / flags: move them
+      # aside and extract again. Camera-only BEVFormer on each tick's six causal exposures: fixed rig calibration
+      # (no recorded ego poses), zeroed CAN bus, no previous BEV (single frame), boxes only (train split drives).
+      stale="$root/boxes/unverified-$(date -u +%Y%m%dT%H%M%SZ)"
+      mkdir -p "$stale"
+      for s in "${unverified[@]}"; do
+        for f in "$root/boxes/$s-boxes.json" "$root/boxes/$s-boxes.provenance.json"; do
+          if [[ -e "$f" ]]; then mv "$f" "$stale/"; fi
+        done
+      done
+      printf '%s\n' "${unverified[@]}" > "$root/bev_scenes.txt"
+      line=$(probe bev-args)
+      read -r -a bevargs <<< "$line"
       (
         set +u
         source "$HOME/miniconda3/etc/profile.d/conda.sh"
@@ -94,15 +149,12 @@ case "${1:-}" in
         set -u
         export PYTHONPATH="$PWD"
         cd bev/BEVFormer
-        python ../../scripts/bev_extract.py --split train --scenes_file "$root/bev_scenes.txt" \
-          --fixed_calib --zero_canbus --no_prev --no_feats --workers 2 --out "$root/boxes" \
-          --sweep_manifest "$root/stage1_manifest.json" --boxes_out "$root/boxes" --boxes_per_scene
+        python ../../scripts/bev_extract.py "${bevargs[@]}" --scenes_file "$root/bev_scenes.txt" --workers 2 \
+          --out "$root/boxes" --boxes_out "$root/boxes"
       )
+      probe boxes-bind --scenes "${unverified[@]}"
     fi
-    for s in "${scenes[@]}"; do
-      if [[ ! -s "$root/boxes/$s-boxes.json" ]]; then echo "no boxes for $s" >&2; exit 1; fi
-    done
-    probe tracks
+    probe tracks  # refuses any scene whose boxes are not verified
     ;;
   mesh)
     need_code
@@ -111,21 +163,20 @@ case "${1:-}" in
     ;;
   render)
     need_code
-    reference=()
-    for s in "${scenes[@]}"; do
-      f="runs/realook/eval-warm3e5-03000-blend-scene-${s#scene-}/rgb/${s}_s0.pt"
-      if [[ -s "$f" ]]; then reference+=("$f"); fi
-    done
+    references
     .venv/bin/python -u "$code/realook_car_probe.py" render --root "$root" "${arms[@]}" \
       --reference "${reference[@]}" "${extra[@]}" &
     pid=$!
-    trap 'kill -USR1 "$pid"; wait "$pid"; exit 0' USR1
+    # Time limit: let the sampler stop, reap it, and fail the job; an interrupted chain is never a success.
+    trap 'kill -USR1 "$pid" 2>/dev/null; wait "$pid"; echo "render interrupted by USR1: failing the job" >&2; exit 75' USR1
     wait "$pid"
-    probe report "${arms[@]}"
+    trap - USR1
+    probe report "${arms[@]}" --reference "${reference[@]}"
     ;;
   report)
     need_code
-    probe report "${arms[@]}"
+    references
+    probe report "${arms[@]}" --reference "${reference[@]}"
     ;;
   *) echo "usage: $0 submit|selftest|cancel|prep|mesh|render|report" >&2; exit 2 ;;
 esac

@@ -3,9 +3,10 @@
 # report) and scripts/live_splat_profile.py (FF-GS front-end profile).
 #
 # Code on mlp (upload by hand; scripts_realook/ is NOT touched, running jobs use it):
-#   scripts_live/live_step1.py          <- scripts/live_step1.py
-#   scripts_live/live_splat_profile.py  <- scripts/live_splat_profile.py
-#   slurm/realook_live.sh               <- this file
+#   $MRV_LIVE_CODE/live_step1.py          <- scripts/live_step1.py         (MRV_LIVE_CODE default: scripts_live; a new
+#   $MRV_LIVE_CODE/live_splat_profile.py  <- scripts/live_splat_profile.py  code version goes to a NEW dir, e.g.
+#   slurm/realook_live.sh                 <- this file                      scripts_live2, while a job uses the old one)
+# sbatch --export=ALL carries MRV_LIVE_CODE into the job; the job prints the code dir and its sha256s.
 # Baseline code (train_vace_sim.py, vace_aligned.py, ffgs_chase.py) is read from scripts_realook/, as realook.sh eval.
 #
 # Usage (login node, from ~/mini-reality-view):
@@ -18,11 +19,19 @@
 #     Under the shared submission lock ($MRV_SUBMIT_LOCK, default ~/.cache/mrv-slurm-submit.lock): refuses if squeue
 #     fails, if any mrv-realook-live-* job is queued or running, or if fewer than 2 of the 16 MRV slots are free (only
 #     this user's mrv-* jobs count, array tasks expanded). Accepted ids go to runs/realook/live_step1/submitted_jobs.tsv.
+#   bash slurm/realook_live.sh submit-followup CANDIDATE
+#                                         one render job (same lock / cap / ledger rules, needs 1 slot) into its own root
+#                                         runs/realook/live_step1_followup: the four *_n1 second-seed arms, CANDIDATE
+#                                         re-rendered by this code, and x_CANDIDATE (CANDIDATE fed the other drive's
+#                                         controls, 0468 <-> 0043, truncated to the shorter window count); then its report.
+#                                         GPU: MRV_RENDER_GRES (default gpu:nvidia_rtx_a6000:1).
 #   bash slurm/realook_live.sh cancel     scancel only this user's mrv-realook-live-* jobs
 #   bash slurm/realook_live.sh report     rebuild compare/ from what exists (also run at the end of both jobs)
+#   bash slurm/realook_live.sh report-followup CANDIDATE   the same for the follow-up root
 # Optional env: MRV_LIVE_ARMS (subset / opt-in arms, e.g. "a_unipc24 b_unipc4 a_unipc24_n1"; list: live_step1.py arms),
 #   MRV_PROFILE_GPU (a6000 | 2080ti), MRV_PROFILE_SCENE (default scene-0468).
 # Pull: rsync -a --timeout=60 mlp:mini-reality-view/runs/realook/live_step1/compare/ pulled/realook/live_step1/
+#       rsync -a --timeout=60 mlp:mini-reality-view/runs/realook/live_step1_followup/compare/ pulled/realook/live_step1_followup/
 #SBATCH --partition=Teaching
 #SBATCH --job-name=mrv-realook-live
 #SBATCH --time=02:00:00
@@ -35,7 +44,8 @@ set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$HOME/mini-reality-view}"
 umask 077
 root="$(realpath -m runs/realook/live_step1)"
-code="$PWD/scripts_live"
+followup_root="$(realpath -m runs/realook/live_step1_followup)"
+code="$(realpath -m "${MRV_LIVE_CODE:-scripts_live}")"
 mkdir -p "$root/tmp" logs
 export TMPDIR="$root/tmp" HF_HOME="$PWD/hf" HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 HF_HUB_DISABLE_TELEMETRY=1
 export PYTHONPATH="$code:$PWD/scripts_realook:$PWD/scripts:$PWD"
@@ -46,11 +56,86 @@ unset MRV_REPAINT MRV_ALPHA_THRESHOLD MRV_COVER_ERODE MRV_TEXT MRV_NEG MRV_CFG M
 arms=()
 if [[ -n "${MRV_LIVE_ARMS:-}" ]]; then read -r -a arms <<< "--arms ${MRV_LIVE_ARMS}"; fi
 live() { .venv/bin/python -u "$code/live_step1.py" "$@" --root "$root"; }
+followup() { .venv/bin/python -u "$code/live_step1.py" "$@" --root "$followup_root"; }
 
 need_code() {
   for f in live_step1.py live_splat_profile.py; do
     [[ -s "$code/$f" ]] || { echo "missing $code/$f (upload it first)" >&2; exit 2; }
   done
+  if [[ -n "${SLURM_JOB_ID:-}" ]]; then echo "CODE $code"; sha256sum "$code"/live_step1.py "$code"/live_splat_profile.py; fi
+}
+
+followup_root_ready() {  # the follow-up root reuses the login-node CausVid hash record (same file, same stamp)
+  mkdir -p "$followup_root"
+  cp -p "$root/causvid_verified.json" "$followup_root/causvid_verified.json"
+}
+
+need_candidate() {  # CANDIDATE: must be a known arm and this code must know --follow-up (an older code dir does not)
+  [[ -n "${1:-}" ]] || { echo "usage: $0 ${2:-submit-followup} CANDIDATE (list: live_step1.py arms)" >&2; exit 2; }
+  .venv/bin/python "$code/live_step1.py" arms --follow-up --candidate "$1" ||
+    { echo "$code/live_step1.py refuses candidate '$1' or has no --follow-up (wrong MRV_LIVE_CODE?)" >&2; exit 2; }
+}
+
+render_then_report() {  # RUNNER ARGS...: render, then always the report; a render failure wins, else the report's status
+  local runner=$1 pid status=0 report_status=0
+  shift
+  "$runner" render "$@" &
+  pid=$!
+  # Time limit: let the sampler stop, reap it, and fail the job; an interrupted run is never a success.
+  trap 'kill -USR1 "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; echo "render interrupted by USR1: failing the job" >&2; exit 75' USR1
+  wait "$pid" || status=$?
+  trap - USR1
+  "$runner" report "$@" || report_status=$?  # also for a partial render ((c) unusable): look at what exists
+  if (( status != 0 )); then exit "$status"; fi
+  exit "$report_status"
+}
+
+submit_guard() {  # NEED-SLOTS: lock, squeue, no live job queued, 16-job cap, writable ledger (fd 9 keeps the lock)
+  local need=$1 used
+  [[ -z "${SLURM_JOB_ID:-}" ]] || { echo "submit from the login node" >&2; exit 2; }
+  [[ -s "$root/causvid_verified.json" ]] || { echo "run 'bash slurm/realook_live.sh download' first" >&2; exit 2; }
+  lock="${MRV_SUBMIT_LOCK:-$HOME/.cache/mrv-slurm-submit.lock}"
+  mkdir -p "$(dirname "$lock")"
+  exec 9>>"$lock"
+  flock -w 120 9 || { echo "another submission holds $lock" >&2; exit 3; }
+  if ! queue=$(squeue -u "$USER" -r -h -o "%i %j"); then
+    echo "squeue failed: not submitting" >&2; exit 3
+  fi
+  if awk '$2 ~ /^mrv-realook-live-/ {found = 1} END {exit !found}' <<< "$queue"; then
+    echo "mrv-realook-live-* jobs are already queued or running:" >&2
+    awk '$2 ~ /^mrv-realook-live-/' <<< "$queue" >&2
+    exit 3
+  fi
+  used=$(awk '$2 ~ /^mrv-/ {n++} END {print n + 0}' <<< "$queue")
+  if (( used + need > 16 )); then
+    echo "16-job MRV cap: $used mrv-* jobs of $USER queued/running (array tasks expanded), this submit needs $need" >&2
+    exit 3
+  fi
+  ledger="$root/submitted_jobs.tsv"
+  if ! { : >> "$ledger" && [[ -w "$ledger" ]]; }; then
+    echo "cannot write the job ledger $ledger: not submitting" >&2; exit 4
+  fi
+  chain="live-$(date -u +%Y%m%dT%H%M%SZ)"
+}
+
+submit_job() {  # NAME SBATCH-FLAGS...: prints the id; records it the moment sbatch accepts; never retries
+  local name=$1 id
+  shift
+  if [[ "$name" != mrv-realook-live-* ]]; then
+    echo "refusing to submit '$name': this launcher's jobs are named mrv-realook-live-*" >&2
+    return 4
+  fi
+  if ! id=$(MRV_LIVE_CODE="$code" sbatch --parsable --export=ALL --partition=Teaching --exclude=damnii10,damnii11,saxa \
+      -J "$name" "$@"); then
+    echo "sbatch refused $name; ids already accepted for $chain are in $ledger (bash slurm/realook_live.sh cancel)" >&2
+    return 4
+  fi
+  id=${id%%;*}
+  if ! printf '%s\t%s\t%s\t%s\n' "$chain" "$(date -u +%FT%TZ)" "$name" "$id" >> "$ledger"; then
+    echo "ACCEPTED job $id ($name, chain $chain) but failed to write the ledger $ledger" >&2
+    return 4
+  fi
+  echo "$id"
 }
 
 case "${1:-}" in
@@ -70,74 +155,44 @@ print("CAUSVID", hf_hub_download(L.CAUSVID_REPO, L.CAUSVID_FILE, revision=L.CAUS
     ;;
   submit)
     need_code
-    [[ -z "${SLURM_JOB_ID:-}" ]] || { echo "submit from the login node" >&2; exit 2; }
-    [[ -s "$root/causvid_verified.json" ]] || { echo "run 'bash slurm/realook_live.sh download' first" >&2; exit 2; }
     case "${MRV_PROFILE_GPU:-a6000}" in
       a6000) profile_gres=gpu:nvidia_rtx_a6000:1 ;;
       2080ti) profile_gres=gpu:nvidia_geforce_rtx_2080_ti:1 ;;
       *) echo "MRV_PROFILE_GPU must be a6000 or 2080ti" >&2; exit 2 ;;
     esac
-    lock="${MRV_SUBMIT_LOCK:-$HOME/.cache/mrv-slurm-submit.lock}"
-    mkdir -p "$(dirname "$lock")"
-    exec 9>>"$lock"
-    flock -w 120 9 || { echo "another submission holds $lock" >&2; exit 3; }
-    if ! queue=$(squeue -u "$USER" -r -h -o "%i %j"); then
-      echo "squeue failed: not submitting" >&2; exit 3
-    fi
-    if awk '$2 ~ /^mrv-realook-live-/ {found = 1} END {exit !found}' <<< "$queue"; then
-      echo "mrv-realook-live-* jobs are already queued or running:" >&2
-      awk '$2 ~ /^mrv-realook-live-/' <<< "$queue" >&2
-      exit 3
-    fi
-    used=$(awk '$2 ~ /^mrv-/ {n++} END {print n + 0}' <<< "$queue")
-    need=2
-    if (( used + need > 16 )); then
-      echo "16-job MRV cap: $used mrv-* jobs of $USER queued/running (array tasks expanded), this submit needs $need" >&2
-      exit 3
-    fi
-    ledger="$root/submitted_jobs.tsv"
-    if ! { : >> "$ledger" && [[ -w "$ledger" ]]; }; then
-      echo "cannot write the job ledger $ledger: not submitting" >&2; exit 4
-    fi
-    chain="live-$(date -u +%Y%m%dT%H%M%SZ)"
-    submit_job() {  # NAME SBATCH-FLAGS...: prints the id; records it the moment sbatch accepts; never retries
-      local name=$1 id
-      shift
-      if [[ "$name" != mrv-realook-live-* ]]; then
-        echo "refusing to submit '$name': this launcher's jobs are named mrv-realook-live-*" >&2
-        return 4
-      fi
-      if ! id=$(sbatch --parsable --export=ALL --partition=Teaching --exclude=damnii10,damnii11,saxa -J "$name" "$@"); then
-        echo "sbatch refused $name; ids already accepted for $chain are in $ledger (bash slurm/realook_live.sh cancel)" >&2
-        return 4
-      fi
-      id=${id%%;*}
-      if ! printf '%s\t%s\t%s\t%s\n' "$chain" "$(date -u +%FT%TZ)" "$name" "$id" >> "$ledger"; then
-        echo "ACCEPTED job $id ($name, chain $chain) but failed to write the ledger $ledger" >&2
-        return 4
-      fi
-      echo "$id"
-    }
-    render=$(submit_job mrv-realook-live-render --gres=gpu:nvidia_rtx_a6000:1 \
+    submit_guard 2
+    render=$(submit_job mrv-realook-live-render --gres="${MRV_RENDER_GRES:-gpu:nvidia_rtx_a6000:1}" \
       --cpus-per-task=6 --mem=64G --time=02:00:00 slurm/realook_live.sh render)
     profile=$(submit_job mrv-realook-live-profile --gres="$profile_gres" \
       --cpus-per-task=4 --mem=32G --time=00:40:00 slurm/realook_live.sh profile)
-    echo "SUBMITTED $chain render=$render profile=$profile (ledger $ledger)"
+    echo "SUBMITTED $chain render=$render profile=$profile code=$code (ledger $ledger)"
+    ;;
+  submit-followup)
+    need_code
+    need_candidate "${2:-}"
+    submit_guard 1
+    followup_root_ready
+    render=$(submit_job mrv-realook-live-followup --gres="${MRV_RENDER_GRES:-gpu:nvidia_rtx_a6000:1}" \
+      --cpus-per-task=6 --mem=64G --time=02:00:00 slurm/realook_live.sh render-followup "$2")
+    echo "SUBMITTED $chain follow-up candidate=$2 render=$render code=$code root=$followup_root (ledger $ledger)"
     ;;
   cancel)
     squeue -h -u "$USER" -o "%i %j" | awk '$2 ~ /^mrv-realook-live-/ {print $1}' | xargs -r scancel
     ;;
   render)
     need_code
-    live render "${arms[@]}" &
-    pid=$!
-    # Time limit: let the sampler stop, reap it, and fail the job; an interrupted run is never a success.
-    trap 'kill -USR1 "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; echo "render interrupted by USR1: failing the job" >&2; exit 75' USR1
-    status=0
-    wait "$pid" || status=$?
-    trap - USR1
-    live report "${arms[@]}" || true  # also for a partial render ((c) unusable): look at what exists
-    exit "$status"
+    render_then_report live "${arms[@]}"
+    ;;
+  render-followup)
+    need_code
+    need_candidate "${2:-}" render-followup
+    followup_root_ready
+    render_then_report followup --follow-up --candidate "$2"
+    ;;
+  report-followup)
+    need_code
+    need_candidate "${2:-}" report-followup
+    followup report --follow-up --candidate "$2"
     ;;
   profile)
     need_code
@@ -149,5 +204,6 @@ print("CAUSVID", hf_hub_download(L.CAUSVID_REPO, L.CAUSVID_FILE, revision=L.CAUS
     need_code
     live report "${arms[@]}"
     ;;
-  *) echo "usage: $0 download|selftest|submit|cancel|render|profile|report" >&2; exit 2 ;;
+  *) echo "usage: $0 download|selftest|submit|submit-followup CANDIDATE|cancel|render|render-followup CANDIDATE|profile|report|report-followup CANDIDATE" >&2
+     exit 2 ;;
 esac

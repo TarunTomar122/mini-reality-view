@@ -1,5 +1,13 @@
 [
  {
+  "when": "3 Dec, 10:46",
+  "text": "Why the cars stay smudged: we tell the video model to keep every pixel the cameras saw, so it copies smudged cars as they are, and its training never showed it moving cars. Two new tests: (1) higher resolution, with the 3D picture itself drawn at 832x480 instead of 512x288 (running now on the brick street first); (2) let the model redraw only the cars and people (using their known positions) while keeping the road and buildings.",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 09:37",
   "text": "Correction: looked at side by side as a video, the text-prompt versions are almost the same as no text. The prompt only removed the fake markings it caused itself; the sharpness gain is too small to see and costs 2-3x render time. Dropping it. Moving to bigger levers: higher resolution (832x480) and sharper splat colours.",
   "video": "videos/realook_text3_side.mp4",

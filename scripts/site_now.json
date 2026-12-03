@@ -1,6 +1,6 @@
 {
  "title": "Currently working on",
- "text": "Real-look chase view. Now: (1) steady video: clip seams fixed, frames softer; (2) sharper frames: text prompt gave too small a gain, dropped; moving to higher resolution (832x480) and sharper splat colours; (3) live at 10 fps: few-step, frame-by-frame plan ready.",
+ "text": "Real-look chase view. Now: (1) sharper frames: testing 832x480 (3D picture drawn at full size) and redrawing only cars and people, because the model currently copies smudged cars; (2) steady video: seams fixed, softness next; (3) live at 10 fps: plan ready.",
  "tags": [
   "video",
   "splat"

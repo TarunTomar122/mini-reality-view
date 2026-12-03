@@ -1,5 +1,15 @@
 [
  {
+  "when": "3 Dec, 19:57",
+  "text": "Best result so far: the fast CausVid model at 832x480, with our own red car placed into its input. The made-up car in our lane is gone on every frame, parked cars and trucks look photographic, our car sits on the road with a real shadow, and joining the clips removed the 8-frame jumps. No new training needed, and only 3 drawing steps (compare the last column: today's model).",
+  "img": "figs/live3_egoctl_scene-0234.jpg",
+  "video": "videos/live3_egoctl_scene-0234.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 18:22",
   "text": "CausVid check: fed another drive's 3D picture, it draws that other drive, so it really follows our picture (pass). But with a different starting noise it still sometimes invents a car driving at us, always low and centre, exactly in the empty slot where our own car belongs. Next idea: put our car into that slot in the input so it has nothing to invent. Also: the 832 car training started at 18:18.",
   "img": "figs/live1b_scene-0468.jpg",

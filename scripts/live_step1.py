@@ -21,9 +21,20 @@ from the window whose centre is nearest; not joined). That is exactly `slurm/rea
                    [1, 512, 4096] zero-padded, CausVid's own padding convention); vace_context_scale NN/10 in
                    {0.7, 1.0, 1.3} (diffusers control_hidden_states_scale on all 15 VACE layers, in bf16).
   *_n1             opt-in (--arms): the same arm from a second starting noise (vace_aligned.fixed_noise(512x288, 1), CPU).
+                   Every arm is scored against the 24-step teacher made from ITS OWN noise (a_unipc24 / a_unipc24_n1;
+                   the saved noise hashes must match), never across noises.
+  x_<arm>          opt-in wrong-drive control: <arm> fed the OTHER drive's controls (scene-0468 <-> scene-0043), window k
+                   of this drive's timeline gets window k of the other drive's contexts; the drive with more windows is
+                   truncated to the shorter one's count (ticks past it stay black and are not scored). A model that
+                   follows its control must look like the fed drive, not like its own.
+  --follow-up --candidate ARM   the second-seed / wrong-drive run (slurm/realook_live.sh submit-followup ARM): the four
+                   _n1 arms, ARM itself and x_ARM, all rendered by this code into their own root.
 
 Re-noise draws for CausVid come from the CPU generator (seed = 1000 * noise_id + 1 + step), the same for every window, so
-the arm is deterministic on any GPU, like the saved starting noise.
+the arm is deterministic on any GPU, like the saved starting noise. Precision follows upstream CausVid
+(wan_wrapper.py _convert_flow_pred_to_x0, bidirectional_inference.py): x_t is held in the model dtype (bf16) and the same
+rounded x_t is both the DiT input and the x0 subtraction (in float64), x0 is cast back to the prediction's dtype, and the
+re-noise eps is cast to x0's dtype before the float32 mix, whose result returns to that dtype.
 
 Licence: CausVid code and weights are CC BY-NC-SA 4.0 (GitHub LICENSE.md and the HF card text; the HF metadata field says
 cc-by-nc-4.0). Research use only, non-commercial; outputs of arm (c) must not ship in anything commercial.
@@ -77,6 +88,7 @@ CAUSVID_LICENSE = ("CC BY-NC-SA 4.0 (tianweiy/CausVid GitHub LICENSE.md and HF m
                    "reads cc-by-nc-4.0): research only, non-commercial")
 CAUSVID_TIMESTEPS = (1000, 757, 522)
 CAUSVID_SHIFT = 8.0
+CAUSVID_PRECISION = "upstream: x_t in model dtype, x0 in prediction dtype, eps in x0 dtype"  # in the (c) identities
 RENDER_VERSION = 1  # bump when anything that changes rendered pixels changes
 FRAMES = 17
 VACE_PREFIXES = ("vace_blocks.", "vace_patch_embedding.")
@@ -114,13 +126,49 @@ def arm_specs():
             arms[f"c_cv3_{text}_s{round(scale * 10):02d}"] = dict(
                 backbone="causvid_bidir2", sampler="causvid", steps=3, text=text, scale=scale, noise=0,
                 label=f"(c) CausVid 3-step, {tag}, VACE x{scale:.1f}")
-    for name in ("a_unipc24", "b_unipc4", "c_cv3_zeros_s10", "c_cv3_pos2_s10"):
+    for name in SECOND_SEED_ARMS:
         arms[f"{name}_n1"] = dict(arms[name], noise=1, label=arms[name]["label"] + ", noise 1")
+    for name in list(arms):
+        arms[f"x_{name}"] = dict(arms[name], wrong_drive=True, label=arms[name]["label"] + ", WRONG drive control")
     return arms
 
 
+SECOND_SEED_ARMS = ("a_unipc24", "b_unipc4", "c_cv3_zeros_s10", "c_cv3_pos2_s10")
 ARMS = arm_specs()
-DEFAULT_ARMS = tuple(name for name in ARMS if not name.endswith("_n1"))
+DEFAULT_ARMS = tuple(name for name in ARMS if not name.endswith("_n1") and not name.startswith("x_"))
+CANDIDATES = tuple(name for name in ARMS if not name.startswith("x_"))
+
+
+def is_wrong_drive(name):
+    return bool(ARMS[name].get("wrong_drive"))
+
+
+def follow_up_arms(candidate):
+    """The second-seed arms, the candidate (re-rendered by this code, so x_ is compared like for like) and x_candidate."""
+    if candidate not in CANDIDATES:
+        raise ValueError(f"--candidate must be one of {list(CANDIDATES)}, not {candidate!r}")
+    return list(dict.fromkeys([f"{name}_n1" for name in SECOND_SEED_ARMS] + [candidate, f"x_{candidate}"]))
+
+
+def teacher_for(name):
+    """The 24-step UniPC teacher made from this arm's noise; None for a teacher itself or a wrong-drive arm."""
+    spec = ARMS[name]
+    if spec.get("wrong_drive"):
+        return None
+    teacher = "a_unipc24" + ("" if spec["noise"] == 0 else f"_n{spec['noise']}")
+    if ARMS[teacher]["noise"] != spec["noise"] or ARMS[teacher]["steps"] != 24 or ARMS[teacher]["sampler"] != "unipc":
+        raise ValueError(f"no 24-step teacher for noise {spec['noise']}")
+    return None if teacher == name else teacher
+
+
+def other_scene(scene):
+    return SCENES[1 - SCENES.index(scene)]
+
+
+def wrong_drive_windows(own_plan, fed_plan):
+    """[(own start, own accepted indices, fed start)]: window k of this drive gets window k of the other's contexts;
+    truncated to the shorter plan."""
+    return [(start, indices, fed_start) for (start, indices), (fed_start, _) in zip(own_plan, fed_plan)]
 
 
 def ordered(names):
@@ -300,23 +348,28 @@ def renoise_seed(noise_id, step):
 
 
 def causvid_latent(model, context, text, noise, scale, noise_id, timesteps=CAUSVID_TIMESTEPS):
-    """CausVid BidirectionalInferencePipeline.inference on our VACE transformer (see the module docstring)."""
+    """CausVid BidirectionalInferencePipeline.inference on our VACE transformer (see the module docstring). Precision as
+    upstream: x_t lives in the model dtype; the same rounded x_t is the DiT input and the x0 subtraction (float64, as
+    _convert_flow_pred_to_x0), x0 returns to the prediction's dtype; add_noise mixes in float32 (float32 sigma table)
+    and returns to the noise dtype (randn_like(x0))."""
     device = context.device
     scales = torch.full((len(model.config.vace_layers),), float(scale), dtype=context.dtype, device=device)
-    x = noise.to(device).float()
+    x = noise.to(device, context.dtype)
     x0 = None
     for k, t in enumerate(timesteps):
         if STOP:
             return None
         sigma = causvid_sigma(t)
-        v = model(hidden_states=x.to(context.dtype), timestep=torch.tensor([int(t)], dtype=torch.long, device=device),
+        v = model(hidden_states=x, timestep=torch.tensor([int(t)], dtype=torch.long, device=device),
                   encoder_hidden_states=text, control_hidden_states=context, control_hidden_states_scale=scales,
                   return_dict=False)[0]
-        x0 = (x.double() - sigma * v.double()).float()
+        x0 = (x.double() - sigma * v.double()).to(v.dtype)
         if k + 1 < len(timesteps):
             nxt = causvid_sigma(timesteps[k + 1])
-            eps = torch.randn(x.shape, generator=torch.Generator().manual_seed(renoise_seed(noise_id, k))).to(device)
-            x = (1 - nxt) * x0 + nxt * eps
+            # randn_like(x0) in dtype, but from the fixed CPU generator so every GPU gets the same draw
+            eps = torch.randn(x0.shape, generator=torch.Generator().manual_seed(renoise_seed(noise_id, k)))
+            eps = eps.to(device, x0.dtype)
+            x = ((1 - nxt) * x0.float() + nxt * eps.float()).to(eps.dtype)
     return x0
 
 
@@ -345,7 +398,7 @@ def sha256_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def arm_identity(name, shared, control):
+def arm_identity(name, shared, control, fed=None):
     spec = {key: value for key, value in ARMS[name].items() if key != "label"}
     identity = {"render_version": RENDER_VERSION, "arm": name, "spec": spec, "control": control,
                 "checkpoint_sha256": shared["checkpoint_sha256"], "revision": REV,
@@ -355,7 +408,10 @@ def arm_identity(name, shared, control):
         identity["text_sha256"] = shared["text_sha256"]
     if spec["sampler"] == "causvid":
         identity["causvid"] = {"repo": CAUSVID_REPO, "file": CAUSVID_FILE, "revision": CAUSVID_REV,
-                               "sha256": CAUSVID_SHA256, "timesteps": list(CAUSVID_TIMESTEPS), "shift": CAUSVID_SHIFT}
+                               "sha256": CAUSVID_SHA256, "timesteps": list(CAUSVID_TIMESTEPS), "shift": CAUSVID_SHIFT,
+                               "precision": CAUSVID_PRECISION}
+    if fed is not None:
+        identity["fed_control"] = fed
     return identity
 
 
@@ -392,6 +448,34 @@ def check_env():
 
 
 # ------------------------------------------------------------------------------------------------------------ timing
+MIG_LINE = re.compile(r"MIG\s+(\S+)\s+Device\s+\d+:\s+\(UUID:\s*(MIG-[^)\s]+)\)")
+
+
+def parse_mig(listing, visible):
+    """`nvidia-smi -L` text + CUDA_VISIBLE_DEVICES -> the MIG profile of the visible slice (e.g. "1g.18gb"), or None."""
+    found = MIG_LINE.findall(listing or "")
+    for profile, uuid in found:
+        if uuid in (visible or ""):
+            return profile
+    if len({profile for profile, _ in found}) == 1:  # the job's cgroup shows only its own slice
+        return found[0][0]
+    return "unknown of " + ",".join(sorted({profile for profile, _ in found})) if found else None
+
+
+def gpu_label(device=None):
+    """Real GPU name for every timing: torch's device name, plus the MIG profile when the job runs on a slice."""
+    if not on_gpu():
+        return "cpu"
+    name = torch.cuda.get_device_name(device)
+    try:
+        listing = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        listing = ""
+    mig = parse_mig(listing, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    memory = torch.cuda.get_device_properties(device).total_memory / 2**30
+    return f"{name} MIG {mig} ({memory:.0f} GiB)" if mig else f"{name} ({memory:.0f} GiB)"
+
+
 def summarize(values):
     values = np.asarray(values, float)
     if not len(values):
@@ -419,7 +503,8 @@ def cuda_time(fn, warmup=3, repeat=10):
 def forward_timing(model, vae, context, texts):
     """One DiT forward (VACE branch + 30 base blocks, LoRA unmerged) over 1 vs 5 latent frames; VAE decode 1/2/5 latents."""
     device, dtype = context.device, context.dtype
-    result = {"unit": "ms", "latent_hw": list(context.shape[-2:]), "forward": {}, "vae_decode": {}, "vae_encode": {}}
+    result = {"unit": "ms", "gpu": gpu_label(device), "latent_hw": list(context.shape[-2:]), "forward": {},
+              "vae_decode": {}, "vae_encode": {}}
     for frames in (1, 5):
         x = torch.randn((1, 16, frames) + tuple(context.shape[-2:]), generator=torch.Generator().manual_seed(9)).to(device)
         c = context[:, :, :frames].contiguous()
@@ -644,29 +729,31 @@ def render(a):
         del vace_base
 
     # Controls and contexts: encoded once per window, shared by every arm.
-    drives, encode_seconds = {}, []
+    drives = {}
     for scene in SCENES:
         raw, rgb, coverage, delta, source = real_inputs(CONTROL, scene, BASE_WH, "native", camera_only=False)
         selected = (raw["ok"] & ~raw["hard"]).numpy()
         plan = drive_plan(len(raw["ticks"]), selected)
-        contexts = {}
+        contexts, encode = {}, {}
         for start, _ in plan:
             sync()
             t0 = perf_counter()
             contexts[start] = encode_context(vae, *window_inputs(rgb, coverage, start))
             sync()
-            encode_seconds.append(perf_counter() - t0)
-        drives[scene] = dict(raw=raw, selected=selected, plan=plan, contexts=contexts, source=source,
+            encode[start] = perf_counter() - t0
+        drives[scene] = dict(raw=raw, selected=selected, plan=plan, contexts=contexts, encode=encode, source=source,
                              shape=rgb.shape)
         print(f"CONTEXTS {scene} ticks={len(raw['ticks'])} accepted={int(selected.sum())} windows={len(plan)}",
               flush=True)
 
     timing_path = root / "render_timing.json"
     timing = json.loads(timing_path.read_text()) if timing_path.exists() else {}
-    timing.update(device=torch.cuda.get_device_name(device) if on_gpu() else "cpu", torch=torch.__version__,
-                  dtype=str(dtype),
-                  context_encode_seconds_per_window=summarize(encode_seconds))
+    gpu = gpu_label(device)
+    timing.update(device=gpu, gpu=gpu, torch=torch.__version__, dtype=str(dtype),
+                  context_encode_seconds_per_window={scene: summarize(list(d["encode"].values()))
+                                                     for scene, d in drives.items()})
     timing.setdefault("arms", {})
+    print(f"GPU {gpu}", flush=True)
     first = next(iter(drives.values()))
     example = first["contexts"][first["plan"][0][0]]
     if not a.skip_forward_timing and on_gpu():
@@ -674,12 +761,15 @@ def render(a):
         timing["forward_timing"] = forward_timing(model, vae, example, texts)
         atomic_json(timing, timing_path)
 
-    # The teacher path must be today's sampler bit for bit (one window).
-    if "a_unipc24" in arms:
-        args = argparse.Namespace(sample_steps=24, seed=0, noise=noises[0], noise_file=NOISE, sixview=False,
+    # The teacher path must be today's sampler bit for bit (one window, same GPU, the first teacher arm's noise).
+    teachers = [name for name in arms if teacher_for(name) is None and not is_wrong_drive(name)]
+    if teachers:
+        noise_id = ARMS[teachers[0]]["noise"]
+        args = argparse.Namespace(sample_steps=24, seed=0, noise=noises[noise_id], noise_file=NOISE, sixview=False,
                                   text_neg=None, text_region=False, text_zero=None, revision=REV)
         reference = train_vace_sim.sample_rgb(model, vae, example, texts["zeros"], args)
-        mine = decode_rgb(vae, unipc_latent(model, example, texts["zeros"], 24, noises[0], REV))
+        mine = decode_rgb(vae, unipc_latent(model, example, texts["zeros"], 24, noises[noise_id], REV))
+        timing["teacher_sampler_check_arm"] = teachers[0]
         timing["teacher_sampler_bitwise_equal_to_sample_rgb"] = bool(np.array_equal(reference, mine))
         if not timing["teacher_sampler_bitwise_equal_to_sample_rgb"]:
             raise RuntimeError("unipc_latent + decode_rgb differs from train_vace_sim.sample_rgb")
@@ -692,7 +782,12 @@ def render(a):
         spec = ARMS[name]
         todo = []
         for scene in SCENES:
-            identity = arm_identity(name, shared, drives[scene]["source"])
+            fed = None
+            if spec.get("wrong_drive"):
+                fed_scene = other_scene(scene)
+                fed = {"scene": fed_scene, "control": drives[fed_scene]["source"],
+                       "windows": len(wrong_drive_windows(drives[scene]["plan"], drives[fed_scene]["plan"]))}
+            identity = arm_identity(name, shared, drives[scene]["source"], fed)
             if not reusable(root / "arms" / name / f"{scene}.pt", identity):
                 todo.append((scene, identity))
         if not todo:
@@ -709,15 +804,24 @@ def render(a):
             backbone = spec["backbone"]
             print(f"SWAPPED backbone -> {backbone}", flush=True)
         record = timing["arms"].setdefault(name, {"spec": {k: v for k, v in spec.items()}, "drives": {}})
+        record["gpu"] = gpu
         for scene, identity in todo:
             drive = drives[scene]
             raw, selected = drive["raw"], drive["selected"]
+            # (own start, own accepted indices, start of the window whose context is used) - from the other drive for x_
+            if spec.get("wrong_drive"):
+                source = drives[other_scene(scene)]
+                windows = wrong_drive_windows(drive["plan"], source["plan"])
+            else:
+                source, windows = drive, [(start, indices, start) for start, indices in drive["plan"]]
             output = np.zeros(drive["shape"], np.uint8)
-            denoise, decode = [], []
-            for start, indices in drive["plan"]:
+            rendered = np.zeros(len(selected), bool)
+            denoise, decode, encode = [], [], []
+            for start, indices, context_start in windows:
                 if STOP:
                     break
-                context = drive["contexts"][start]
+                context = source["contexts"][context_start]
+                encode.append(source["encode"][context_start])
                 sync()
                 t0 = perf_counter()
                 latent = sample_latent(spec, model, context, texts, noises)
@@ -730,20 +834,24 @@ def render(a):
                 denoise.append(t1 - t0)
                 decode.append(perf_counter() - t1)
                 output[indices] = rgb[np.array(indices) - start]
+                rendered[indices] = True
             if STOP:
                 break
             atomic_torch_save(raw | {
                 "rgb": torch.from_numpy(output[:, CROP:].copy()).permute(0, 3, 1, 2).contiguous(),
-                "crop_top": CROP, "identity": identity, "label": spec["label"], "method": f"live-step1-{name}",
+                "rendered": torch.from_numpy(rendered), "crop_top": CROP, "identity": identity, "label": spec["label"],
+                "method": f"live-step1-{name}",
             }, root / "arms" / name / f"{scene}.pt")
-            accepted = int(selected.sum())
+            accepted = int(rendered.sum())  # == selected.sum() except for a truncated wrong-drive arm
             record["drives"][scene] = {
-                "windows": len(drive["plan"]), "accepted": accepted, "denoise_s_per_window": summarize(denoise),
-                "decode_s_per_window": summarize(decode),
-                "forwards_per_window": spec["steps"],
-                "s_per_window_incl_encode": float(np.mean(denoise) + np.mean(decode) + np.mean(encode_seconds)),
-                "s_per_accepted_frame": float((sum(denoise) + sum(decode)) / accepted),
+                "gpu": gpu, "windows": len(windows), "accepted": accepted,
+                "encode_s_per_window": summarize(encode), "denoise_s_per_window": summarize(denoise),
+                "decode_s_per_window": summarize(decode), "forwards_per_window": spec["steps"],
+                "s_per_window_incl_encode": float(np.mean(encode) + np.mean(denoise) + np.mean(decode)),
+                "s_per_accepted_frame": float((sum(encode) + sum(denoise) + sum(decode)) / accepted),
             }
+            if spec.get("wrong_drive"):
+                record["drives"][scene]["fed_scene"] = other_scene(scene)
             atomic_json(timing, timing_path)
             print(f"ARM {name} {scene} denoise median {np.median(denoise):.3f}s decode {np.median(decode):.3f}s "
                   f"per window ({len(denoise)} windows)", flush=True)
@@ -843,6 +951,45 @@ def frame_metrics(frames, teacher, selected, control=None, covered=None):
     return result
 
 
+TEACHER_PARITY_MAE = 1.0  # 0-255 units (1/255): an H200 MIG slice and an A6000 differ by ~0.4/255 on the same inputs
+
+
+def fed_control(rgb, coverage, own_plan, fed_plan, n_ticks):
+    """What a wrong-drive arm was fed, on this drive's timeline (full 288-row frames): control [n, H, W, 3] uint8,
+    coverage [n, H, W] bool and the ticks it rendered."""
+    control = np.zeros((n_ticks,) + rgb.shape[1:], np.uint8)
+    covered = np.zeros((n_ticks,) + coverage.shape[1:], bool)
+    rendered = np.zeros(n_ticks, bool)
+    for start, indices, fed_start in wrong_drive_windows(own_plan, fed_plan):
+        clip_rgb, clip_coverage = window_inputs(rgb, coverage, fed_start)
+        offsets = np.array(indices) - start
+        control[indices], covered[indices], rendered[indices] = clip_rgb[offsets], clip_coverage[offsets], True
+    return control, covered, rendered
+
+
+def quadrant(rgb, coverage, crop):
+    return (torch.from_numpy(rgb[:, crop:].copy()).permute(0, 3, 1, 2),
+            torch.from_numpy(coverage[:, crop:].copy()).float())
+
+
+def teacher_parity(old, teacher, selected, path):
+    """Today's 24-step eval vs this run's teacher: equal up to TEACHER_PARITY_MAE (GPU types differ slightly)."""
+    entry = {"path": str(path), "tolerance_mae": TEACHER_PARITY_MAE}
+    if old.shape != teacher.shape:
+        return entry | {"within_tolerance": False, "error": f"shape {tuple(old.shape)} != {tuple(teacher.shape)}"}
+    idx = np.flatnonzero(selected)
+    diff = (old[idx].float() - teacher[idx].float()).abs()
+    mae = diff.mean().item()
+    return entry | {"mae": mae, "max_abs": diff.max().item(), "identical": bool(torch.equal(old[idx], teacher[idx])),
+                    "within_tolerance": mae <= TEACHER_PARITY_MAE}
+
+
+def numeric_means(drives):
+    values = list(drives.values())
+    return {key: float(np.mean([d[key] for d in values])) for key in values[0]
+            if all(key in d for d in values) and all(isinstance(d[key], (int, float)) for d in values)}
+
+
 def report(a):
     from mrv.chase_wh import BASE_WH
     from mrv.guide import CROP
@@ -856,35 +1003,81 @@ def report(a):
         fcntl.flock(lock, fcntl.LOCK_EX)
         summary = {"arms": {}, "notes": [
             "metrics on accepted ticks of the output quadrant (rows 32: of the 512x288 render, as saved by render_real)",
+            "every *_vs_teacher metric is against the 24-step teacher from the SAME starting noise ('teacher' per arm)",
             "edge_energy_ratio_vs_teacher < 1 = softer than the 24-step teacher",
             "frame_change = mean |frame t+1 - frame t| (0-255): flicker / motion",
+            "x_<arm> (wrong-drive control): follows its control if mae_vs_fed_control_on_covered is near the candidate's "
+            "candidate_mae_vs_own_control_on_covered and mae_vs_own_control_on_covered / mae_vs_candidate are large",
+            f"teacher_vs_existing_eval passes at MAE <= {TEACHER_PARITY_MAE}/255 (exact equality needs the same GPU type)",
             f"CausVid licence: {CAUSVID_LICENSE}"]}
+        problems = []
         names = [name for name in ARMS if all((root / "arms" / name / f"{s}.pt").exists() for s in SCENES)]
         missing = [name for name in a.arms if name not in names]
         if missing:
             print(f"REPORT_INCOMPLETE missing arms {missing}", flush=True)
+        inputs = {}
         for scene in SCENES:
             raw, rgb, coverage, _, _ = real_inputs(CONTROL, scene, BASE_WH, "native", camera_only=False)
             selected = (raw["ok"] & ~raw["hard"]).numpy()
-            control = torch.from_numpy(rgb[:, CROP:].copy()).permute(0, 3, 1, 2)
-            covered = torch.from_numpy(coverage[:, CROP:].copy()).float()
+            inputs[scene] = dict(raw=raw, rgb=rgb, coverage=coverage, selected=selected,
+                                 plan=drive_plan(len(raw["ticks"]), selected))
+        for scene in SCENES:
+            raw, selected = inputs[scene]["raw"], inputs[scene]["selected"]
+            control, covered = quadrant(inputs[scene]["rgb"], inputs[scene]["coverage"], CROP)
             outputs = {name: torch.load(root / "arms" / name / f"{scene}.pt", map_location="cpu",
                                         weights_only=True) for name in names}
-            teacher = outputs.get("a_unipc24", {}).get("rgb")
+            fed = None
+            if any(is_wrong_drive(name) for name in names):
+                other = inputs[other_scene(scene)]
+                fed_rgb, fed_cov, fed_rendered = fed_control(other["rgb"], other["coverage"], inputs[scene]["plan"],
+                                                             other["plan"], len(selected))
+                fed = dict(zip(("control", "covered"), quadrant(fed_rgb, fed_cov, CROP)), rendered=fed_rendered,
+                           scene=other_scene(scene))
             reference = Path(str(TEACHER_EVAL).format(scene=scene))
-            if teacher is not None and reference.exists():  # today's render, made before identities were recorded
+            if "a_unipc24" in outputs and reference.exists():  # today's render, made before identities were recorded
                 old = torch.load(reference, map_location="cpu", weights_only=True)["rgb"]
-                if old.shape == teacher.shape:
-                    idx = np.flatnonzero(selected)
-                    summary.setdefault("teacher_vs_existing_eval", {})[scene] = {
-                        "path": str(reference), "mae": (old[idx].float() - teacher[idx].float()).abs().mean().item(),
-                        "identical": bool(torch.equal(old[idx], teacher[idx]))}
+                entry = teacher_parity(old, outputs["a_unipc24"]["rgb"], selected, reference)
+                summary.setdefault("teacher_vs_existing_eval", {})[scene] = entry
+                if not entry["within_tolerance"]:
+                    problems.append(f"{scene}: a_unipc24 differs from {reference} beyond MAE {TEACHER_PARITY_MAE} "
+                                    f"({entry.get('mae', entry.get('error'))})")
             for name, saved in outputs.items():
                 if not torch.equal(saved["ticks"], raw["ticks"]):
                     raise ValueError(f"{name} {scene}: tick timeline differs from the control")
                 row = summary["arms"].setdefault(name, {"label": ARMS[name]["label"], "drives": {}})
-                row["drives"][scene] = frame_metrics(saved["rgb"], None if name == "a_unipc24" else teacher,
-                                                     selected, control, covered)
+                if is_wrong_drive(name):
+                    rendered = saved["rendered"].numpy() if "rendered" in saved else fed["rendered"]
+                    if not np.array_equal(rendered, fed["rendered"]):
+                        problems.append(f"{name} {scene}: rendered ticks differ from the wrong-drive window map")
+                    keep = selected & rendered
+                    metrics = frame_metrics(saved["rgb"], None, keep, fed["control"], fed["covered"])
+                    metrics["mae_vs_fed_control_on_covered"] = metrics.pop("mae_vs_control_on_covered")
+                    metrics["mae_vs_own_control_on_covered"] = frame_metrics(
+                        saved["rgb"], None, keep, control, covered)["mae_vs_control_on_covered"]
+                    candidate = name[len("x_"):]
+                    if candidate in outputs:
+                        vs = frame_metrics(saved["rgb"], outputs[candidate]["rgb"], keep)
+                        metrics["mae_vs_candidate"] = vs["mae_vs_teacher"]
+                        metrics["psnr_vs_candidate_db"] = vs["psnr_vs_teacher_db"]
+                        metrics["candidate_mae_vs_own_control_on_covered"] = frame_metrics(
+                            outputs[candidate]["rgb"], None, keep, control, covered)["mae_vs_control_on_covered"]
+                    metrics["ticks_scored"] = int(keep.sum())
+                    row.update(candidate=candidate)
+                    row.setdefault("fed_from", {})[scene] = fed["scene"]
+                    row["drives"][scene] = metrics
+                else:
+                    teacher_name, teacher = teacher_for(name), None
+                    if teacher_name in outputs:
+                        mine = saved["identity"].get("noise_sha256")
+                        theirs = outputs[teacher_name]["identity"].get("noise_sha256")
+                        if mine is None or mine != theirs:
+                            problems.append(f"{name} {scene}: noise {mine} != its teacher {teacher_name}'s {theirs}")
+                        else:
+                            teacher = outputs[teacher_name]["rgb"]
+                    elif teacher_name is not None:
+                        print(f"REPORT {name}: teacher {teacher_name} not rendered here: no *_vs_teacher", flush=True)
+                    row["teacher"] = teacher_name if teacher is not None else None
+                    row["drives"][scene] = frame_metrics(saved["rgb"], teacher, selected, control, covered)
                 path = compare / f"{scene}_{name}.mp4"
                 source = root / "arms" / name / f"{scene}.pt"
                 if not path.exists() or path.stat().st_mtime < source.stat().st_mtime:
@@ -892,8 +1085,13 @@ def report(a):
                     write_mp4((tile(frames[j], f"{scene} t{int(raw['ticks'][i]):04d} | {ARMS[name]['label']}")
                                for i, j in held_indices(selected)), path)
             if names:
-                panels = [("FF-GS clean control (input)", control.permute(0, 2, 3, 1).numpy())] + [
-                    (ARMS[name]["label"], outputs[name]["rgb"].permute(0, 2, 3, 1).numpy()) for name in names]
+                panels = [("FF-GS clean control (input)", control.permute(0, 2, 3, 1).numpy())]
+                for name in names:
+                    if is_wrong_drive(name):
+                        panels.append((f"control FED to x_ (from {fed['scene']}, first "
+                                       f"{len(wrong_drive_windows(inputs[scene]['plan'], inputs[fed['scene']]['plan']))}"
+                                       f" windows)", fed["control"].permute(0, 2, 3, 1).numpy()))
+                    panels.append((ARMS[name]["label"], outputs[name]["rgb"].permute(0, 2, 3, 1).numpy()))
                 columns = 3
 
                 def sheet(i, j):
@@ -913,20 +1111,25 @@ def report(a):
                 sheet(middle, middle).save(compare / f"{scene}_mid.jpg", quality=92)
             print(f"REPORT {scene} arms={len(names)}", flush=True)
         for name, row in summary["arms"].items():
-            values = [d for d in row["drives"].values()]
-            row["mean"] = {key: float(np.mean([d[key] for d in values])) for key in values[0]
-                           if all(key in d for d in values)}
+            row["mean"] = numeric_means(row["drives"])
+        summary["problems"] = problems
         atomic_json(summary, compare / "summary.json")
-        timing = {"note": "seconds unless a field says ms; A6000 unless 'device' says otherwise"}
+        timing = {}
         for key, path in (("render", root / "render_timing.json"), ("splat_profile", root / "splat_profile.json"),
                           ("parity", root / "parity.json")):
             if path.exists():
                 timing[key] = json.loads(path.read_text())
+        timing["note"] = (f"seconds unless a field says ms; DiT / VAE / encode timings ran on "
+                          f"{timing.get('render', {}).get('gpu') or timing.get('render', {}).get('device', 'n/a')}, "
+                          f"the splat front end on {timing.get('splat_profile', {}).get('device', 'n/a')}; "
+                          f"s_per_accepted_frame includes that drive's own context encodes")
         timing["derived"] = derived_estimates(timing)
         atomic_json(timing, compare / "timing.json")
         if (root / "parity.json").exists():
             atomic_json(json.loads((root / "parity.json").read_text()), compare / "parity.json")
         print(f"REPORT_DONE {compare} complete={not missing}", flush=True)
+        if problems:
+            raise SystemExit("REPORT_FAILED: " + "; ".join(problems))
 
 
 def derived_estimates(timing):
@@ -934,6 +1137,7 @@ def derived_estimates(timing):
     out = {}
     forward = timing.get("render", {}).get("forward_timing")
     if forward:
+        out["dit_gpu"] = forward.get("gpu") or timing["render"].get("device")
         f = forward["forward"]
         one, five = f.get("1_latent_text_zeros"), f.get("5_latent_text_zeros")
         dec = forward["vae_decode"]
@@ -949,11 +1153,15 @@ def derived_estimates(timing):
                 chunk = steps * one["median"] + marginal
                 out[f"chunk_ms_{steps}step_1latent_4frames_estimate"] = chunk
                 out[f"fps_{steps}step_1latent_estimate"] = 4000 / chunk
-        out["note"] = ("chunk = steps x one 1-latent forward (no KV cache: a causal model also attends to history, so "
-                       "this is a lower bound) + one marginal latent decode; excludes the splat front end and encode")
+        out["note"] = ("chunk = steps x one 1-latent forward on dit_gpu (no KV cache: a causal model also attends to "
+                       "history, so this is a lower bound) + one marginal latent decode; excludes the splat front end "
+                       "and encode")
     profile = timing.get("splat_profile")
-    if profile and "total_ms" in profile:
-        out["splat_front_end_ms_per_tick_median"] = profile["total_ms"]["median"]
+    if profile and "exporter_tick_ms" in profile:
+        # the front end as the export runs it (model.batch + chase_frame with coverage), not the per-stage sum
+        out["splat_front_end_ms_per_tick_median"] = profile["exporter_tick_ms"]["median"]
+        out["splat_front_end_ms_per_tick_p95"] = profile["exporter_tick_ms"].get("p95")
+        out["splat_front_end_gpu"] = profile.get("device")
     return out
 
 
@@ -1102,7 +1310,27 @@ def self_test():
     STOP = True
     assert causvid_latent(Oracle(), context, text, noise, 1.0, 0) is None
     STOP = False
-    print("SELFTEST CausVid sampler: t = [1000, 757, 522] as ints, x0 = x_t - sigma v, re-noise to the next sigma", flush=True)
+    # bf16 (the GPU dtype): upstream wan_wrapper / bidirectional_inference precision, step by step
+    seen = []
+
+    class Bf16Oracle(Oracle):
+        def forward(self, hidden_states, timestep, encoder_hidden_states, control_hidden_states,
+                    control_hidden_states_scale, return_dict):
+            seen.append(hidden_states.clone())
+            return ((hidden_states.float() * 0.37 - 0.11).bfloat16(),)
+
+    out = causvid_latent(Bf16Oracle(), context.bfloat16(), text.bfloat16(), noise, 1.0, 1)
+    assert all(h.dtype == torch.bfloat16 for h in seen) and torch.equal(seen[0], noise.bfloat16())
+    for k, t in enumerate(CAUSVID_TIMESTEPS):
+        v = (seen[k].float() * 0.37 - 0.11).bfloat16()
+        x0 = (seen[k].double() - causvid_sigma(t) * v.double()).bfloat16()  # the SAME rounded x_t as the input
+        if k + 1 < len(CAUSVID_TIMESTEPS):
+            nxt = causvid_sigma(CAUSVID_TIMESTEPS[k + 1])
+            eps = torch.randn(x0.shape, generator=torch.Generator().manual_seed(renoise_seed(1, k))).bfloat16()
+            assert torch.equal(seen[k + 1], ((1 - nxt) * x0.float() + nxt * eps.float()).bfloat16()), k
+    assert out.dtype == torch.bfloat16 and torch.equal(out, x0)
+    print("SELFTEST CausVid sampler: t = [1000, 757, 522] as ints, x0 = x_t - sigma v, re-noise to the next sigma; "
+          "bf16 path == upstream precision step by step", flush=True)
 
     # 4. identities: reuse only on an exact match, refuse otherwise; arms ordered VACE first
     with TemporaryDirectory() as temporary:
@@ -1112,6 +1340,9 @@ def self_test():
         identity = arm_identity("c_cv3_pos2_s07", shared, {"control_sha256": "k"})
         assert identity["causvid"]["timesteps"] == [1000, 757, 522] and identity["text_sha256"] == "t"
         assert "text_sha256" not in arm_identity("b_unipc4", shared, {})
+        assert identity["causvid"]["precision"] == CAUSVID_PRECISION
+        x_identity = arm_identity("x_b_unipc4", shared, {"control_sha256": "k"}, {"scene": SCENES[1], "windows": 2})
+        assert x_identity["spec"]["wrong_drive"] and x_identity["fed_control"]["windows"] == 2
         assert not reusable(path, identity)
         atomic_torch_save({"identity": identity}, path)
         assert reusable(path, identity)
@@ -1147,6 +1378,41 @@ def self_test():
         finally:
             CAUSVID_SHA256 = saved_sha
     assert ordered(["c_cv3_zeros_s07", "a_unipc24_n1", "b_unipc4"]) == ["b_unipc4", "a_unipc24_n1", "c_cv3_zeros_s07"]
+    # teachers by noise; follow-up arm set; wrong-drive window map; MIG label; teacher-parity tolerance
+    assert teacher_for("b_unipc4") == "a_unipc24" and teacher_for("c_cv3_pos2_s10_n1") == "a_unipc24_n1"
+    assert teacher_for("a_unipc24") is None and teacher_for("a_unipc24_n1") is None
+    assert teacher_for("x_c_cv3_zeros_s10") is None and teacher_for("b_unipc4_n1") == "a_unipc24_n1"
+    assert not set(DEFAULT_ARMS) & {n for n in ARMS if n.endswith("_n1") or n.startswith("x_")}
+    assert follow_up_arms("c_cv3_zeros_s13") == ["a_unipc24_n1", "b_unipc4_n1", "c_cv3_zeros_s10_n1",
+                                                 "c_cv3_pos2_s10_n1", "c_cv3_zeros_s13", "x_c_cv3_zeros_s13"]
+    assert follow_up_arms("b_unipc4_n1") == ["a_unipc24_n1", "b_unipc4_n1", "c_cv3_zeros_s10_n1", "c_cv3_pos2_s10_n1",
+                                             "x_b_unipc4_n1"]
+    for bad in ("x_b_unipc4", "nope"):
+        try:
+            follow_up_arms(bad)
+            raise AssertionError(f"candidate {bad} must be refused")
+        except ValueError:
+            pass
+    own, fed = [(0, [0, 1, 2]), (8, [8, 9]), (16, [16])], [(0, [0, 3]), (8, [9])]
+    assert wrong_drive_windows(own, fed) == [(0, [0, 1, 2], 0), (8, [8, 9], 8)]
+    assert wrong_drive_windows(fed, own) == [(0, [0, 3], 0), (8, [9], 8)]
+    rgb = np.arange(10)[:, None, None, None].repeat(2, 1).repeat(2, 2).repeat(3, 3).astype(np.uint8)
+    control, covered, rendered = fed_control(rgb, np.ones((10, 2, 2), bool), [(0, [1, 3]), (4, [5])], [(2, [2])], 6)
+    assert rendered.tolist() == [False, True, False, True, False, False] and control[3, 0, 0, 0] == 5  # 2 + (3 - 0)
+    assert not control[5].any() and covered[1].all() and not covered[0].any()
+    listing = ("GPU 0: NVIDIA H200 (UUID: GPU-1)\n  MIG 1g.18gb     Device  0: (UUID: MIG-aaa)\n"
+               "  MIG 3g.71gb     Device  1: (UUID: MIG-bbb)\n")
+    assert parse_mig(listing, "MIG-bbb") == "3g.71gb" and parse_mig(listing, "0").startswith("unknown")
+    assert parse_mig(listing.split("\n  MIG 3g")[0], "0") == "1g.18gb" and parse_mig("GPU 0: A6000", "0") is None
+    teacher = torch.full((4, 3, 8, 8), 100, dtype=torch.uint8)
+    near, far = teacher.clone(), teacher + 2
+    near[..., ::2] += 1  # MAE 0.5: what an A6000 vs MIG rerun looks like
+    sel = np.array([True, True, False, True])
+    assert teacher_parity(near, teacher, sel, "p")["within_tolerance"] and not teacher_parity(near, teacher, sel, "p")["identical"]
+    assert not teacher_parity(far, teacher, sel, "p")["within_tolerance"]
+    assert not teacher_parity(teacher[:2], teacher, sel, "p")["within_tolerance"]
+    assert derived_estimates({"splat_profile": {"total_ms": {"median": 1.0}, "exporter_tick_ms": {"median": 7.0, "p95": 9.0},
+                                                "device": "A6000"}})["splat_front_end_ms_per_tick_median"] == 7.0
     m = frame_metrics(torch.full((4, 3, 8, 8), 10, dtype=torch.uint8), torch.full((4, 3, 8, 8), 12, dtype=torch.uint8),
                       np.array([True, True, False, True]))
     assert abs(m["mae_vs_teacher"] - 2) < 1e-6 and m["frame_change_mean"] == 0
@@ -1190,7 +1456,8 @@ def fake_pipeline_test():
                            temperal_downsample=[False, True, True]).eval()
     saved_globals = {k: globals()[k] for k in ("DEVICE", "SCHEDULER", "NOISE", "TEXT", "CONTROL", "TEACHER_EVAL",
                                                "load_vace_with_lora", "load_causvid", "causvid_path", "t2v_index")}
-    saved_modules = (train_vace_sim.load_codec, train_vace_sim.UniPCMultistepScheduler, vace_aligned.real_inputs)
+    saved_modules = (train_vace_sim.load_codec, train_vace_sim.UniPCMultistepScheduler, vace_aligned.real_inputs,
+                     vace_aligned.fixed_noise)
     with TemporaryDirectory() as temporary:
         tmp = Path(temporary)
         torch.save(torch.randn(1, 16, 5, 8, 8, generator=torch.Generator().manual_seed(1)), tmp / "noise.pt")
@@ -1205,6 +1472,8 @@ def fake_pipeline_test():
         train_vace_sim.load_codec = lambda *args, **kwargs: vae
         train_vace_sim.UniPCMultistepScheduler = OfflineUniPC
         vace_aligned.real_inputs = fake_inputs
+        vace_aligned.fixed_noise = lambda render_wh, seed: torch.randn(  # the fake drives' latent size
+            1, 16, 5, 8, 8, generator=torch.Generator().manual_seed(seed))
         try:
             a = argparse.Namespace(root=tmp / "live", arms=list(DEFAULT_ARMS), skip_forward_timing=True)
             render(a)
@@ -1220,6 +1489,13 @@ def fake_pipeline_test():
             assert timing["teacher_sampler_bitwise_equal_to_sample_rgb"] and set(timing["arms"]) == set(DEFAULT_ARMS)
             assert timing["arms"]["b_unipc4"]["drives"][SCENES[1]]["windows"] == 1
             assert timing["arms"]["a_unipc24"]["drives"][SCENES[0]]["windows"] == 2
+            for scene, windows in zip(SCENES, (2, 1)):  # each drive is charged its own encodes, in the per-frame cost
+                d = timing["arms"]["b_unipc4"]["drives"][scene]
+                assert d["encode_s_per_window"]["n"] == windows and d["gpu"] == "cpu"
+                total = sum(d[k]["mean"] * d[k]["n"] for k in ("encode_s_per_window", "denoise_s_per_window",
+                                                                 "decode_s_per_window"))
+                assert abs(d["s_per_accepted_frame"] - total / d["accepted"]) < 1e-9
+            assert set(timing["context_encode_seconds_per_window"]) == set(SCENES) and timing["gpu"] == "cpu"
             parity = json.loads((tmp / "live" / "parity.json").read_text())
             assert "error" not in parity and "unavailable" in parity["t2v"]
             stamps = {k: v.stat().st_mtime_ns for k, v in outputs.items()}
@@ -1234,9 +1510,69 @@ def fake_pipeline_test():
             assert set(summary["arms"]) == set(DEFAULT_ARMS)
             assert "mae_vs_teacher" in summary["arms"]["b_unipc4"]["mean"]
             assert json.loads((compare / "timing.json").read_text())["render"]["arms"]
+            assert summary["arms"]["b_unipc4"]["teacher"] == "a_unipc24" and summary["problems"] == []
             mtime = (compare / f"{SCENES[0]}_side_by_side.mp4").stat().st_mtime_ns
             report(a)  # nothing changed: the side-by-side is not re-encoded
             assert mtime == (compare / f"{SCENES[0]}_side_by_side.mp4").stat().st_mtime_ns
+
+            # teacher parity vs "today's eval": ~0.5/255 (another GPU type) passes, 3/255 fails the report
+            TEACHER_EVAL = tmp / "eval-{scene}.pt"
+            for scene in SCENES:
+                teacher = torch.load(outputs["a_unipc24", scene], weights_only=True)["rgb"]
+                near = teacher.clone()
+                near[..., ::2] = (near[..., ::2].int() + 1).clamp(max=255).byte()
+                torch.save({"rgb": near}, tmp / f"eval-{scene}.pt")
+            report(a)
+            parity_rows = json.loads((compare / "summary.json").read_text())["teacher_vs_existing_eval"]
+            assert all(r["within_tolerance"] and not r["identical"] and 0 < r["mae"] <= 0.5 for r in parity_rows.values())
+            torch.save({"rgb": torch.load(outputs["a_unipc24", SCENES[1]], weights_only=True)["rgb"] // 2},
+                       tmp / f"eval-{SCENES[1]}.pt")
+            try:
+                report(a)
+                raise AssertionError("a teacher beyond the tolerance must fail the report")
+            except SystemExit as error:
+                assert "REPORT_FAILED" in str(error) and SCENES[1] in str(error)
+            TEACHER_EVAL = tmp / "none-{scene}"
+
+            # follow-up: second-seed arms scored against the second-seed teacher, the candidate + its wrong-drive arm
+            f = argparse.Namespace(root=tmp / "follow", arms=follow_up_arms("c_cv3_zeros_s10"), skip_forward_timing=True)
+            render(f)
+            ftiming = json.loads((tmp / "follow" / "render_timing.json").read_text())
+            assert ftiming["teacher_sampler_check_arm"] == "a_unipc24_n1"
+            assert ftiming["arms"]["x_c_cv3_zeros_s10"]["drives"][SCENES[0]]["windows"] == 1  # truncated to 1 window
+            x0 = torch.load(tmp / "follow" / "arms" / "x_c_cv3_zeros_s10" / f"{SCENES[0]}.pt", weights_only=True)
+            cand = torch.load(tmp / "follow" / "arms" / "c_cv3_zeros_s10" / f"{SCENES[0]}.pt", weights_only=True)
+            assert x0["identity"]["fed_control"] == {"scene": SCENES[1], "control": {"control_sha256": f"fake-{SCENES[1]}",
+                                                     "geometry_mode": "x"}, "windows": 1}
+            r = x0["rendered"].numpy()
+            assert r.any() and not r.all() and not x0["rgb"][~r].any()
+            assert not torch.equal(x0["rgb"][r], cand["rgb"][r])  # other control -> other pixels
+            n1 = torch.load(tmp / "follow" / "arms" / "a_unipc24_n1" / f"{SCENES[0]}.pt", weights_only=True)
+            assert n1["identity"]["noise_sha256"].startswith("fixed_noise(512x288, seed 1)")
+            report(f)
+            fsummary = json.loads((tmp / "follow" / "compare" / "summary.json").read_text())
+            assert fsummary["problems"] == [] and set(fsummary["arms"]) == set(f.arms)
+            assert fsummary["arms"]["c_cv3_zeros_s10_n1"]["teacher"] == "a_unipc24_n1"
+            assert "mae_vs_teacher" in fsummary["arms"]["b_unipc4_n1"]["mean"]
+            assert fsummary["arms"]["c_cv3_zeros_s10"]["teacher"] is None  # its noise-0 teacher is not in this root
+            assert "mae_vs_teacher" not in fsummary["arms"]["c_cv3_zeros_s10"]["mean"]
+            xrow = fsummary["arms"]["x_c_cv3_zeros_s10"]
+            assert xrow["candidate"] == "c_cv3_zeros_s10" and xrow["fed_from"] == {SCENES[0]: SCENES[1], SCENES[1]: SCENES[0]}
+            for key in ("mae_vs_fed_control_on_covered", "mae_vs_own_control_on_covered", "mae_vs_candidate",
+                        "candidate_mae_vs_own_control_on_covered"):
+                assert key in xrow["mean"], key
+            assert xrow["drives"][SCENES[0]]["ticks_scored"] == int(r.sum())
+            assert (tmp / "follow" / "compare" / f"{SCENES[1]}_side_by_side.mp4").stat().st_size > 0
+            # a second-seed arm whose teacher was made from another noise is refused
+            bad = tmp / "follow" / "arms" / "a_unipc24_n1" / f"{SCENES[0]}.pt"
+            payload = torch.load(bad, weights_only=True)
+            payload["identity"]["noise_sha256"] = "something else"
+            torch.save(payload, bad)
+            try:
+                report(f)
+                raise AssertionError("a teacher from another noise must fail the report")
+            except SystemExit as error:
+                assert "REPORT_FAILED" in str(error) and "noise" in str(error)
 
             def broken(path, root):
                 raise ValueError("format mismatch")
@@ -1253,24 +1589,39 @@ def fake_pipeline_test():
             assert "format mismatch" in json.loads((tmp / "partial" / "parity.json").read_text())["error"]
         finally:
             globals().update(saved_globals)
-            train_vace_sim.load_codec, train_vace_sim.UniPCMultistepScheduler, vace_aligned.real_inputs = saved_modules
-    print("SELFTEST fake end-to-end: render, full reuse, report (MP4s, metrics), CausVid failure -> (a)/(b) only", flush=True)
+            (train_vace_sim.load_codec, train_vace_sim.UniPCMultistepScheduler, vace_aligned.real_inputs,
+             vace_aligned.fixed_noise) = saved_modules
+    print("SELFTEST fake end-to-end: render, full reuse, report (MP4s, metrics, teacher tolerance), follow-up (teacher "
+          "per noise, wrong-drive arm, noise mismatch refused), CausVid failure -> (a)/(b) only", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("stage", choices=("render", "report", "self-test", "arms", "verify-causvid"))
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
-    parser.add_argument("--arms", nargs="+", choices=list(ARMS), default=list(DEFAULT_ARMS))
+    parser.add_argument("--arms", nargs="+", choices=list(ARMS), default=None)
+    parser.add_argument("--follow-up", action="store_true",
+                        help="the second-seed + wrong-drive arm set (needs --candidate; not with --arms)")
+    parser.add_argument("--candidate", choices=list(CANDIDATES), help="the arm the wrong-drive control x_ARM tests")
     parser.add_argument("--skip-forward-timing", action="store_true")
     a = parser.parse_args()
+    if a.follow_up:
+        if not a.candidate or a.arms:
+            parser.error("--follow-up needs --candidate ARM and takes no --arms")
+        a.arms = follow_up_arms(a.candidate)
+    elif a.candidate:
+        parser.error("--candidate only with --follow-up (or name x_ARM in --arms)")
+    a.arms = a.arms or list(DEFAULT_ARMS)
     signal.signal(signal.SIGUSR1, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     if a.stage == "self-test":
         self_test()
     elif a.stage == "arms":
+        if a.follow_up:
+            print("FOLLOW_UP_ARMS " + " ".join(a.arms))
+            return
         for name, spec in ARMS.items():
-            print(f"{name:20s} {'default' if name in DEFAULT_ARMS else 'opt-in ':8s} {spec['label']}")
+            print(f"{name:24s} {'default' if name in DEFAULT_ARMS else 'opt-in ':8s} {spec['label']}")
     elif a.stage == "verify-causvid":
         verify_causvid(a.root)
     elif a.stage == "render":

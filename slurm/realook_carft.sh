@@ -131,8 +131,9 @@ case "${1:-}" in
     fi
     if [[ "$what" == train || "$what" == all ]]; then
       steps="${3:-3000}"
+      # --requeue: on the pre-timeout USR1 the job saves a partial checkpoint and requeues itself (same id, resumes)
       train=$(submit_job mrv-realook-carft-train "${after[@]}" --gres="gpu:$gpu:1" --cpus-per-task=4 --mem=64G \
-        --time=12:00:00 slurm/realook_carft.sh train "$steps")
+        --time=12:00:00 --requeue --open-mode=append slurm/realook_carft.sh train "$steps")
       echo "SUBMITTED train=$train steps=$steps (watcher: nohup bash slurm/realook_carft_watch.sh $train $steps > $root/watch.log 2>&1 &)"
     fi
     ;;
@@ -159,14 +160,45 @@ case "${1:-}" in
     need_code
     py cache-check
     shopt -s nullglob
+    steps="${2:-3000}"
+    latest_step() { local c=("$fit"/checkpoint-*.pt); (( ${#c[@]} )) || { echo 0; return; }
+                    c=${c[-1]##*/checkpoint-}; echo $((10#${c%.pt})); }
     ckpts=("$fit"/checkpoint-*.pt)
     resume=()
     (( ${#ckpts[@]} )) && resume=(--checkpoint "${ckpts[-1]}")
+    from=$(latest_step)
+    echo "train: start at step $from of $steps (restart ${SLURM_RESTART_COUNT:-0}) $(date -u +%FT%TZ)"
     .venv/bin/python -P -u "$code/train_vace_sim.py" train --aligned-sim runs/vace_aligned/sim \
       --photo-cache "$cache" --bind-cache-content --init-checkpoint "$init" "${resume[@]}" --lr 3e-5 --warmup 100 --grad-accum 4 \
-      --revision "$rev" --out "$fit" --steps "${2:-3000}" --save_every 250 --skip-previews &
+      --revision "$rev" --out "$fit" --steps "$steps" --save_every 250 --skip-previews &
     pid=$!
-    trap 'kill -USR1 "$pid"; wait "$pid"; exit 0' USR1
+    on_usr1() {  # pre-timeout: the trainer saves checkpoint-<current step>.pt and exits 0; then requeue to resume
+      local rc=0 now
+      kill -USR1 "$pid" 2>/dev/null || true
+      wait "$pid" || rc=$?
+      now=$(latest_step)
+      if (( rc != 0 )); then echo "USR1: trainer exited $rc (no clean partial save): not requeueing" >&2; exit "$rc"; fi
+      (( now >= steps )) && { echo "USR1: training reached $now/$steps"; exit 0; }
+      if (( now <= from )); then echo "USR1: no progress past step $from: not requeueing" >&2; exit 75; fi
+      if (( ${SLURM_RESTART_COUNT:-0} >= ${MRV_CARFT_MAX_REQUEUES:-6} )); then
+        echo "USR1: already requeued ${SLURM_RESTART_COUNT} times: not requeueing" >&2; exit 75; fi
+      echo "USR1: partial checkpoint $now/$steps saved; requeueing $SLURM_JOB_ID $(date -u +%FT%TZ)"
+      scontrol requeue "$SLURM_JOB_ID" && exit 0
+      # requeue refused: submit a continuation and record it; the watcher follows the newest train id in the ledger
+      local id
+      if id=$(sbatch --parsable --export=ALL --partition=Teaching --exclude=damnii10,damnii11 -J mrv-realook-carft-train \
+              --gres="gpu:$gpu:1" --cpus-per-task=4 --mem=64G --time=12:00:00 --requeue --open-mode=append \
+              slurm/realook_carft.sh train "$steps"); then
+        id=${id%%;*}
+        printf '%s\t%s\t%s\t%s\n' "continue-$SLURM_JOB_ID" "$(date -u +%FT%TZ)" mrv-realook-carft-train "$id" \
+          >> "$root/jobs.tsv"
+        echo "USR1: requeue refused; continuation $id submitted"
+        exit 0
+      fi
+      echo "USR1: requeue and continuation both failed: resubmit train by hand" >&2
+      exit 75
+    }
+    trap on_usr1 USR1
     wait "$pid"
     ;;
   eval)   # the probe's render stage on its own hints / tracks / meshes, with checkpoint STEP; then the 6-panel report

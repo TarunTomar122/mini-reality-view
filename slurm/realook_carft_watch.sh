@@ -9,7 +9,11 @@
 # fit-carft2/checkpoint-N.pt. A failed eval (or a COMPLETED one without that report) is resubmitted once; a step
 # that failed twice is EXHAUSTED, never success. At most $MRV_CARFT_EVALS (default 2) evals open at a time.
 # Exit 0 only when training COMPLETED and every step 500..STEPS is DONE; otherwise exit 1 listing missing, open
-# (drain poll timeout), exhausted and not-yet-evaluated steps.
+# (drain poll timeout), exhausted and not-yet-evaluated steps. Exit 3 (CARFT_WATCH_PREP_FAILED) as soon as a prep job
+# submitted with the train job (same ledger stamp: zones / mesh / encode-*) ends in anything but COMPLETED, or the
+# train job is stuck on DependencyNeverSatisfied: training would never start.
+# The train job is followed through requeues (same id) and continuations (a newer mrv-realook-carft-train row in the
+# ledger after TRAIN_JOB_ID's row: slurm/realook_carft.sh writes one when a USR1 requeue is refused).
 cd ~/mini-reality-view || exit 2
 train_job=${1:?training job id}
 steps=${2:-3000}
@@ -79,8 +83,34 @@ scan() {  # submit todo / retry steps while fewer than MRV_CARFT_EVALS are open;
     fi
   done
 }
+current_train() {  # the newest mrv-realook-carft-train id at or after TRAIN_JOB_ID's ledger row (else TRAIN_JOB_ID)
+  awk -F'\t' -v id="$1" '$3 == "mrv-realook-carft-train" { if ($4 == id) seen = 1; if (seen) last = $4 }
+    END { print (last ? last : id) }' "$ledger" 2>/dev/null || echo "$1"
+}
+prep_failed() {  # prints "NAME ID STATE" of the first failed predecessor; returns 1 when none
+  local stamp name id st
+  stamp=$(awk -F'\t' -v id="$1" '$4 == id {print $1; exit}' "$ledger" 2>/dev/null)
+  if [[ -n "$stamp" ]]; then
+    while IFS=$'\t' read -r name id; do
+      st=$(state "$id")
+      if terminal "$st" && [[ "$st" != COMPLETED* ]]; then echo "$name $id $st"; return 0; fi
+    done < <(awk -F'\t' -v s="$stamp" '$1 == s && $3 ~ /^mrv-realook-carft-(zones|mesh|encode)/ {print $3 "\t" $4}' "$ledger")
+  fi
+  [[ "$(squeue -j "$1" -h -o %r 2>/dev/null)" == *DependencyNeverSatisfied* ]] && { echo "dependency $1 DependencyNeverSatisfied"; return 0; }
+  return 1
+}
 echo "$(date -u +%FT%TZ) watching train $train_job, evals every $every to $steps; ledger $ledger"
-until terminal "$(state "$train_job")"; do scan; sleep 180; done
+while :; do
+  now_train=$(current_train "$train_job")
+  [[ "$now_train" != "$train_job" ]] && { echo "$(date -u +%FT%TZ) following continuation $now_train (was $train_job)"; train_job=$now_train; }
+  terminal "$(state "$train_job")" && break
+  if failed=$(prep_failed "$train_job"); then
+    echo "$(date -u +%FT%TZ) CARFT_WATCH_PREP_FAILED $failed: train $train_job will never start; fix and resubmit"
+    exit 3
+  fi
+  scan
+  sleep 180
+done
 train_state=$(state "$train_job")
 echo "$(date -u +%FT%TZ) training $train_job ended: $train_state"
 drained=0

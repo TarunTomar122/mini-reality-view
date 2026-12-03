@@ -1,5 +1,15 @@
 [
  {
+  "when": "3 Dec, 16:23",
+  "text": "Higher resolution works: the same model rendering at 832x480 instead of 512x288 turns smeared parked cars into clean dark sedans, with a cleaner truck and sharper crosswalk stripes (A = today, B and C = 832). New small flaw: a faint dotted texture on the road, since the model was trained at 512. Next: combine with the car lesson now training, and train at 832.",
+  "img": "figs/n832_scene-0234_stills.jpg",
+  "video": "videos/n832_scene-0234.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 15:41",
   "text": "Training launched: the car lesson. About 350 clips where clearly visible parked cars are marked 'redraw and match the real photo' (green), and hidden, far or moving cars are left out (red), mixed with 350 normal clips so the model keeps the street. Data prep then ~3000 training steps overnight, with test videos every 500 steps on the brick street and Singapore drives.",
   "img": "figs/carft2_weights_sample.jpg",

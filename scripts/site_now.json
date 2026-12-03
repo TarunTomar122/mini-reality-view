@@ -1,9 +1,9 @@
 {
  "title": "Currently trying",
- "text": "Real-look chase view: real cameras -> cleaned 3D splatting -> VACE trained on real photos -> our car pasted on. Overnight it went from smeary to clean real-looking street. Now: a second training recipe that lets the model redraw the remaining confident smears.",
+ "text": "Real-look chase view: real cameras -> cleaned 3D splatting -> VACE trained on real photos (3,000 steps) -> our car pasted on. Overnight result: clean, real-looking streets on all five drives. Found that one GPU type degraded the renders; all renders now on RTX A6000s.",
  "tags": [
   "video",
   "splat"
  ],
- "img": "figs/realook_morning_0234.png"
+ "img": "figs/realook_morning_0043.png"
 }

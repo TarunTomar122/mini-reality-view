@@ -1,5 +1,15 @@
 [
  {
+  "when": "3 Dec, 04:59",
+  "text": "Big overnight find: the small H200 GPU slices we used to render the test videos were quietly making them worse. The same model rendered on an RTX A6000 is far sharper and more faithful (picture: same checkpoint, two GPUs, plus the final model). The final real-look model (3,000 steps on real photos, our car pasted on) vs 1 Dec: no lace, no smears, real-looking streets on all five drives. Videos in the README.",
+  "img": "figs/realook_morning_all.jpg",
+  "video": "videos/realook_morning_0043.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 01:39",
   "text": "Overnight result: 1 Dec (left) vs now (right). Cleaned splat input, the video model trained on real photos, and our car pasted back as a 3D model. The lace and streaks are gone and the scenery reads as a real street. Five side-by-side videos are in the README. Training has levelled off by ~1,000 steps; a second recipe that may redraw the remaining smears is training now.",
   "img": "figs/realook_morning_0043.png",

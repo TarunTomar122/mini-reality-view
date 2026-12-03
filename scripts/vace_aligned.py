@@ -10,6 +10,7 @@ Real renders run at 512x288 by default. --render-wh 832x480 (train_vace_sim.py) 
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from PIL import Image
 import torch
 
 from ffgs_chase import DRIVES, KEYS, manifest_rows, sheet
-from mrv.chase_wh import BASE_WH, control_mode_id, letterbox, noise_shape, parse_wh, wh_tag
+from mrv.chase_wh import BASE_WH, GEOMETRY_MODE, control_mode_id, letterbox, noise_shape, parse_wh, wh_tag
 from mrv.guide import CROP, KH, KW
 from stage1_preview import font, montage
 
@@ -33,6 +34,7 @@ SCENES = ("scene-0468", "scene-0043")
 FRAMES = 17
 ALPHA_THRESHOLD = 0.10
 RAW = Path("runs/ffgs/render-3762951")
+LEGACY_GEOMETRY = "gt_pose_legacy"  # DrivingForward exports before fixed_rig_camera_only (ego_pose-compensated cameras)
 
 
 def sim_inputs(root, scene, ticks):
@@ -177,10 +179,25 @@ def letterbox_upscale(rgb, alpha, render_wh):
     return out_rgb, out_alpha
 
 
-def real_inputs(directory, scene, render_wh=BASE_WH, control_mode="native"):
+def control_source(directory, scene):
+    """What a real render is made from: control file bytes, their SHA-256 and the control's geometry mode."""
+    payload = (directory / "rgb" / f"{scene}_s0.pt").read_bytes()
+    geometry = json.loads((directory / "timing.json").read_text()).get("geometry_mode", LEGACY_GEOMETRY)
+    return payload, {"control_sha256": hashlib.sha256(payload).hexdigest(), "geometry_mode": geometry}
+
+
+def real_inputs(directory, scene, render_wh=BASE_WH, control_mode="native", camera_only=False):
+    """-> raw timeline, control RGB and coverage at render_wh, rerender MAE (512 only) and the control source record."""
     filename = f"{scene}_s0.pt"
     raw = torch.load(RAW / "rgb" / filename, map_location="cpu", weights_only=True)
-    full = torch.load(directory / "rgb" / filename, map_location="cpu", weights_only=True)
+    payload, source = control_source(directory, scene)
+    full = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+    del payload
+    if full.get("geometry_mode", LEGACY_GEOMETRY) != source["geometry_mode"]:
+        raise ValueError(f"{scene}: control file geometry differs from {directory}/timing.json")
+    if camera_only and source["geometry_mode"] != GEOMETRY_MODE:
+        raise ValueError(f"{scene}: {directory} was not rendered camera-only ({source['geometry_mode']}); "
+                         f"re-export it with the fixed-rig ffgs_chase.py")
     for key in ("ticks", "ok", "hard"):
         if not torch.equal(raw[key], full[key]):
             raise ValueError(f"{scene}: FF-GS rerender differs in {key}")
@@ -207,7 +224,7 @@ def real_inputs(directory, scene, render_wh=BASE_WH, control_mode="native"):
     rgb, alpha = full["rgb"].permute(0, 2, 3, 1).contiguous().numpy(), alpha.float().numpy()
     if control_mode == "upscaled512":
         rgb, alpha = letterbox_upscale(rgb, alpha, render_wh)
-    return raw, rgb, real_coverage(alpha), delta
+    return raw, rgb, real_coverage(alpha), delta, source
 
 
 def coverage_settings():
@@ -374,6 +391,34 @@ def self_test_controls():
     assert render_identity(SimpleNamespace(render_wh=big, control_mode="native")) == (big, "native832")
 
 
+def verify_output(out, scene, render_wh, control_mode, camera_only=True):
+    """A finished real render: identity, size, camera-only control, non-empty frames and a decodable panel video."""
+    path = out / "rgb" / f"{scene}_s0.pt"
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    identity = saved.get("render_identity") or {}
+    mode = control_mode_id(control_mode, render_wh)
+    if (identity.get("render_wh"), identity.get("control_mode")) != (list(render_wh), mode):
+        raise ValueError(f"{path}: render identity {identity.get('render_wh')} {identity.get('control_mode')} "
+                         f"!= {list(render_wh)} {mode}")
+    if camera_only and identity.get("geometry_mode") != GEOMETRY_MODE:
+        raise ValueError(f"{path}: control geometry {identity.get('geometry_mode')} is not {GEOMETRY_MODE}")
+    crop = saved["crop_top"]
+    selected = saved["ok"] & ~saved["hard"]
+    if tuple(saved["rgb"].shape) != (len(selected), 3, render_wh[1] - crop, render_wh[0]):
+        raise ValueError(f"{path}: rgb shape {tuple(saved['rgb'].shape)}")
+    if not int(selected.sum()) or not all(bool(frame.any()) for frame in saved["rgb"][selected]):
+        raise ValueError(f"{path}: an accepted frame is empty")
+    if scene not in json.loads((out / "timing.json").read_text()):
+        raise ValueError(f"{out}/timing.json lacks {scene}")
+    video = out / "panels" / f"{scene}.mp4"
+    frames = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                             "stream=nb_read_frames", "-of", "csv=p=0", str(video)],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    if not frames.isdigit() or int(frames) < 1:
+        raise ValueError(f"{video}: no decodable frames")
+    print(f"VERIFIED {path} {wh_tag(render_wh)} {mode} accepted={int(selected.sum())} video_frames={frames}", flush=True)
+
+
 def check_real_inputs(root, big):
     n = 3
     meta = {"ticks": torch.arange(n), "ok": torch.ones(n, dtype=torch.bool), "hard": torch.zeros(n, dtype=torch.bool)}
@@ -384,21 +429,21 @@ def check_real_inputs(root, big):
         folder = root / wh_tag(wh)
         (folder / "rgb").mkdir(parents=True)
         timing = {"chase": "tpv", "crop_top": 0, "clean": {"background": [0, 0, 0]}}
-        if wh != BASE_WH:  # the 512 export is the legacy one without chase_wh
-            timing["chase_wh"] = list(wh)
+        if wh != BASE_WH:  # the 512 export is the legacy one without chase_wh or a geometry mode
+            timing.update(chase_wh=list(wh), geometry_mode=GEOMETRY_MODE)
         (folder / "timing.json").write_text(json.dumps(timing))
         torch.save(meta | {"rgb": torch.zeros(n, 3, wh[1], wh[0], dtype=torch.uint8),
-                           "alpha": torch.ones(n, wh[1], wh[0])} | ({"chase_wh": list(wh)} if wh != BASE_WH else {}),
+                           "alpha": torch.ones(n, wh[1], wh[0])} |
+                   ({"chase_wh": list(wh), "geometry_mode": GEOMETRY_MODE} if wh != BASE_WH else {}),
                    folder / "rgb" / "scene-0000_s0.pt")
         exports[wh] = folder
     for folder, size, mode, shape in ((exports[BASE_WH], BASE_WH, "native", (KH, KW)),
-                                      (exports[big], big, "native", (480, 832)),
-                                      (exports[BASE_WH], big, "upscaled512", (480, 832))):
-        _, frames, cover, delta = real_inputs(folder, "scene-0000", size, mode)
+                                      (exports[big], big, "native", (480, 832))):
+        _, frames, cover, delta, source = real_inputs(folder, "scene-0000", size, mode)
+        assert source["geometry_mode"] == (GEOMETRY_MODE if folder == exports[big] else LEGACY_GEOMETRY)
+        assert source["control_sha256"] == hashlib.sha256((folder / "rgb" / "scene-0000_s0.pt").read_bytes()).hexdigest()
         assert frames.shape[1:3] == shape and cover.shape[1:] == shape
         assert (delta is None) == (folder == exports[big])
-        if mode == "upscaled512":
-            assert not cover[:, :6].any() and cover[:, 6:-6].all()
     for folder, size, mode in ((exports[BASE_WH], big, "native"), (exports[big], BASE_WH, "native"),
                                (exports[big], big, "upscaled512"), (exports[BASE_WH], BASE_WH, "upscaled512")):
         try:
@@ -406,6 +451,21 @@ def check_real_inputs(root, big):
         except ValueError:
             continue
         raise AssertionError(f"mixed control accepted: {folder.name} {wh_tag(size)} {mode}")
+    try:  # a legacy (ego_pose-compensated) control is refused when camera-only is required
+        real_inputs(exports[BASE_WH], "scene-0000", BASE_WH, "native", camera_only=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("legacy GT-pose control accepted as camera-only")
+    real_inputs(exports[big], "scene-0000", big, "native", camera_only=True)
+    # A camera-only 512 export letterboxes into 832; the padding stays a hole.
+    timing = json.loads((exports[BASE_WH] / "timing.json").read_text()) | {"geometry_mode": GEOMETRY_MODE}
+    (exports[BASE_WH] / "timing.json").write_text(json.dumps(timing))
+    path = exports[BASE_WH] / "rgb" / "scene-0000_s0.pt"
+    torch.save(torch.load(path, weights_only=True) | {"geometry_mode": GEOMETRY_MODE}, path)
+    _, frames, cover, _, source = real_inputs(exports[BASE_WH], "scene-0000", big, "upscaled512", camera_only=True)
+    assert frames.shape[1:3] == (480, 832) and source["geometry_mode"] == GEOMETRY_MODE
+    assert not cover[:, :6].any() and not cover[:, -6:].any() and cover[:, 6:-6].all()
 
 
 def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *, stills_only=False, control_tag=""):
@@ -450,6 +510,20 @@ def real_panels(scene, ticks, selected, manifest, rgb, coverage, output, out, *,
     staged.replace(out / f"{scene}.mp4")
 
 
+def output_identity(args, source):
+    """Everything a saved real render depends on; a finished drive is reused only if all of it matches."""
+    threshold, erode = coverage_settings()
+    render_wh, mode = render_identity(args)
+    return {
+        **source, "render_wh": list(render_wh), "control_mode": mode, "seed": int(getattr(args, "seed", 0)),
+        "sample_steps": int(args.sample_steps), "checkpoint_sha256": args.checkpoint_sha256,
+        "revision": getattr(args, "revision", None), "noise_sha256": getattr(args, "noise_sha256", None),
+        "blend_windows": bool(getattr(args, "blend_windows", False)), "text_id": getattr(args, "text_id", None),
+        "alpha_threshold": threshold, "cover_erode": erode, "repaint": os.environ.get("MRV_REPAINT") == "1",
+        "stills_only": bool(getattr(args, "stills_only", False)),
+    }
+
+
 def legacy_text_id(text_id):
     """Records written before --text-region had no "region"; they were global ("all") guidance."""
     if isinstance(text_id, dict) and "region" not in text_id:
@@ -476,17 +550,21 @@ def render_real(args, vae, sample, atomic_save, stopped):
     for scene in (drive,) if drive else (only.split(",") if only else DRIVES):
         path = rgb_dir / f"{scene}_s0.pt"
         video = args.out / "panels" / f"{scene}.mp4"
-        if path.exists() and scene in timing and (stills_only or video.exists()):
-            previous = torch.load(path, map_location="cpu", weights_only=True)
-            if (previous["checkpoint_sha256"] != args.checkpoint_sha256 or
-                    previous.get("noise_sha256") != getattr(args, "noise_sha256", None) or
-                    previous.get("blend_windows", False) != bool(getattr(args, "blend_windows", False)) or
-                    legacy_text_id(previous.get("text_id")) != getattr(args, "text_id", None)):
-                raise ValueError(f"{scene}: existing output belongs to another checkpoint")
-            if (tuple(previous.get("render_wh", BASE_WH)), previous.get("control_mode", "native512")) != (render_wh, mode):
-                raise ValueError(f"{scene}: existing output has another render size or control mode")
-            continue
-        raw, rgb, coverage, delta = real_inputs(args.ffgs_control, scene, render_wh, getattr(args, "control_mode", None) or "native")
+        if path.exists():
+            # Reuse a finished drive only when every input matches; otherwise refuse (move it aside to re-render),
+            # so corrected controls can never pick up an old render.
+            previous = torch.load(path, map_location="cpu", weights_only=True).get("render_identity")
+            if previous is None:
+                raise ValueError(f"{path}: existing output predates render identity; move it aside to re-render")
+            current = output_identity(args, control_source(args.ffgs_control, scene)[1])
+            changed = sorted(key for key in set(previous) | set(current) if previous.get(key) != current.get(key))
+            if changed:
+                raise ValueError(f"{path}: existing output differs in {changed}; move it aside to re-render")
+            if scene in timing and (stills_only or video.exists()):
+                continue
+        raw, rgb, coverage, delta, source = real_inputs(
+            args.ffgs_control, scene, render_wh, getattr(args, "control_mode", None) or "native",
+            camera_only=bool(getattr(args, "camera_only", False)) or not default_size)
         if rgb.shape[1:3] != (render_wh[1], render_wh[0]):
             raise ValueError(f"{scene}: control is {rgb.shape[2]}x{rgb.shape[1]}, render is {wh_tag(render_wh)}")
         ticks = raw["ticks"].tolist()
@@ -539,6 +617,7 @@ def render_real(args, vae, sample, atomic_save, stopped):
         atomic_save(raw | {
             "rgb": torch.from_numpy(output[:, crop:].copy()).permute(0, 3, 1, 2).contiguous(),
             "render_wh": list(render_wh), "control_mode": mode, "crop_top": crop,
+            "geometry_mode": source["geometry_mode"], "render_identity": output_identity(args, source),
             "method": "vace-mixed-ffgs" if stills_only else "vace-aligned-ffgs",
             "checkpoint_sha256": args.checkpoint_sha256, "revision": args.revision,
             "noise_sha256": getattr(args, "noise_sha256", None), "blend_windows": bool(getattr(args, "blend_windows", False)), "text_id": getattr(args, "text_id", None),
@@ -562,10 +641,14 @@ if __name__ == "__main__":
     parser.add_argument("--make-noise", metavar="WxH", help="Save one deterministic CPU starting-noise window")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--verify", nargs=4, metavar=("OUT", "SCENE", "WxH", "MODE"),
+                        help="Check a finished camera-only real render (MODE: native or upscaled512)")
     a = parser.parse_args()
-    if a.self_test == bool(a.make_noise) or (a.make_noise and not a.out):
-        parser.error("choose --self-test, or --make-noise WxH with --out")
-    if a.self_test:
+    if a.self_test + bool(a.make_noise) + bool(a.verify) != 1 or (a.make_noise and not a.out):
+        parser.error("choose --self-test, --verify, or --make-noise WxH with --out")
+    if a.verify:
+        verify_output(Path(a.verify[0]), a.verify[1], parse_wh(a.verify[2]), a.verify[3])
+    elif a.self_test:
         torch.set_num_threads(1)
         self_test()
     else:

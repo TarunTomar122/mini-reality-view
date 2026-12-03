@@ -308,7 +308,12 @@ def main():
     parser.add_argument("--control-mode", choices=CONTROL_MODES, default="native",
                         help="Real renders: native = control rendered at --render-wh; upscaled512 = the 512x288 control "
                              "letterboxed into the --render-wh camera")
+    parser.add_argument("--camera-only-control", dest="camera_only", action="store_true",
+                        help="Real renders: refuse DrivingForward controls not exported fixed_rig_camera_only "
+                             "(always on for --render-wh / --control-mode other than the 512x288 default)")
     args = parser.parse_args()
+    if args.camera_only and (args.mode != "render" or not args.ffgs_control):
+        parser.error("--camera-only-control is for --ffgs-control real renders")
     if args.render_wh != BASE_WH or args.control_mode != "native":
         if args.mode != "render" or not args.ffgs_control:
             parser.error("--render-wh / --control-mode are for --ffgs-control real renders")
@@ -400,6 +405,9 @@ def main():
                 run(args)
     else:
         run(args)
+    if STOP and args.mode != "train":
+        # A cooperative stop leaves drives unrendered: never let a pre-timeout signal look like success.
+        raise SystemExit("STOPPED before finishing: rerun to resume")
 
 
 def attention_context(sixview):
@@ -824,7 +832,10 @@ def run_on_device(args, device, rank):
         return
     if args.mode == "render":
         if args.aligned_sim:
+            torch.cuda.reset_peak_memory_stats(device)
             render_aligned(args, model, vae, text, partitions["dev"])
+            print(f"RENDER_PEAK_GIB allocated={torch.cuda.max_memory_allocated(device) / 2**30:.2f} "
+                  f"reserved={torch.cuda.max_memory_reserved(device) / 2**30:.2f}", flush=True)
         elif projection is not None:
             nusc = load_nusc()
             for scene in (args.scene,) if args.scene != "both" else ("scene-0468", "scene-0043"):

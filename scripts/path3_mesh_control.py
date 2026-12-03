@@ -511,16 +511,22 @@ def render(scene, preview_tick, *, hybrid=False, training=False, road_input=None
 
 
 def render_ego(out, wh, scale=2):
-    """Beauty + foreground matte of our car alone in the TPV chase camera at wh, for realook_composite.py sprites.
+    """Beauty + foreground matte of our car alone in the SPLAT chase camera at wh, for realook_composite.py sprites.
 
-    Same rig as render(): chassis at CHASSIS_HEIGHT, camera at CHASE_POSITION / CHASE_HPR, 60 deg horizontal field of
-    view with square pixels (vertical from H / W), i.e. mrv/chase_wh.py k_full(wh). 2x2 supersampled like --hybrid.
+    Explicit ground frame (mrv/chase_wh.py): Panda world = (-ego_y, ego_x, ego_z) with the road and the tyre contact
+    plane at z = 0 and the ego origin under the chassis node (sim convention). The chassis is raised until the car's
+    lowest point touches z = 0, and the lens sits at ego (-7.5, 0, 2.4), i.e. 2.4 m above the road like the
+    DrivingForward chase camera (ffgs_chase.py), not 2.4 m above the chassis like the MetaDrive keys. 60 deg HFOV, square
+    pixels. Before saving, road and tyre-contact points are projected through the real Panda lens and through the splat
+    camera; they must agree to 0.05 px.
     """
     from metadrive.component.sensors.rgb_camera import RGBCamera
     from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
     from metadrive.envs.scenario_env import ScenarioEnv
-    from panda3d.core import BitMask32, Camera, loadPrcFileData
+    from panda3d.core import BitMask32, Camera, Point2, Point3, loadPrcFileData
     from PIL import Image
+    from mrv.chase_wh import ego_to_panda, ground_probe_points, k_full, panda_chase_offset, panda_lens_project, \
+        splat_project
 
     loadPrcFileData("", "load-display p3headlessgl")
     width, height = wh
@@ -537,7 +543,6 @@ def render_ego(out, wh, scale=2):
         camera.lens.setNear(.2)
         chassis = engine.render.attachNewNode("level ego chassis")
         chassis.setZ(CHASSIS_HEIGHT)
-        camera.track(chassis, CHASE_POSITION, CHASE_HPR)
         terrain = engine.terrain
         axis = np.arange(terrain._heightmap_size) - terrain._heightmap_size // 2
         flat = np.hypot(axis[:, None], axis[None, :]) <= 100
@@ -548,6 +553,15 @@ def render_ego(out, wh, scale=2):
         models, ego = load_models(engine, chassis)
         for model in models.values():
             model.detachNode()
+        # Tyre contact plane = road = ego z 0: put the car's lowest point exactly on it.
+        contact = ego.getTightBounds(engine.render)[0].z
+        if abs(contact) > .05:
+            raise ValueError(f"Ego tyres sit {contact:+.3f} m from the road at chassis height {CHASSIS_HEIGHT}")
+        chassis_z = CHASSIS_HEIGHT - contact
+        chassis.setZ(chassis_z)
+        assert abs(ego.getTightBounds(engine.render)[0].z) < 1e-4
+        position = panda_chase_offset(chassis_z)
+        camera.track(chassis, position, CHASE_HPR)
         ego_mask = BitMask32.bit(20)
         for node in engine.render.getChildren():
             if node != chassis:
@@ -566,7 +580,25 @@ def render_ego(out, wh, scale=2):
         ego_region.setActive(True)
         matte, _ = matte_pass(engine, camera, ego, ego_mask, scale, wh)
         engine.graphicsEngine.renderFrame()
-        image = camera.perceive(to_float=False, new_parent_node=chassis, position=CHASE_POSITION, hpr=CHASE_HPR)
+        image = camera.perceive(to_float=False, new_parent_node=chassis, position=position, hpr=CHASE_HPR)
+
+        # Shared ground / tyre-contact points through the actual Panda lens vs the splat camera.
+        points = ground_probe_points()
+        panda = []
+        for point in ego_to_panda(points):
+            film = Point2()
+            if not camera.lens.project(camera.cam.getRelativePoint(engine.render, Point3(*point)), film):
+                raise ValueError(f"Probe point {point} is outside the Panda lens")
+            panda.append(((film.x + 1) / 2 * width, (1 - film.y) / 2 * height))
+        panda = np.array(panda)
+        splat = splat_project(points, wh)
+        error = float(np.abs(panda - splat).max())
+        model_error = float(np.abs(panda - panda_lens_project(points, wh, chassis_z)).max())
+        print(f"EGO_GEOMETRY {width}x{height} chassis_z={chassis_z:.4f} contact={contact:+.4f} "
+              f"panda_vs_splat_px={error:.4f} panda_vs_model_px={model_error:.4f}", flush=True)
+        if error > .05:
+            raise ValueError(f"Panda lens and splat camera disagree by {error:.3f} px")
+
         rgb = np.ascontiguousarray(image[..., ::-1])
         assert rgb.shape == (height * scale, width * scale, 3), rgb.shape
         samples = np.frombuffer(matte.getRamImageAs("R"), dtype=np.uint8).reshape(height * scale, width * scale)[::-1]
@@ -576,11 +608,12 @@ def render_ego(out, wh, scale=2):
             pending = out / f"{name}.partial"
             Image.fromarray(frame).save(pending, format="PNG")
             pending.replace(out / name)
-        focal = width / 2 / math.tan(math.radians(30))
         (out / f"{stem}.json").write_text(json.dumps({
-            "wh": [width, height], "hfov_deg": 60.0, "vfov_deg": vfov, "supersample": scale,
-            "K": [[focal, 0, width / 2], [0, focal, height / 2], [0, 0, 1]],
-            "chase_position": CHASE_POSITION, "chase_hpr": CHASE_HPR, "chassis_height": CHASSIS_HEIGHT}, indent=2))
+            "wh": [width, height], "hfov_deg": 60.0, "vfov_deg": vfov, "supersample": scale, "K": k_full(wh).tolist(),
+            "frame": "Panda world = (-ego_y, ego_x, ego_z); road and tyre contact plane z = 0; ego origin under chassis",
+            "chassis_z": chassis_z, "contact_at_chassis_height": contact, "lens_offset_from_chassis": list(position),
+            "lens_height_above_road": chassis_z + position[2], "hpr": list(CHASE_HPR),
+            "probe_max_error_px": {"panda_vs_splat": error, "panda_vs_numpy_model": model_error}}, indent=2))
         print(f"EGO_SPRITE_SOURCE {out / stem} foreground_px={int((coverage[..., 3] < 128).sum())}", flush=True)
     finally:
         close_engine()

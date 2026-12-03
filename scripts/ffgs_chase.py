@@ -1,5 +1,9 @@
 """DrivingForward-SF inference on a sample or the signed A@20k seed-0 timeline.
 
+Camera-only: the six images are placed with the fixed rig calibration (calibrated_sensor intrinsics and camera->ego
+extrinsics) and nothing else: no ego_pose, no GT motion between the cameras' exposure times (geometry_mode
+"fixed_rig_camera_only", recorded in timing.json and every .pt).
+
 Run with ext/DrivingForward/.venv/bin/python. Use --sample-token TOKEN or
 --scene scene-0285 --tick 100 for a single rig; the default writes scorer RGB
 for the five dev drives. --panels uses the project's .venv to decode A@20k.
@@ -22,9 +26,9 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from mrv import carmap
-from mrv.chase_wh import k_full, parse_wh, wh_tag
-from mrv.guide import CROP as CROP_TOP, EGO_BOX, KH, KW, K_CHASE, SceneIndex, chase_cam_to_ego, key_image
-from mrv.nusc import CAMS, CHASES, chase_camera, ego_to_world, sensor_to_world
+from mrv.chase_wh import GEOMETRY_MODE, k_full, parse_wh, wh_tag
+from mrv.guide import CROP as CROP_TOP, EGO_BOX, KH, KW, K_CHASE, chase_cam_to_ego, key_image
+from mrv.nusc import CAMS, CHASES, chase_camera, tf
 from stage1_preview import font, montage
 
 DRIVES = ("scene-0285", "scene-0396", "scene-0234", "scene-0468", "scene-0043")
@@ -93,7 +97,32 @@ def geometry_self_test():
         pass
     else:
         raise AssertionError("low chase accepted another size")
-    print(f"FFGS_GEOMETRY_OK 832x480 fx=fy={k832[0, 0]:.4f} cx,cy={tuple(k832[:2, 2])}", flush=True)
+    # Camera-only inputs: only calibrated_sensor is read, never ego_pose, and the rig digest ignores the timestamp.
+    class FakeNusc:
+        def __init__(self):
+            self.sample_data = [{"filename": f"{cam}/{t}.jpg", "channel": cam, "calibrated_sensor_token": cam,
+                                 "ego_pose_token": f"pose-{t}", "timestamp": t} for t in (0, 1) for cam in CAMS]
+
+        def get(self, table, token):
+            if table != "calibrated_sensor":
+                raise AssertionError(f"camera-only geometry read {table}")
+            i = CAMS.index(token)
+            return {"camera_intrinsic": [[1000 + i, 0, 800], [0, 1000 + i, 450], [0, 0, 1]],
+                    "rotation": [1, 0, 0, 0], "translation": [1.0 + i, 0.1 * i, 1.5]}
+
+    nusc = FakeNusc()
+    by_file = {sd["filename"]: sd for sd in nusc.sample_data}
+    rows = [{"files": [f"{cam}/{t}.jpg" for cam in CAMS]} for t in (0, 1)]
+    first, second = (tick_geometry(by_file, nusc, row) for row in rows)
+    assert rig_sha256(first) == rig_sha256(second) and first[1].shape == (6, 3, 3) and first[2].shape == (6, 4, 4)
+    assert np.allclose(first[2][2, :3, 3], [3.0, 0.2, 1.5]) and np.allclose(first[2][:, :3, :3], np.eye(3))
+    try:
+        tick_geometry(by_file, nusc, {"files": rows[0]["files"][::-1]})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("camera order not checked")
+    print(f"FFGS_GEOMETRY_OK {GEOMETRY_MODE} 832x480 fx=fy={k832[0, 0]:.4f} cx,cy={tuple(k832[:2, 2])}", flush=True)
 
 
 def camera_check(scene, tick, out):
@@ -325,20 +354,48 @@ def manifest_rows():
             if scene in DRIVES}
 
 
+GEOMETRY_VERSION = 1
+
+
+def rig_geometry(nusc, records):
+    """Six sample_data records (CAMS order) -> files, intrinsics [6,3,3], camera->ego [6,4,4] from the fixed rig only.
+
+    Only calibrated_sensor is read: ego_pose (GT localisation) never enters, so the cameras are not motion-compensated.
+    """
+    files, k, c2e = [], [], []
+    if len(records) != len(CAMS):
+        raise ValueError("Expected six camera records")
+    for cam, sd in zip(CAMS, records):
+        if sd.get("channel", cam) != cam:
+            raise ValueError(f"{sd['filename']}: expected {cam}")
+        cs = nusc.get("calibrated_sensor", sd["calibrated_sensor_token"])
+        files.append(sd["filename"])
+        k.append(cs["camera_intrinsic"])
+        c2e.append(tf(cs["rotation"], cs["translation"]))
+    return files, np.asarray(k, float), np.stack(c2e)
+
+
+def rig_sha256(geometry):
+    _, k, c2e = geometry
+    return hashlib.sha256(np.ascontiguousarray(np.round(np.concatenate([k.ravel(), c2e.ravel()]), 9)).tobytes()).hexdigest()
+
+
 def sample_geometry(nusc, token):
     sample = nusc.get("sample", token)
-    frames = [nusc.get("sample_data", sample["data"][cam]) for cam in CAMS]
-    origin = np.linalg.inv(ego_to_world(nusc, frames[CAMS.index("CAM_FRONT")]))
-    files = [sd["filename"] for sd in frames]
-    k = [nusc.get("calibrated_sensor", sd["calibrated_sensor_token"])["camera_intrinsic"] for sd in frames]
-    c2e = [origin @ sensor_to_world(nusc, sd) for sd in frames]
-    return files, np.stack(k), np.stack(c2e)
+    return rig_geometry(nusc, [nusc.get("sample_data", sample["data"][cam]) for cam in CAMS])
 
 
-def tick_geometry(index, r):
-    pose = index.tick_pose(r["tick"], t_us=r["t_us"])
-    intrinsics, extrinsics, _, _ = index.cam_geom(r["files"], pose)
-    return r["files"], intrinsics, extrinsics
+def tick_geometry(by_file, nusc, r):
+    return rig_geometry(nusc, [by_file[name] for name in r["files"]])
+
+
+def scene_samples(nusc, name):
+    token = next(x for x in nusc.scene if x["name"] == name)["first_sample_token"]
+    samples = []
+    while token:
+        samples.append(token)
+        token = nusc.get("sample", token)["next"]
+    return samples
 
 
 @torch.inference_mode()
@@ -356,6 +413,8 @@ def infer(a):
     print("LOADING_NUSCENES", flush=True)
     nusc = NuScenes("v1.0-trainval", str(a.dataroot), verbose=False)
 
+    by_file = {sd["filename"]: sd for sd in nusc.sample_data}
+
     def batch(geometry):
         return model.batch(a.dataroot, *geometry)
 
@@ -365,7 +424,8 @@ def infer(a):
         else:
             data = json.loads(MANIFEST.read_text())
             row = next(r for r in data[a.scene] if r["tick"] == a.tick)
-            inputs = batch(tick_geometry(SceneIndex(nusc, a.scene), row))
+            inputs = batch(tick_geometry(by_file, nusc, row))
+        print(f"GEOMETRY {GEOMETRY_MODE} v{GEOMETRY_VERSION}", flush=True)
         fields, outputs = model.predict(inputs)
         model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
         if a.clean:
@@ -391,8 +451,8 @@ def infer(a):
 
     manifest = manifest_rows()
     s = DRIVES[0]
-    index = SceneIndex(nusc, s)
-    inputs = batch(sample_geometry(nusc, index.samples[len(index.samples) // 2]))
+    samples = scene_samples(nusc, s)
+    inputs = batch(sample_geometry(nusc, samples[len(samples) // 2]))
     fields, outputs = model.predict(inputs)
     smoke = model.roundtrip(inputs, fields, outputs, a.out / "source_front.png")
     del fields, outputs, inputs
@@ -405,21 +465,25 @@ def infer(a):
               "roundtrip": smoke, "chase": a.chase, "crop_top": crop_top, "drives": {},
               # Never mix control sizes: readers check this (absent = 512x288 legacy).
               "chase_wh": list(a.chase_wh), "chase_k": model.intrinsics.tolist(),
+              "geometry_mode": GEOMETRY_MODE, "geometry_version": GEOMETRY_VERSION,
               "clean": dict(background=CLEAN_BG, lens_clearance_m=LENS_CLEARANCE_M, tail_corridor=TAIL_CORRIDOR,
                             flying_relative_spread=FLYING_RELATIVE_SPREAD, faint_opacity=FAINT_OPACITY,
                             ego_box=EGO_BOX) if a.clean else None}
+    required = set(a.require_drives or ())
     for scene in DRIVES:
         path = BASE / f"{scene}_s0.pt"
-        if scene in DRIVES[3:] and (not path.exists() or scene not in manifest):
+        if scene in DRIVES[3:] and scene not in required and (not path.exists() or scene not in manifest):
             print(f"OPTIONAL_UNAVAILABLE {scene}", flush=True)
             continue
+        if scene in required and (not path.exists() or scene not in manifest):
+            raise FileNotFoundError(f"Required drive {scene} has no timeline ({path}) or manifest rows")
         ref = torch.load(path, map_location="cpu")
         ref.pop("lat")
         ticks = ref["ticks"].tolist()
         accepted = ref["ok"] & ~ref["hard"]
         assert ref.get("swap_from", -1) == -1
         assert ref.get("src_ticks", ref["ticks"]).tolist() == ticks
-        index = SceneIndex(nusc, scene)
+        rigs = set()
         frames = torch.zeros(len(ticks), 3, height - crop_top, width, dtype=torch.uint8)
         if a.alpha:
             ref["alpha"] = torch.zeros(len(ticks), height - crop_top, width,
@@ -435,7 +499,9 @@ def infer(a):
                 raise FileNotFoundError(f"Accepted tick has no scorer key: {key}")
             if tick % 5 == 0:
                 placements.append(tick)
-            inputs = batch(tick_geometry(index, manifest[scene][tick]))
+            geometry = tick_geometry(by_file, nusc, manifest[scene][tick])
+            rigs.add(rig_sha256(geometry))
+            inputs = batch(geometry)
             image, elapsed[tick], alpha = model.chase_frame(inputs, a.alpha, crop_top)
             if a.alpha:
                 ref["alpha"][i] = alpha
@@ -446,12 +512,16 @@ def infer(a):
                 print(f"CHASE_OK {scene} tick={tick} peak_allocated_gib={peak_gib:.2f}", flush=True)
             frames[i] = image
         assert placements and len(elapsed) == int(accepted.sum())
-        ref.update(rgb=frames, method=f"DrivingForward-SF {a.chase}", chase_wh=list(a.chase_wh), crop_top=crop_top)
+        if len(rigs) != 1:
+            raise ValueError(f"{scene}: rig calibration changed within the drive ({len(rigs)} versions)")
+        rig = rigs.pop()
+        ref.update(rgb=frames, method=f"DrivingForward-SF {a.chase}", chase_wh=list(a.chase_wh), crop_top=crop_top,
+                   geometry_mode=GEOMETRY_MODE, geometry_version=GEOMETRY_VERSION, rig_sha256=rig)
         dst = a.out / "rgb" / path.name
         torch.save(ref, dst.with_suffix(".tmp"))
         os.replace(dst.with_suffix(".tmp"), dst)
         forward, chase = zip(*elapsed.values())
-        timing["drives"][scene] = {"frames": len(elapsed), "placement_ticks": placements,
+        timing["drives"][scene] = {"frames": len(elapsed), "placement_ticks": placements, "rig_sha256": rig,
                                    # Splat coverage at this size (VACE keeps alpha >= 0.10): 512 vs 832 hole check.
                                    "coverage_ge_0p10": float((ref["alpha"][accepted] >= 0.10).float().mean())
                                    if a.alpha else None,
@@ -459,8 +529,11 @@ def infer(a):
                                    "with_raster_median_s": statistics.median(chase),
                                    "seconds_by_tick": elapsed}
         (a.out / "timing.json").write_text(json.dumps(timing, indent=2) + "\n")
-        print(f"RENDER_OK {scene} median_forward_s={statistics.median(forward):.4f} "
+        print(f"RENDER_OK {scene} rig={rig[:12]} median_forward_s={statistics.median(forward):.4f} "
               f"median_with_raster_s={statistics.median(chase):.4f}", flush=True)
+    missing = required - set(timing["drives"])
+    if missing:
+        raise RuntimeError(f"Required drives not rendered: {sorted(missing)}")
 
 
 @torch.inference_mode()
@@ -535,6 +608,8 @@ def main():
                    help="Render over black, un-premultiply, and cull ego / lens / faint / flying-pixel splats")
     p.add_argument("--camera-check", action="store_true", help="Save the TPV ego-hull overlay without running inference")
     p.add_argument("--self-test", action="store_true", help="Check the chase intrinsics at 512x288 and 832x480")
+    p.add_argument("--require-drives", nargs="+", choices=DRIVES,
+                   help="Fail instead of skipping if any of these drives cannot be rendered")
     p.add_argument("--chase-wh", default=wh_tag(CHASE_WH),
                    help="TPV render size WxH, e.g. 832x480 (same pose and 60 deg HFOV, square pixels; mrv/chase_wh.py)")
     a = p.parse_args()

@@ -25,6 +25,9 @@ BASE_WH = (512, 288)
 BASE_CROP = 32  # scorer crop rows at 512x288 (mrv/guide.py CROP)
 HFOV_DEG = 60.0
 CONTROL_MODES = ("native", "upscaled512")
+# Splat chase camera in the ego frame (x forward, y left, z up; z = 0 is the road / tyre contact plane): mrv/guide.py.
+CH_BACK, CH_UP, CH_PITCH_DEG = 7.5, 2.4, 8.0
+GEOMETRY_MODE = "fixed_rig_camera_only"  # DrivingForward controls: calibrated_sensor rig only, no ego_pose
 
 
 def parse_wh(text):
@@ -87,6 +90,58 @@ def noise_shape(render_wh, frames=17):
     return 1, 16, (frames + 3) // 4, render_wh[1] // 8, render_wh[0] // 8
 
 
+def chase_cam_to_ego():
+    """4x4 splat chase camera (OpenCV: x right, y down, z forward) -> ego frame; numpy twin of mrv/guide.py."""
+    cp, sp = math.cos(math.radians(CH_PITCH_DEG)), math.sin(math.radians(CH_PITCH_DEG))
+    t = np.eye(4)
+    t[:3, 0] = [0, -1, 0]
+    t[:3, 1] = [-sp, 0, -cp]
+    t[:3, 2] = [cp, 0, -sp]
+    t[:3, 3] = [-CH_BACK, 0, CH_UP]
+    return t
+
+
+def splat_project(points, wh):
+    """Ego points [N, 3] -> uncropped pixels [N, 2] in the W x H splat chase camera (ffgs_chase.py geometry)."""
+    camera = (np.asarray(points, float) - chase_cam_to_ego()[:3, 3]) @ chase_cam_to_ego()[:3, :3]
+    return (camera @ k_full(wh).T)[:, :2] / camera[:, 2:]
+
+
+def ego_to_panda(points):
+    """Ego (x forward, y left, z up, ground z = 0) -> Panda world (x right, y forward, z up, ground z = 0)."""
+    points = np.asarray(points, float)
+    return np.stack([-points[:, 1], points[:, 0], points[:, 2]], 1)
+
+
+def panda_chase_offset(chassis_z):
+    """Chase lens position relative to a chassis node standing at (0, 0, chassis_z) over the ego origin.
+
+    The splat camera is CH_UP above the road, so relative to the chassis it is CH_UP - chassis_z up (not CH_UP:
+    path3_mesh_control.py's key camera sits CH_UP above the chassis, 0.537 m higher than the splat camera).
+    """
+    return 0.0, -CH_BACK, CH_UP - chassis_z
+
+
+def panda_lens_project(points, wh, chassis_z):
+    """Numpy model of Panda's HPR (0, -8, 0) camera and a PerspectiveLens setFov(60, vfov(H/W)) -> pixels [N, 2]."""
+    world = ego_to_panda(points)
+    eye = np.array([0, 0, chassis_z]) + panda_chase_offset(chassis_z)
+    p = math.radians(-CH_PITCH_DEG)  # Panda pitch about +x; negative looks down
+    right, forward, up = np.array([1, 0, 0]), np.array([0, math.cos(p), math.sin(p)]), np.array([0, -math.sin(p), math.cos(p)])
+    rel = world - eye
+    x, y, z = rel @ right, rel @ forward, rel @ up
+    tan_h = math.tan(math.radians(HFOV_DEG / 2))
+    tan_v = tan_h * wh[1] / wh[0]
+    film = np.stack([x / y / tan_h, z / y / tan_v], 1)
+    return np.stack([(film[:, 0] + 1) / 2 * wh[0], (1 - film[:, 1]) / 2 * wh[1]], 1)
+
+
+def ground_probe_points():
+    """Shared check points: tyre-contact / road points (z = 0) around and ahead of the car, plus some above the road."""
+    road = [(x, y, 0.0) for x in (-1.5, 0.0, 1.5, 2.7, 5.0, 10.0, 25.0) for y in (-3.5, -0.8, 0.0, 0.8, 3.5)]
+    return np.array(road + [(x, y, z) for x in (4.0, 12.0) for y in (-2.0, 2.0) for z in (0.5, 1.5)])
+
+
 def self_test():
     assert parse_wh("832x480") == (832, 480) and parse_wh("512X288") == (512, 288)
     for bad in ("830x480", "832", "0x480"):
@@ -111,14 +166,22 @@ def self_test():
     assert scorer_crop(BASE_WH) == 32 and scorer_crop((832, 480)) == 58
     assert control_mode_id("native", (832, 480)) == "native832" and control_mode_id("native", BASE_WH) == "native512"
     assert noise_shape((832, 480)) == (1, 16, 5, 60, 104) and noise_shape(BASE_WH) == (1, 16, 5, 36, 64)
+    # The Panda chase lens (as the sprite renderer sets it up) sees the road exactly where the splat camera does.
+    for wh in (BASE_WH, (832, 480)):
+        for chassis_z in (0.537, 0.5):
+            assert np.abs(panda_lens_project(ground_probe_points(), wh, chassis_z)
+                          - splat_project(ground_probe_points(), wh)).max() < 1e-9
+    assert np.allclose(panda_chase_offset(0.537), (0, -7.5, 1.863))
     try:
         from mrv.guide import CROP, K_CHASE, KH, KW
+        from mrv.guide import chase_cam_to_ego as guide_chase_cam_to_ego
     except ImportError:  # the MetaDrive env has no pyquaternion; the VACE and DrivingForward venvs run this check
         return
     assert (KW, KH, CROP) == (*BASE_WH, BASE_CROP)
     legacy = K_CHASE.copy()
     legacy[1, 2] += CROP
     assert np.abs(legacy - k512).max() < 1e-9, "512x288 intrinsics differ from mrv/guide.py K_CHASE"
+    assert np.abs(guide_chase_cam_to_ego() - chase_cam_to_ego()).max() < 1e-12, "chase pose differs from mrv/guide.py"
 
 
 if __name__ == "__main__":

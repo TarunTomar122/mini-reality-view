@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 22:21",
+  "text": "First check of the car lesson (step 500 of 2250): the model now draws real-looking solid cars where it used to erase them, but it often gets the colour or type wrong (a white trailer came out rusty orange). Early; training continues overnight. The fast CausVid renderer is still our best.",
+  "img": "figs/carft832_step500_0234.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 20:40",
   "text": "Teaching moving cars too: in our training pairs the 3D picture is from about 2 s away, so moving cars do not line up. Now each moving car's part of the 3D picture is moved along with its real box, so it lands on the photographed car (picture: real photo, moved car, learn-from zones in green). Adds moving-car lessons to roughly 1 in 6 clips.",
   "img": "figs/mov_vehicle_crops.jpg",

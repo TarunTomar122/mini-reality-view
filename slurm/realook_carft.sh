@@ -7,6 +7,10 @@
 #   realook_encode.py, realook_pairs.py (self-test source checks)          <- scripts/ at the commit in CODE_SHA256
 #   scripts_carft/probe_env/vace_aligned.py   <- scripts_carprobe/vace_aligned.py (the file the probe renders used:
 #                                                real_inputs returns 4 values; eval and report only)
+#   scripts_carft/probe_env/train_vace_sim.py <- scripts_realook/train_vace_sim.py (the trainer the probe renders
+#                                                imported; eval-preflight checks the render digest equals theirs)
+# Every python runs with -P (Python 3.11: the script's own directory is NOT put first on sys.path), so PYTHONPATH
+# decides: probe_env/ first for eval + report, scripts_carft/ first for everything else.
 #   slurm/realook_carft.sh, slurm/realook_carft_watch.sh                  <- this file and the watcher
 # Usage (login node, ~/mini-reality-view):
 #   bash slurm/realook_carft.sh selftest                 CPU self-tests (carft + probe) with the cluster .venv
@@ -14,9 +18,11 @@
 #   bash slurm/realook_carft.sh submit train [STEPS]     fine-tune (resumable; default 3000 steps): 1 job
 #   bash slurm/realook_carft.sh submit all [STEPS]       prep chain + train after it: 5 jobs
 #   bash slurm/realook_carft.sh submit eval STEP         probe arms baseline / b1 / c2 with checkpoint STEP + report
+#   bash slurm/realook_carft.sh preflight                eval import / render-digest check on the login node (CPU)
 #   bash slurm/realook_carft.sh cancel                   scancel this user's mrv-realook-carft-* jobs
 # Every job is named mrv-realook-carft-*, on Teaching, <= 8 CPUs; submit refuses when the 16-job cap on this user's
-# mrv-* jobs (array tasks expanded; other projects do not count) would be exceeded. Ids go to runs/realook/carft/jobs.tsv.
+# mrv-* jobs (array tasks expanded; other projects do not count) would be exceeded. Ids go to runs/realook/carft2/jobs.tsv.
+# carft2: fresh roots (runs/realook/carft2, cache-carft2, fit-carft2); nothing from the cancelled carft prep is used.
 # GPU for encode / train / eval: $MRV_CARFT_GPU (default h200_1g.18gb; nvidia_rtx_a6000 also allowed). Renders use the
 # fixed A6000 starting noise, so the look does not depend on the GPU type.
 #SBATCH --partition=Teaching
@@ -31,26 +37,28 @@ set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$HOME/mini-reality-view}"
 umask 077
 run=runs/realook
-root="$run/carft"
+tag=carft2
+root="$run/$tag"
 code="$PWD/scripts_carft"
 mkdir -p "$root/tmp" logs
 export TMPDIR="$PWD/$root/tmp" HF_HOME="$PWD/hf" HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
 export PYTHONPATH="$code:$PWD/scripts_realook:$PWD/scripts:$PWD"
-eval_path="$code/probe_env:$PYTHONPATH"
+eval_path="$code/probe_env:$PYTHONPATH"   # with python -P: probe_env/vace_aligned.py + train_vace_sim.py win
 threads="${SLURM_CPUS_PER_TASK:-2}"
 export OMP_NUM_THREADS="$threads" OPENBLAS_NUM_THREADS="$threads" MKL_NUM_THREADS="$threads"
 unset MRV_REPAINT MRV_ALPHA_THRESHOLD MRV_COVER_ERODE MRV_TEXT MRV_NEG MRV_CFG MRV_TEXT_REGION MRV_DRIVES MRV_NOISE MRV_CACHE
 rev=ec4d2cb062b548996b179d493fdd05340de702a1
-fit="$run/fit-carft"
-cache="$run/cache-carft"
+fit="$run/fit-$tag"
+cache="$run/cache-$tag"
 init="$run/fit-warm3e5/checkpoint-03000.pt"
 gpu="${MRV_CARFT_GPU:-h200_1g.18gb}"
 case "$gpu" in h200_1g.18gb|nvidia_rtx_a6000) ;; *) echo "MRV_CARFT_GPU must be h200_1g.18gb or nvidia_rtx_a6000" >&2; exit 2 ;; esac
-py() { .venv/bin/python -u "$code/realook_carft.py" "$@"; }
+paths=(--root "$root" --cache "$cache" --fit "$fit" --eval-root "$root/eval")
+py() { .venv/bin/python -P -u "$code/realook_carft.py" "$1" "${paths[@]}" "${@:2}"; }  # explicit flags win
 
 need_code() {
   for f in realook_carft.py realook_car_probe.py path3_mesh_control.py train_vace_sim.py vace_aligned.py \
-           realook_encode.py realook_pairs.py probe_env/vace_aligned.py; do
+           realook_encode.py realook_pairs.py probe_env/vace_aligned.py probe_env/train_vace_sim.py; do
     [[ -s "$code/$f" ]] || { echo "missing $code/$f (deploy it first)" >&2; exit 2; }
   done
   [[ -s "$init" ]] || { echo "missing warm start $init" >&2; exit 2; }
@@ -60,7 +68,11 @@ case "${1:-}" in
   selftest)
     need_code
     py self-test
-    .venv/bin/python -u "$code/realook_car_probe.py" self-test
+    .venv/bin/python -P -u "$code/realook_car_probe.py" self-test
+    ;;
+  preflight)
+    need_code
+    PYTHONPATH="$eval_path" py eval-preflight
     ;;
   submit)
     need_code
@@ -121,7 +133,7 @@ case "${1:-}" in
       steps="${3:-3000}"
       train=$(submit_job mrv-realook-carft-train "${after[@]}" --gres="gpu:$gpu:1" --cpus-per-task=4 --mem=64G \
         --time=12:00:00 slurm/realook_carft.sh train "$steps")
-      echo "SUBMITTED train=$train steps=$steps (watcher: nohup bash slurm/realook_carft_watch.sh $train &)"
+      echo "SUBMITTED train=$train steps=$steps (watcher: nohup bash slurm/realook_carft_watch.sh $train $steps > $root/watch.log 2>&1 &)"
     fi
     ;;
   cancel)
@@ -136,7 +148,7 @@ case "${1:-}" in
     ;;
   mesh)   # 2080 Ti: MetaDrive meshes at the GT boxes, target camera, then the alignment sheet
     need_code
-    envs/sim/bin/python -u "$code/realook_carft.py" mesh
+    envs/sim/bin/python -P -u "$code/realook_carft.py" mesh "${paths[@]}"
     py mesh-sheet
     ;;
   encode)
@@ -150,8 +162,8 @@ case "${1:-}" in
     ckpts=("$fit"/checkpoint-*.pt)
     resume=()
     (( ${#ckpts[@]} )) && resume=(--checkpoint "${ckpts[-1]}")
-    .venv/bin/python -u "$code/train_vace_sim.py" train --aligned-sim runs/vace_aligned/sim \
-      --photo-cache "$cache" --init-checkpoint "$init" "${resume[@]}" --lr 3e-5 --warmup 100 --grad-accum 4 \
+    .venv/bin/python -P -u "$code/train_vace_sim.py" train --aligned-sim runs/vace_aligned/sim \
+      --photo-cache "$cache" --bind-cache-content --init-checkpoint "$init" "${resume[@]}" --lr 3e-5 --warmup 100 --grad-accum 4 \
       --revision "$rev" --out "$fit" --steps "${2:-3000}" --save_every 250 --skip-previews &
     pid=$!
     trap 'kill -USR1 "$pid"; wait "$pid"; exit 0' USR1
@@ -166,7 +178,8 @@ case "${1:-}" in
     for d in tracks hints mesh; do
       [[ -e "$eroot/$d" ]] || ln -s "$(realpath "$run/car_probe/$d")" "$eroot/$d"
     done
-    PYTHONPATH="$eval_path" .venv/bin/python -u "$code/realook_car_probe.py" render --root "$eroot" --checkpoint "$ck" \
+    PYTHONPATH="$eval_path" py eval-preflight   # probe_env imports + render digest == the probe's, before any GPU work
+    PYTHONPATH="$eval_path" .venv/bin/python -P -u "$code/realook_car_probe.py" render --root "$eroot" --checkpoint "$ck" \
       --arms baseline b1_u3000_splat c2_u3000_mesh3d --allow-unmatched-reference &
     pid=$!
     trap 'kill -USR1 "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; echo "eval interrupted" >&2; exit 75' USR1
@@ -174,5 +187,5 @@ case "${1:-}" in
     trap - USR1
     PYTHONPATH="$eval_path" py report --step "$((10#$step))"
     ;;
-  *) echo "usage: $0 selftest|submit prep|train [STEPS]|all [STEPS]|eval STEP|cancel" >&2; exit 2 ;;
+  *) echo "usage: $0 selftest|preflight|submit prep|train [STEPS]|all [STEPS]|eval STEP|cancel" >&2; exit 2 ;;
 esac

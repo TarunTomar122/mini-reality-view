@@ -271,6 +271,8 @@ def main():
     parser.add_argument("--grad-accum", type=int, default=1, help="Examples per domain per optimizer step")
     parser.add_argument("--photo-cache", type=Path,
                         help="Real-photo pairs encoded by realook_encode.py (x0, context, moving-object weight)")
+    parser.add_argument("--bind-cache-content", action="store_true",
+                        help="Bind checkpoints (and resume) to the SHA-256 of every --photo-cache file's bytes")
     parser.add_argument("--ffgs-control", type=Path, help="Render the five dev drives with full FF-GS TPV controls")
     parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
@@ -367,6 +369,8 @@ def main():
     if args.photo_cache and (args.mode != "train" or not args.aligned_sim or
                              args.real_train or args.aligned_windows or args.ddp):
         parser.error("--photo-cache trains alone (pass --aligned-sim for the format; --init-checkpoint optional)")
+    if args.bind_cache_content and not args.photo_cache:
+        parser.error("--bind-cache-content needs --photo-cache")
     if not args.photo_cache and bool(args.real_train) != bool(args.init_checkpoint):
         parser.error("Mixed training requires --real-train and --init-checkpoint together")
     if args.real_train and (not args.aligned_windows or
@@ -725,12 +729,23 @@ def run_on_device(args, device, rank):
         if len(files) < 50:
             raise ValueError(f"Only {len(files)} encoded real-photo clips in {args.photo_cache}")
         identity["photo_clips_sha256"] = hashlib.sha256("\n".join(p.name for p in files).encode()).hexdigest()
-        if checkpoint and checkpoint["identity"] != identity:
+        if checkpoint and not args.bind_cache_content and checkpoint["identity"] != identity:
             raise ValueError("Checkpoint data or model identity changed")
         cached = []
+        content = hashlib.sha256()
         for path in files:
-            item = torch.load(path, map_location="cpu", weights_only=True)
+            payload = path.read_bytes()
+            if args.bind_cache_content:  # resume only onto byte-identical cache files (realook_carft, Astra 3 Dec)
+                content.update(f"{path.name}\t{hashlib.sha256(payload).hexdigest()}\n".encode())
+            item = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
             cached.append((item["x0"], item["context"], item["weight"]))
+            del payload
+        if args.bind_cache_content:
+            identity["photo_cache_content_sha256"] = content.hexdigest()
+            print(f"PHOTO_CACHE_CONTENT {content.hexdigest()}", flush=True)
+            if checkpoint and checkpoint["identity"] != identity:
+                raise ValueError("Checkpoint data or model identity changed (photo cache content differs from the "
+                                 "cache this run was trained on)")
         real_cached = None
         print(f"Loaded {len(cached)} real-photo clips", flush=True)
         del vae

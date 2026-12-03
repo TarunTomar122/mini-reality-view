@@ -28,7 +28,8 @@ from the window whose centre is nearest; not joined). That is exactly `slurm/rea
                    truncated to the shorter one's count (ticks past it stay black and are not scored). A model that
                    follows its control must look like the fed drive, not like its own.
   --follow-up --candidate ARM   the second-seed / wrong-drive run (slurm/realook_live.sh submit-followup ARM): the four
-                   _n1 arms, ARM itself and x_ARM, all rendered by this code into their own root.
+                   _n1 arms (a_unipc24, b_unipc4, c_cv3_zeros_s10, c_cv3_zeros_s13), ARM itself and x_ARM, all
+                   rendered by this code into their own root.
 
 Re-noise draws for CausVid come from the CPU generator (seed = 1000 * noise_id + 1 + step), the same for every window, so
 the arm is deterministic on any GPU, like the saved starting noise. Precision follows upstream CausVid
@@ -133,7 +134,9 @@ def arm_specs():
     return arms
 
 
-SECOND_SEED_ARMS = ("a_unipc24", "b_unipc4", "c_cv3_zeros_s10", "c_cv3_pos2_s10")
+# c_cv3_zeros_s13: the Step-1 candidate (Astra), so its follow-up has a matched second seed. c_cv3_pos2_s10_n1 dropped:
+# the pos2 text variant is not the candidate and zeros_s10_n1 is the same-text control one scale step down.
+SECOND_SEED_ARMS = ("a_unipc24", "b_unipc4", "c_cv3_zeros_s10", "c_cv3_zeros_s13")
 ARMS = arm_specs()
 DEFAULT_ARMS = tuple(name for name in ARMS if not name.endswith("_n1") and not name.startswith("x_"))
 CANDIDATES = tuple(name for name in ARMS if not name.startswith("x_"))
@@ -1379,14 +1382,15 @@ def self_test():
             CAUSVID_SHA256 = saved_sha
     assert ordered(["c_cv3_zeros_s07", "a_unipc24_n1", "b_unipc4"]) == ["b_unipc4", "a_unipc24_n1", "c_cv3_zeros_s07"]
     # teachers by noise; follow-up arm set; wrong-drive window map; MIG label; teacher-parity tolerance
-    assert teacher_for("b_unipc4") == "a_unipc24" and teacher_for("c_cv3_pos2_s10_n1") == "a_unipc24_n1"
+    assert teacher_for("b_unipc4") == "a_unipc24" and teacher_for("c_cv3_zeros_s13_n1") == "a_unipc24_n1"
     assert teacher_for("a_unipc24") is None and teacher_for("a_unipc24_n1") is None
     assert teacher_for("x_c_cv3_zeros_s10") is None and teacher_for("b_unipc4_n1") == "a_unipc24_n1"
     assert not set(DEFAULT_ARMS) & {n for n in ARMS if n.endswith("_n1") or n.startswith("x_")}
     assert follow_up_arms("c_cv3_zeros_s13") == ["a_unipc24_n1", "b_unipc4_n1", "c_cv3_zeros_s10_n1",
-                                                 "c_cv3_pos2_s10_n1", "c_cv3_zeros_s13", "x_c_cv3_zeros_s13"]
-    assert follow_up_arms("b_unipc4_n1") == ["a_unipc24_n1", "b_unipc4_n1", "c_cv3_zeros_s10_n1", "c_cv3_pos2_s10_n1",
+                                                 "c_cv3_zeros_s13_n1", "c_cv3_zeros_s13", "x_c_cv3_zeros_s13"]
+    assert follow_up_arms("b_unipc4_n1") == ["a_unipc24_n1", "b_unipc4_n1", "c_cv3_zeros_s10_n1", "c_cv3_zeros_s13_n1",
                                              "x_b_unipc4_n1"]
+    assert "c_cv3_pos2_s10_n1" not in ARMS and ARMS["c_cv3_zeros_s13_n1"]["scale"] == 1.3
     for bad in ("x_b_unipc4", "nope"):
         try:
             follow_up_arms(bad)

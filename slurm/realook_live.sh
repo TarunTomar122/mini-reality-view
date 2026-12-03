@@ -24,7 +24,8 @@
 #                                         runs/realook/live_step1_followup: the four *_n1 second-seed arms, CANDIDATE
 #                                         re-rendered by this code, and x_CANDIDATE (CANDIDATE fed the other drive's
 #                                         controls, 0468 <-> 0043, truncated to the shorter window count); then its report.
-#                                         GPU: MRV_RENDER_GRES (default gpu:nvidia_rtx_a6000:1).
+#                                         GPU: MRV_RENDER_GRES (default gpu:nvidia_rtx_a6000:1; gpu:h200_1g.18gb:1 lifts
+#                                         the saxa exclude, since the 1g slices live on saxa; other H200 gres is refused).
 #   bash slurm/realook_live.sh cancel     scancel only this user's mrv-realook-live-* jobs
 #   bash slurm/realook_live.sh report     rebuild compare/ from what exists (also run at the end of both jobs)
 #   bash slurm/realook_live.sh report-followup CANDIDATE   the same for the follow-up root
@@ -118,15 +119,26 @@ submit_guard() {  # NEED-SLOTS: lock, squeue, no live job queued, 16-job cap, wr
   chain="live-$(date -u +%Y%m%dT%H%M%SZ)"
 }
 
-submit_job() {  # NAME SBATCH-FLAGS...: prints the id; records it the moment sbatch accepts; never retries
-  local name=$1 id
-  shift
+exclude_for() {  # GRES -> nodes to exclude. h200_1g.18gb slices live on saxa, so saxa stays allowed for them; the saxa
+  # 3g slices and the full H200 belong to HALO and are refused; every other GPU type keeps saxa excluded.
+  case "$1" in
+    gpu:h200_1g.18gb:*) echo damnii10,damnii11 ;;
+    *h200*) echo "refusing gres '$1': only h200_1g.18gb slices of saxa are allowed (3g / full H200 are HALO's)" >&2
+            return 4 ;;
+    *) echo damnii10,damnii11,saxa ;;
+  esac
+}
+
+submit_job() {  # NAME GRES SBATCH-FLAGS...: prints the id; records it the moment sbatch accepts; never retries
+  local name=$1 gres=$2 exclude id
+  shift 2
+  exclude=$(exclude_for "$gres") || return 4
   if [[ "$name" != mrv-realook-live-* ]]; then
     echo "refusing to submit '$name': this launcher's jobs are named mrv-realook-live-*" >&2
     return 4
   fi
-  if ! id=$(MRV_LIVE_CODE="$code" sbatch --parsable --export=ALL --partition=Teaching --exclude=damnii10,damnii11,saxa \
-      -J "$name" "$@"); then
+  if ! id=$(MRV_LIVE_CODE="$code" sbatch --parsable --export=ALL --partition=Teaching --exclude="$exclude" \
+      --gres="$gres" -J "$name" "$@"); then
     echo "sbatch refused $name; ids already accepted for $chain are in $ledger (bash slurm/realook_live.sh cancel)" >&2
     return 4
   fi
@@ -161,9 +173,9 @@ print("CAUSVID", hf_hub_download(L.CAUSVID_REPO, L.CAUSVID_FILE, revision=L.CAUS
       *) echo "MRV_PROFILE_GPU must be a6000 or 2080ti" >&2; exit 2 ;;
     esac
     submit_guard 2
-    render=$(submit_job mrv-realook-live-render --gres="${MRV_RENDER_GRES:-gpu:nvidia_rtx_a6000:1}" \
+    render=$(submit_job mrv-realook-live-render "${MRV_RENDER_GRES:-gpu:nvidia_rtx_a6000:1}" \
       --cpus-per-task=6 --mem=64G --time=02:00:00 slurm/realook_live.sh render)
-    profile=$(submit_job mrv-realook-live-profile --gres="$profile_gres" \
+    profile=$(submit_job mrv-realook-live-profile "$profile_gres" \
       --cpus-per-task=4 --mem=32G --time=00:40:00 slurm/realook_live.sh profile)
     echo "SUBMITTED $chain render=$render profile=$profile code=$code (ledger $ledger)"
     ;;
@@ -172,7 +184,7 @@ print("CAUSVID", hf_hub_download(L.CAUSVID_REPO, L.CAUSVID_FILE, revision=L.CAUS
     need_candidate "${2:-}"
     submit_guard 1
     followup_root_ready
-    render=$(submit_job mrv-realook-live-followup --gres="${MRV_RENDER_GRES:-gpu:nvidia_rtx_a6000:1}" \
+    render=$(submit_job mrv-realook-live-followup "${MRV_RENDER_GRES:-gpu:nvidia_rtx_a6000:1}" \
       --cpus-per-task=6 --mem=64G --time=02:00:00 slurm/realook_live.sh render-followup "$2")
     echo "SUBMITTED $chain follow-up candidate=$2 render=$render code=$code root=$followup_root (ledger $ledger)"
     ;;

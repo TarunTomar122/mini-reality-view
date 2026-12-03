@@ -52,7 +52,8 @@ case "$1" in
     [[ -n "${MRV_TEXT:-}" ]] && text=(--text-embeds "$MRV_TEXT")
     [[ -n "${MRV_NEG:-}" ]] && text+=(--neg-embeds "$MRV_NEG")
     [[ -n "${MRV_CFG:-}" ]] && text+=(--cfg "$MRV_CFG")  # invalid combinations are refused by the parser
-    echo "EVAL_ARM text=${MRV_TEXT:-zeros} neg=${MRV_NEG:-none} cfg=${MRV_CFG:-1}"
+    [[ "${MRV_TEXT_REGION:-}" == seen ]] && text+=(--text-region)
+    echo "EVAL_ARM text=${MRV_TEXT:-zeros} neg=${MRV_NEG:-none} cfg=${MRV_CFG:-1} region=${MRV_TEXT_REGION:-all}"
     exec .venv/bin/python -u scripts_realook/train_vace_sim.py render --aligned-sim runs/vace_aligned/sim --first 22 \
       --seed "${6:-0}" --revision "$rev" --checkpoint "$3" --out "$run/eval-$2" --ffgs-control "$run/ffgs-clean" \
       --noise-file "$run/noise_seed0_a6000.pt" "${blend[@]}" "${text[@]}"  # fixed noise: same look on every GPU type

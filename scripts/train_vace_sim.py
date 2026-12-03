@@ -158,11 +158,18 @@ def sample_rgb(model, vae, context, text, args):
 def guided(model, latent, t, context, text, args):
     velocity = predict(model, latent, t[None], context, text)
     negative = getattr(args, "text_neg", None)
-    if negative is None:
-        return velocity
-    # Classifier-free guidance on the text only; the same VACE control goes to both branches.
-    unguided = predict(model, latent, t[None], context, negative)
-    return unguided + args.cfg * (velocity - unguided)
+    if negative is not None:
+        # Classifier-free guidance on the text only; the same VACE control goes to both branches.
+        unguided = predict(model, latent, t[None], context, negative)
+        velocity = unguided + args.cfg * (velocity - unguided)
+    if getattr(args, "text_region", False) and getattr(args, "text_zero", None) is not None:
+        # Text sharpening only where the cameras saw the scene: in splat holes the prompt invents road markings, so
+        # there keep the zero-text prediction. VACE mask channels 32: are 1 on holes; their mean per latent cell is the
+        # hole fraction (3 Dec probe).
+        base = predict(model, latent, t[None], context, args.text_zero)
+        seen = 1 - context[:, 32:].float().mean(1, keepdim=True)
+        velocity = base + seen * (velocity - base)
+    return velocity
 
 
 @torch.no_grad()
@@ -289,12 +296,15 @@ def main():
     parser.add_argument("--text-embeds", type=Path, help="Render: cached umT5 prompt embedding (realook_text.py)")
     parser.add_argument("--neg-embeds", type=Path, help="Render: cached negative-prompt embedding for --cfg")
     parser.add_argument("--cfg", type=float, default=1.0, help="Render: text guidance scale (1 = off)")
+    parser.add_argument("--text-region", action="store_true", help="Render: apply the text only where splats saw the scene")
     parser.add_argument("--blend-windows", action="store_true",
                         help="Real renders: denoise overlapping windows together and cross-fade (no seams)")
     parser.add_argument("--noise-file", type=Path,
                         help="Render from this saved starting noise instead of a per-GPU seeded draw (same look on any GPU)")
     parser.add_argument("--seeds", type=int, nargs="+", help="Render multiple seeds with one GPU model load")
     args = parser.parse_args()
+    if args.text_region and not args.text_embeds:
+        parser.error("--text-region needs --text-embeds")
     if (args.cfg > 1) != bool(args.neg_embeds) or (args.neg_embeds and not args.text_embeds):
         parser.error("--cfg > 1 needs both --text-embeds and --neg-embeds (and --neg-embeds needs --cfg > 1)")
     if args.mode == "self-test":
@@ -764,10 +774,13 @@ def run_on_device(args, device, rank):
     text = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
     args.text_neg = None
     args.text_id = None  # None = the original zero-text, cfg-1 baseline
+    args.text_zero = None
     if args.mode == "render" and getattr(args, "text_embeds", None):
         # Sharpness probe (Neon): a real umT5 prompt, optionally with classifier-free guidance against a negative.
+        args.text_zero = text
         text = torch.load(args.text_embeds, map_location="cpu", weights_only=True).to(device, dtype)
-        args.text_id = {"text_sha256": hashlib.sha256(args.text_embeds.read_bytes()).hexdigest(), "cfg": 1.0}
+        args.text_id = {"text_sha256": hashlib.sha256(args.text_embeds.read_bytes()).hexdigest(), "cfg": 1.0,
+                        "region": "seen" if args.text_region else "all"}
         if args.cfg > 1:
             args.text_id.update(cfg=float(args.cfg),
                                 neg_sha256=hashlib.sha256(args.neg_embeds.read_bytes()).hexdigest() if args.neg_embeds else None)

@@ -338,8 +338,6 @@ def frame_marks(p, name, refs, outs, states):
 
 # ------------------------------------------------------------------------------------------------------------ report
 def tracks_report(a):
-    from realook_composite import paste  # noqa: F401  (import check: live_egoctl.drive_inputs pastes the sprite)
-
     L.check_env()
     root, compare = a.root, a.root / "compare"
     compare.mkdir(parents=True, exist_ok=True)
@@ -577,7 +575,8 @@ def self_test():
             rows = tick_rows("scene-x", np.array([0, 2]))
             assert [r["tick"] for r in rows] == [0, 2] and front_file(rows[0]).name.endswith("__CAM_FRONT__1.jpg")
             image = front_photo(rows[0], (64, 48))
-            assert image.shape == (48, 64, 3) and tuple(image[24, 32]) == (200, 10, 10) and not image[0].any()
+            assert image.shape == (48, 64, 3) and np.abs(image[24, 32].astype(int) - (200, 10, 10)).max() <= 8 \
+                and not image[0].any() and image[6:42].min(axis=(0, 1))[0] > 150  # JPEG: near, not exact
             try:
                 tick_rows("scene-x", np.array([5]))
                 raise AssertionError("a tick outside the manifest must be refused")

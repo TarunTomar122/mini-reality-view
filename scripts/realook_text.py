@@ -1,6 +1,6 @@
 """Cache umT5 prompt embeddings for the Wan 2.1 text cross-attention (same recipe as diffusers WanPipeline).
 
-  python scripts/realook_text.py OUT_DIR   -> OUT_DIR/{pos,neg,empty}.pt, each [1, 512, 4096] bfloat16
+  python scripts/realook_text.py OUT_DIR   -> OUT_DIR/{pos,neg,empty,pos2,neg2}.pt, each [1, 512, 4096] bfloat16
 """
 import argparse
 import html
@@ -21,6 +21,9 @@ PROMPTS = {
     "neg": ("blurry, soft focus, smeared, painterly, motion blur, low quality, distorted, deformed, jagged artifacts, "
             "overexposed"),
     "empty": "",
+    # v2 (3 Dec): describe the look, not the content; v1 "clear lane markings" made the model invent markings.
+    "pos2": "a sharp, natural, photo-realistic video of a city street, fine detail, realistic photography",
+    "neg2": "blurry, soft focus, smeared, painterly, low quality, distorted, deformed",
 }
 
 

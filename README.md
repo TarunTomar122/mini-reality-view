@@ -23,7 +23,8 @@ game rendering. This is the main line of work from 2 Dec on.
 ![1 Dec vs tonight, Singapore scene-0043](docs/figs/realook_morning_0043.png)
 
 *Left: 1 Dec, the first real-camera run. Right: 3 Dec. Cleaned splat input, the video model trained on real photos
-(1,000 steps), and our car pasted on as a 3D model. Side-by-side videos:
+(3,000 steps, rendered on an RTX A6000), and our car pasted on as a 3D model. All five drives:
+[overview](docs/figs/realook_morning_all.jpg). Side-by-side videos:
 [0234](docs/videos/realook_morning_0234.mp4) · [0043](docs/videos/realook_morning_0043.mp4) ·
 [0396](docs/videos/realook_morning_0396.mp4) · [0285](docs/videos/realook_morning_0285.mp4) ·
 [0468 rain](docs/videos/realook_morning_0468.mp4)*

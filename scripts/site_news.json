@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 15:41",
+  "text": "Training launched: the car lesson. About 350 clips where clearly visible parked cars are marked 'redraw and match the real photo' (green), and hidden, far or moving cars are left out (red), mixed with 350 normal clips so the model keeps the street. Data prep then ~3000 training steps overnight, with test videos every 500 steps on the brick street and Singapore drives.",
+  "img": "figs/carft2_weights_sample.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 14:39",
   "text": "Building the car lesson: from our real-photo training pairs, every parked car is marked 'redraw' and the model must reproduce the real photo there. About 3 parked cars per frame in 58% of clips. The green zones sit on the parked cars (picture: real photo, the 3D hint, zones). Preparing the data now; training next.",
   "img": "figs/carft_pairs_sample.jpg",

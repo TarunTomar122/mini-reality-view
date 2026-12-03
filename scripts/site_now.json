@@ -1,9 +1,9 @@
 {
  "title": "Currently working on",
- "text": "Real-look chase view. Now: (1) sharper frames: testing 832x480 (3D picture drawn at full size) and redrawing only cars and people, because the model currently copies smudged cars; (2) steady video: seams fixed, softness next; (3) live at 10 fps: plan ready.",
+ "text": "Real-look chase view. Now: training the model to redraw parked cars as real cars (the 'car lesson'), test videos every 500 steps overnight. Also running: 832x480 resolution comparison and the first live-speed test (fewer drawing steps).",
  "tags": [
   "video",
   "splat"
  ],
- "img": "figs/realook_text3_compare.jpg"
+ "img": "figs/carft2_weights_sample.jpg"
 }

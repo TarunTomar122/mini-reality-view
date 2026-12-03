@@ -3,7 +3,9 @@
   python scripts/realook_text.py OUT_DIR   -> OUT_DIR/{pos,neg,empty}.pt, each [1, 512, 4096] bfloat16
 """
 import argparse
+import html
 import json
+import re
 from pathlib import Path
 
 import torch
@@ -22,6 +24,17 @@ PROMPTS = {
 }
 
 
+def prompt_clean(text):
+    # Same as diffusers' Wan pipeline: ftfy (if installed), HTML unescape twice, strip, collapse whitespace.
+    try:
+        import ftfy
+        text = ftfy.fix_text(text)
+    except ImportError:
+        pass
+    text = html.unescape(html.unescape(text)).strip()
+    return re.sub(r"\s+", " ", text).strip()
+
+
 @torch.inference_mode()
 def main(out):
     root = Path(snapshot_download(BASE, revision=BASE_REVISION, local_files_only=True,
@@ -31,7 +44,7 @@ def main(out):
     encoder = UMT5EncoderModel.from_pretrained(root / "text_encoder", torch_dtype=torch.bfloat16).to(device).eval()
     out.mkdir(parents=True, exist_ok=True)
     for name, prompt in PROMPTS.items():
-        tokens = tokenizer([prompt], padding="max_length", max_length=MAX_LEN, truncation=True,
+        tokens = tokenizer([prompt_clean(prompt)], padding="max_length", max_length=MAX_LEN, truncation=True,
                            add_special_tokens=True, return_attention_mask=True, return_tensors="pt")
         mask = tokens.attention_mask.to(device)
         hidden = encoder(tokens.input_ids.to(device), mask).last_hidden_state

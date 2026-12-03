@@ -295,6 +295,8 @@ def main():
                         help="Render from this saved starting noise instead of a per-GPU seeded draw (same look on any GPU)")
     parser.add_argument("--seeds", type=int, nargs="+", help="Render multiple seeds with one GPU model load")
     args = parser.parse_args()
+    if (args.cfg > 1) != bool(args.neg_embeds) or (args.neg_embeds and not args.text_embeds):
+        parser.error("--cfg > 1 needs both --text-embeds and --neg-embeds (and --neg-embeds needs --cfg > 1)")
     if args.mode == "self-test":
         self_test()
         return
@@ -761,10 +763,14 @@ def run_on_device(args, device, rank):
     # Keep text constant so the camera video's contribution is measurable.
     text = torch.zeros((1, 1, model.config.text_dim), dtype=dtype, device=device)
     args.text_neg = None
+    args.text_id = None  # None = the original zero-text, cfg-1 baseline
     if args.mode == "render" and getattr(args, "text_embeds", None):
         # Sharpness probe (Neon): a real umT5 prompt, optionally with classifier-free guidance against a negative.
         text = torch.load(args.text_embeds, map_location="cpu", weights_only=True).to(device, dtype)
+        args.text_id = {"text_sha256": hashlib.sha256(args.text_embeds.read_bytes()).hexdigest(), "cfg": 1.0}
         if args.cfg > 1:
+            args.text_id.update(cfg=float(args.cfg),
+                                neg_sha256=hashlib.sha256(args.neg_embeds.read_bytes()).hexdigest() if args.neg_embeds else None)
             if not args.neg_embeds:
                 raise ValueError("--cfg > 1 needs --neg-embeds")
             args.text_neg = torch.load(args.neg_embeds, map_location="cpu", weights_only=True).to(device, dtype)

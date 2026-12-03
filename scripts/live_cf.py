@@ -759,6 +759,166 @@ def palindrome_report(root, compare, summary):
     return out
 
 
+# --------------------------------------------------------------------------------------------------------- diag
+DIAG_TICKS = 81   # 21 planes: the window-19 variant never evicts
+DIAG_TIMING_CHUNKS = 24
+DIAG_VARIANTS = {
+    "causal_default": dict(),
+    "causal_w19_absolute": dict(window=19, rope="absolute"),
+    "causal_scale20": dict(scale=2.0),
+}
+
+
+@torch.no_grad()
+def run_variant(live, rgb, cov, n, control="buffered", noise_id=0, window=None, rope=None, scale=None, **run_kw):
+    """live.run with temporarily changed cache window / rope rule / VACE scale (the same installed processors)"""
+    st = live.cv.state
+    saved = (st.window, st.rope, live.scales)
+    try:
+        st.window = st.window if window is None else int(window)
+        st.rope = st.rope if rope is None else rope
+        if scale is not None:
+            live.scales = torch.full_like(live.scales, float(scale))
+        return live.run(rgb, cov, n, control, noise_id, **run_kw)
+    finally:
+        st.window, st.rope, live.scales = saved
+        live.reset()
+
+
+@torch.no_grad()
+def bidirectional_cf(live, rgb, cov, n, seed=7000):
+    """CF++ weights WITHOUT causality: stock full attention over 17-frame windows (starts 0, 16, 32, ...), CF++'s
+    4-step warped schedule on all 5 latents jointly, the stock VACE packer (vace_aligned.encode_context)"""
+    from vace_aligned import encode_context
+
+    frames = np.zeros((n, WH[1], WH[0], 3), np.uint8)
+    vae = live.vs.vae
+    for w, start in enumerate(range(0, max(n - 1, 1), 16)):
+        clip = np.arange(start, start + 17).clip(max=len(rgb) - 1)
+        ctx = encode_context(vae, rgb[clip], cov[clip]).to(live.dtype)
+        x = torch.randn((1, 16, 5, WH[1] // 8, WH[0] // 8), generator=torch.Generator().manual_seed(seed + w))
+        x = x.to(live.device, live.dtype)
+        steps = live.first
+        with live.cv.bidirectional() as model:
+            for i, t in enumerate(steps):
+                v = model(hidden_states=x, timestep=torch.tensor([float(t)], device=live.device),
+                          encoder_hidden_states=live.text, control_hidden_states=ctx,
+                          control_hidden_states_scale=live.scales, return_dict=False)[0]
+                x0 = (x.double() - sigma_of(t) * v.double()).to(v.dtype)
+                if i + 1 < len(steps):
+                    nxt = sigma_of(steps[i + 1])
+                    eps = torch.randn(x0.shape, generator=torch.Generator().manual_seed(seed + 100 * w + i + 1))
+                    x = ((1 - nxt) * x0.float() + nxt * eps.to(live.device).float()).to(x0.dtype)
+        out = L.decode_rgb(vae, x0)
+        keep = [t for t in range(start, start + 17) if t < n]
+        frames[keep] = out[:len(keep)]
+    return frames
+
+
+def lora_layers(model):
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    return [m for m in model.modules() if isinstance(m, BaseTunerLayer)]
+
+
+def resize_control(rgb, cov, wh):
+    import torch.nn.functional as F
+
+    x = torch.from_numpy(rgb).permute(0, 3, 1, 2).float()
+    x = F.interpolate(x, size=(wh[1], wh[0]), mode="bilinear", antialias=True, align_corners=False)
+    c = F.interpolate(torch.from_numpy(cov)[:, None].float(), size=(wh[1], wh[0]), mode="nearest")[:, 0] > 0.5
+    return x.round().clamp(0, 255).byte().permute(0, 2, 3, 1).numpy(), c.numpy()
+
+
+def timing_variants(live, rgb, cov, chunks=None):
+    """steady-state chunk timing for cheap speed levers: LoRA merged into the weights; 512x288 instead of 832x480"""
+    timer = gpu_timer()
+    chunks = chunks or DIAG_TIMING_CHUNKS
+    n = min(1 + 4 * chunks, len(rgb))
+    out = {"gpu": L.gpu_label(live.device), "chunks": chunks, "variants": {}}
+    small_rgb, small_cov = resize_control(rgb[:n], cov[:n], (512, 288))
+    layers = lora_layers(live.model)
+    big = (live.wh, live.packer)
+    small_packer = ControlPacker(live.vs, (512, 288))
+    small_packer.precompute_zero(chunks + 1)
+    for name, merged, small in (("832x480_lora_unmerged", False, False), ("832x480_lora_merged", True, False),
+                                ("512x288_lora_unmerged", False, True), ("512x288_lora_merged", True, True)):
+        try:
+            if merged:
+                for m in layers:
+                    m.merge()
+            if small:
+                live.wh, live.packer = (512, 288), small_packer
+            args = (small_rgb, small_cov) if small else (rgb[:n], cov[:n])
+            live.run(*args, min(1 + 4 * 6, n), "buffered", 0)   # warm-up
+            _, _, rows = live.run(*args, n, "buffered", 0, timer=timer)
+        finally:
+            live.wh, live.packer = big
+            if merged:
+                for m in layers:
+                    m.unmerge()
+        s = latency_summary(rows, live.cv.state.sink, live.cv.state.window)["steady_window_full"]
+        out["variants"][name] = {k: s[k] for k in ("control_ms", "denoise_ms", "decode_ms", "commit_ms", "chunk_total_ms",
+                                                    "denoise_forward_ms", "fresh_fps_sustained_median",
+                                                    "ten_fps_reachable")}
+        print(f"TIMING_VARIANT {name}: chunk total {s['chunk_total_ms']['median']:.0f} ms -> "
+              f"{s['fresh_fps_sustained_median']:.1f} fresh fps (forward {s['denoise_forward_ms']['median']:.0f}, "
+              f"control {s['control_ms']['median']:.0f}, decode {s['decode_ms']['median']:.0f}, commit "
+              f"{s['commit_ms']['median']:.0f} ms)", flush=True)
+    return out
+
+
+def stage_diag(live, drives, root):
+    """is the look loss a transfer gap or the causal path? CF++ bidirectional vs causal variants on the first 81 ticks"""
+    out_dir = root / "diag"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scene = SCENES[0]
+    drive = drives[scene]
+    rgb, cov = drive["variants"][True]
+    plain_rgb, plain_cov = drive["variants"][False]
+    sprite = E.load_sprite()
+    covered = plain_cov & ~E.sprite_keep(sprite)[None]
+    n = min(DIAG_TICKS, len(rgb))
+    selected = drive["selected"][:n]
+    frames = {}
+    t0 = perf_counter()
+    frames["cf_bidirectional_4step"] = bidirectional_cf(live, rgb, cov, n)
+    print(f"DIAG cf_bidirectional_4step {perf_counter() - t0:.1f}s", flush=True)
+    for name, kw in DIAG_VARIANTS.items():
+        t0 = perf_counter()
+        frames[name] = run_variant(live, rgb, cov, n, **kw)[0]
+        print(f"DIAG {name} {perf_counter() - t0:.1f}s", flush=True)
+    ref = BIDIR / BIDIR_ARMS[0] / f"{scene}.pt"
+    if ref.exists():
+        frames["bidir_causvid"] = torch.load(ref, map_location="cpu", weights_only=True)["rgb"][:n].permute(0, 2, 3, 1).numpy()
+    summary = {"ticks": n, "drive": scene, "arms": {}}
+    for name, f in frames.items():
+        m = L.frame_metrics(torch.from_numpy(f).permute(0, 3, 1, 2), None, selected,
+                            torch.from_numpy(plain_rgb[:n]).permute(0, 3, 1, 2), torch.from_numpy(covered[:n]))
+        m["thirds"] = drift_metrics(f, selected, plain_rgb[:n], covered[:n])
+        summary["arms"][name] = m
+        print(f"DIAG_METRIC {name} covered MAE {m['mae_vs_control_on_covered']:.1f} change {m['frame_change_mean']:.1f} "
+              f"late sat {m['thirds']['late']['saturation']:.3f}", flush=True)
+    shown = np.where(cov[..., None], rgb, 0)
+    layout = [("control as fed (splats + our car, holes black)", shown[:n]),
+              ("BIDIRECTIONAL CausVid 3-step (reference)", frames.get("bidir_causvid")),
+              ("CF++ weights, BIDIRECTIONAL 4-step (no causality)", frames["cf_bidirectional_4step"]),
+              ("CF++ CAUSAL 2-step: sink 1 + window 8, cache rope (default)", frames["causal_default"]),
+              ("CF++ CAUSAL: window 19 (no eviction), absolute rope", frames["causal_w19_absolute"]),
+              ("CF++ CAUSAL: default cache, VACE scale 2.0", frames["causal_scale20"])]
+
+    def sheet(i):
+        tiles = [L.tile(np.zeros((WH[1], WH[0], 3), np.uint8) if f is None else f[i], label) for label, f in layout]
+        return L.grid(tiles, 3, f"{scene} t{i:04d} | diagnostic: transfer gap vs causal path | zero text, 832x480")
+
+    for i in sorted({min(8, n - 1), min(40, n - 1), max(n - 4, 0)}):
+        sheet(i).convert("RGB").save(out_dir / f"diag_{scene}_t{i:04d}.jpg", quality=88)
+    L.write_mp4((sheet(j) for _, j in L.held_indices(selected)), out_dir / f"diag_{scene}.mp4")
+    summary["timing_variants"] = timing_variants(live, rgb, cov)
+    L.atomic_json(summary, out_dir / "summary.json")
+    print("DIAG_DONE", flush=True)
+
+
 # --------------------------------------------------------------------------------------------------------- run
 def build(device, dtype, root, loaders=None):
     """VAE + VACE/LoRA + CF++ swap -> (live, shared)"""
@@ -818,6 +978,8 @@ def run(a):
         stage_timing(live, drives, root, cold)
     if "render" in stages:
         stage_render(live, drives, root, shared)
+    if "diag" in stages:
+        stage_diag(live, drives, root)
     if "report" in stages:
         del live
         if L.on_gpu():
@@ -1105,6 +1267,12 @@ def self_test():
             assert pal["frames"] == 28 and sum(r["pairs"] for r in pal["by_separation"]) == 13
             assert (root / "compare" / f"{SCENES[0]}_palindrome_drift.jpg").exists()
             assert (root / "arms" / PALINDROME / f"{SCENES[0]}.pt").exists()
+            globals()["DIAG_TIMING_CHUNKS"] = 3
+            a.stages = ("diag",)
+            run(a)
+            diag = json.loads((root / "diag" / "summary.json").read_text())
+            assert set(diag["arms"]) == {"cf_bidirectional_4step", "bidir_causvid", *DIAG_VARIANTS}
+            assert len(diag["timing_variants"]["variants"]) == 4 and list((root / "diag").glob("diag_*.jpg"))
         finally:
             WH, SCENES, BIDIR, CF_RECORD = (saved[k] for k in ("WH", "SCENES", "BIDIR", "CF_RECORD"))
             for k, v in saved_e.items():
@@ -1113,6 +1281,7 @@ def self_test():
                 setattr(L, k, v)
             train_vace_sim.load_codec, realook_composite.verify_stamp = saved_m
             globals()["CAUSALITY_TICKS"], globals()["CAUSALITY_CUTS"] = saved_c
+            globals()["DIAG_TIMING_CHUNKS"] = 24
     print("SELFTEST fake end-to-end: parity + swap, causality PASS, timing, 3 arms x 2 drives rendered + reused, report",
           flush=True)
     print("SELFTEST_OK", flush=True)
@@ -1125,8 +1294,8 @@ def main():
     parser.add_argument("--stages", default=",".join(STAGES))
     a = parser.parse_args()
     a.stages = tuple(s for s in a.stages.split(",") if s)
-    if set(a.stages) - set(STAGES):
-        parser.error(f"unknown stages {set(a.stages) - set(STAGES)}")
+    if set(a.stages) - set(STAGES + ("diag",)):
+        parser.error(f"unknown stages {set(a.stages) - set(STAGES + ('diag',))}")
     signal.signal(signal.SIGUSR1, L.request_stop)
     signal.signal(signal.SIGTERM, L.request_stop)
     if a.stage == "self-test":

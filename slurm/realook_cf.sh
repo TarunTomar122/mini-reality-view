@@ -15,7 +15,8 @@
 # Usage (login node, from ~/mini-reality-view):
 #   bash slurm/realook_cf.sh selftest           CPU self-test (tiny models, synthetic drives)
 #   bash slurm/realook_cf.sh verify             sha256 + payload check of the downloaded CF++ checkpoint (login node)
-#   bash slurm/realook_cf.sh submit a6000|1g    one job mrv-realook-cf-<gpu> -> runs/realook/live_cf/<gpu>/
+#   bash slurm/realook_cf.sh submit a6000|1g [stages]  one job mrv-realook-cf-<gpu>[-<stages>] -> runs/realook/live_cf/<gpu>/
+#                                               (stages e.g. "diag": transfer-gap diagnostic + speed-lever timing)
 #   bash slurm/realook_cf.sh cancel             scancel this user's mrv-realook-cf* jobs
 #   bash slurm/realook_cf.sh report a6000|1g    rebuild compare/ (CPU detector if no GPU: slow)
 # Pull: rsync -a --timeout=60 mlp:mini-reality-view/runs/realook/live_cf/<gpu>/compare/ pulled/realook/live_cf/<gpu>/
@@ -77,13 +78,14 @@ case "${1:-}" in
     exec 9>>"$lock"
     flock -w 120 9 || { echo "another submission holds $lock" >&2; exit 3; }
     queue=$(squeue -u "$USER" -r -h -o "%i %j") || { echo "squeue failed: not submitting" >&2; exit 3; }
-    name="mrv-realook-cf-$target"
+    stages="${3:-}"   # optional stage list, e.g. diag (default: causality,timing,render,report)
+    name="mrv-realook-cf-$target${stages:+-${stages//,/-}}"
     if awk -v n="$name" '$2 == n {found = 1} END {exit !found}' <<< "$queue"; then
       echo "$name is already queued or running" >&2; exit 3
     fi
     used=$(awk '$2 ~ /^mrv-/ {n++} END {print n + 0}' <<< "$queue")
     (( used + 1 <= 16 )) || { echo "16-job MRV cap: $used mrv-* jobs queued/running" >&2; exit 3; }
-    id=$(sbatch --parsable --export=ALL,CF_TARGET="$target" --partition=Teaching --gres="$gres" -J "$name" \
+    id=$(sbatch --parsable --export=ALL,CF_TARGET="$target",CF_STAGES="$stages" --partition=Teaching --gres="$gres" -J "$name" \
       --cpus-per-task=6 --mem=64G --time=03:00:00 slurm/realook_cf.sh run)
     id=${id%%;*}
     printf '%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$name" "$id" >> runs/realook/live_cf/submitted_jobs.tsv
@@ -96,7 +98,7 @@ case "${1:-}" in
     need_code
     target="${CF_TARGET:?CF_TARGET}"
     nvidia-smi -L || true
-    py run --root "runs/realook/live_cf/$target" &
+    py run --root "runs/realook/live_cf/$target" ${CF_STAGES:+--stages "$CF_STAGES"} &
     pid=$!
     trap 'kill -USR1 "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; echo "USR1: stopped" >&2; exit 75' USR1
     wait "$pid"

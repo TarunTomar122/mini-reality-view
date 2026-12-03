@@ -136,6 +136,58 @@ def panda_lens_project(points, wh, chassis_z):
     return np.stack([(film[:, 0] + 1) / 2 * wh[0], (1 - film[:, 1]) / 2 * wh[1]], 1)
 
 
+# The ego-only sprite render's matte must hold our car where the camera puts it (path3_mesh_control.py ego-sprite and
+# realook_composite.py sprite): at least EGO_MIN_INSIDE of the kept piece within the projected ego box (padded by
+# EGO_PAD_FRAC of the width), and the piece's bounding box overlapping the projected box by EGO_MIN_BOX_IOU. A real car
+# is rounder than its box: the DefaultVehicle silhouette scores IoU 0.66-0.68 at both sizes.
+EGO_MIN_INSIDE, EGO_PAD_FRAC, EGO_MIN_BOX_IOU = .95, .03, .35
+
+
+def ego_box_px(lo, hi, wh):
+    """Pixel bounds (u0, v0, u1, v1) of the ego-frame box [lo, hi] (x forward, y left, z up) in the W x H splat chase
+    camera. Continuous pixel coordinates: pixel (row r, column c) spans [c, c + 1] x [r, r + 1]."""
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])], float)
+    depth = (corners - chase_cam_to_ego()[:3, 3]) @ chase_cam_to_ego()[:3, 2]
+    if (depth <= 0).any():
+        raise ValueError("Ego box reaches behind the chase camera")
+    uv = splat_project(corners, wh)
+    return tuple(float(v) for v in (*uv.min(0), *uv.max(0)))
+
+
+def ego_component(opaque, box):
+    """Our car in an ego-only render's matte: the largest connected opaque piece, checked against the projected ego box.
+
+    No fixed pixel location is assumed (the car need not reach the bottom edge: at 2.4 m above the road it ends 30 rows
+    above it at 512x288). Returns (mask, report); raises ValueError when the matte is empty or the piece is far from
+    the box (wrong camera, wrong car or a broken render).
+    """
+    from scipy import ndimage
+
+    opaque = np.asarray(opaque, bool)
+    h, w = opaque.shape
+    labels, count = ndimage.label(opaque)
+    if not count:
+        raise ValueError(f"Ego matte is empty: no opaque pixel in the {w}x{h} ego-only render")
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0
+    keep = labels == sizes.argmax()
+    rows, cols = np.nonzero(keep)
+    bbox = (int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1)
+    u0, v0, u1, v1 = box
+    pad = EGO_PAD_FRAC * w
+    inside = float(((cols + .5 >= u0 - pad) & (cols + .5 <= u1 + pad)
+                    & (rows + .5 >= v0 - pad) & (rows + .5 <= v1 + pad)).mean())
+    overlap = max(0., min(bbox[2], u1) - max(bbox[0], u0)) * max(0., min(bbox[3], v1) - max(bbox[1], v0))
+    union = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) + (u1 - u0) * (v1 - v0) - overlap
+    report = {"component_px": int(keep.sum()), "components": int(count), "other_px": int(opaque.sum() - keep.sum()),
+              "bbox_px": list(bbox), "projected_box_px": [round(float(v), 2) for v in box],
+              "rows_above_bottom": int(h - bbox[3]), "inside_box": round(inside, 4),
+              "box_iou": round(float(overlap / union), 4)}
+    if inside < EGO_MIN_INSIDE or report["box_iou"] < EGO_MIN_BOX_IOU:
+        raise ValueError(f"Ego matte piece is far from the projected ego box ({w}x{h}): {report}")
+    return keep, report
+
+
 def ground_probe_points():
     """Shared check points: tyre-contact / road points (z = 0) around and ahead of the car, plus some above the road."""
     road = [(x, y, 0.0) for x in (-1.5, 0.0, 1.5, 2.7, 5.0, 10.0, 25.0) for y in (-3.5, -0.8, 0.0, 0.8, 3.5)]
@@ -172,6 +224,26 @@ def self_test():
             assert np.abs(panda_lens_project(ground_probe_points(), wh, chassis_z)
                           - splat_project(ground_probe_points(), wh)).max() < 1e-9
     assert np.allclose(panda_chase_offset(0.537), (0, -7.5, 1.863))
+    # Ego matte piece: found wherever the car is (not only at the bottom edge), largest piece wins, loud failures.
+    lo, hi = (-2.258, -.934, 0.), (2.316, .934, 1.192)  # DefaultVehicle tight bounds, ego frame
+    for wh in (BASE_WH, (832, 480)):
+        box = ego_box_px(lo, hi, wh)
+        u0, v0, u1, v1 = box
+        v, u = np.mgrid[0:wh[1], 0:wh[0]] + .5
+        car = ((u - (u0 + u1) / 2) / ((u1 - u0) * .44)) ** 2 + ((v - (v0 + v1) / 2) / ((v1 - v0) * .40)) ** 2 < 1
+        assert not car[-1].any(), "the test car must end above the bottom edge, like the real one"
+        stray = np.zeros_like(car)
+        stray[5:9, 5:9] = True
+        mask, report = ego_component(car | stray, box)
+        assert (mask == car).all() and report["components"] == 2 and report["other_px"] == 16, report
+        for bad, why in ((np.zeros_like(car), "empty"), (np.roll(car, -wh[0] // 3, 1), "far"),
+                         (np.pad(car[:, ::3], ((0, 0), (0, wh[0] - car[:, ::3].shape[1]))), "far")):
+            try:
+                ego_component(bad, box)
+            except ValueError as error:
+                assert why in str(error), error
+            else:
+                raise AssertionError(f"{why} ego matte accepted")
     try:
         from mrv.guide import CROP, K_CHASE, KH, KW
         from mrv.guide import chase_cam_to_ego as guide_chase_cam_to_ego

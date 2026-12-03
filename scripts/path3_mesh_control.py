@@ -346,7 +346,9 @@ def matte_pass(engine, camera, ego, ego_mask, scale, wh=(W, H)):
     return tex, tag
 
 
-def resolve_foreground(rgb, coverage, scale, wh=(W, H)):
+def resolve_foreground(rgb, coverage, scale, wh=(W, H), require_bottom=True):
+    """require_bottom: the key camera (2.4 m above the chassis) always sees the ego reach the bottom centre. The ego-only
+    sprite render (render_ego) passes False and finds the car against its projected box instead."""
     width, height = wh
     pixels = rgb.reshape(height, scale, width, scale, 3).astype(np.uint16)
     visible = coverage.reshape(height, scale, width, scale)
@@ -360,7 +362,8 @@ def resolve_foreground(rgb, coverage, scale, wh=(W, H)):
     edge = ((foreground + divisor // 2) // divisor).astype(np.uint8)
     edge[(counts == 0) | (counts == samples)] = 0
     editable = 255 - ((255 * counts + samples // 2) // samples).astype(np.uint8)
-    assert np.any(editable[-1, width // 2 - 10:width // 2 + 10] == 0), "Ego must reach bottom edge"
+    if require_bottom:
+        assert np.any(editable[-1, width // 2 - 10:width // 2 + 10] == 0), "Ego must reach bottom edge"
     return raw, np.dstack((edge, editable))
 
 
@@ -518,19 +521,23 @@ def render_ego(out, wh, scale=2):
     lowest point touches z = 0, and the lens sits at ego (-7.5, 0, 2.4), i.e. 2.4 m above the road like the
     DrivingForward chase camera (ffgs_chase.py), not 2.4 m above the chassis like the MetaDrive keys. 60 deg HFOV, square
     pixels. Before saving, road and tyre-contact points are projected through the real Panda lens and through the splat
-    camera; they must agree to 0.05 px.
+    camera; they must agree to 0.05 px. The car need not reach the bottom edge (2.4 m above the road it ends 30 rows above
+    it at 512x288): the matte's largest fully opaque piece must match the ego's tight box projected through the splat
+    camera (mrv/chase_wh.py ego_component), else nothing is recorded and the job fails.
     """
     from metadrive.component.sensors.rgb_camera import RGBCamera
     from metadrive.engine.engine_utils import close_engine, get_engine, initialize_engine
     from metadrive.envs.scenario_env import ScenarioEnv
     from panda3d.core import BitMask32, Camera, Point2, Point3, loadPrcFileData
     from PIL import Image
-    from mrv.chase_wh import ego_to_panda, ground_probe_points, k_full, panda_chase_offset, panda_lens_project, \
-        splat_project
+    from mrv.chase_wh import ego_box_px, ego_component, ego_to_panda, ground_probe_points, k_full, panda_chase_offset, \
+        panda_lens_project, splat_project
 
     loadPrcFileData("", "load-display p3headlessgl")
     width, height = wh
     out.mkdir(parents=True, exist_ok=True)
+    stem = f"ego_{width}x{height}"
+    (out / f"{stem}.json").unlink(missing_ok=True)  # the record exists only for a render that passed every check
     env = ScenarioEnv(dict(use_render=False, image_observation=True, norm_pixel=False,
                            sensors={"rgb": (RGBCamera, width * scale, height * scale)},
                            vehicle_config=dict(image_source="rgb"), use_mesh_terrain=False, log_level=50))
@@ -602,18 +609,24 @@ def render_ego(out, wh, scale=2):
         rgb = np.ascontiguousarray(image[..., ::-1])
         assert rgb.shape == (height * scale, width * scale, 3), rgb.shape
         samples = np.frombuffer(matte.getRamImageAs("R"), dtype=np.uint8).reshape(height * scale, width * scale)[::-1]
-        raw, coverage = resolve_foreground(rgb, samples > 127, scale, wh)
-        stem = f"ego_{width}x{height}"
+        raw, coverage = resolve_foreground(rgb, samples > 127, scale, wh, require_bottom=False)
         for name, frame in ((f"{stem}.png", raw), (f"{stem}.matte.png", coverage)):
             pending = out / f"{name}.partial"
             Image.fromarray(frame).save(pending, format="PNG")
-            pending.replace(out / name)
+            pending.replace(out / name)  # saved before the check, so a rejected matte can be inspected
+        # Our car's tight box, Panda world -> ego frame (ego x = Panda y, ego y = -Panda x), through the splat camera.
+        low, high = ego.getTightBounds(engine.render)
+        box_ego = [[low.y, -high.x, low.z], [high.y, -low.x, high.z]]
+        box = ego_box_px(*box_ego, wh)
+        _, piece = ego_component(coverage[..., 3] == 0, box)  # fully opaque pixels
+        print(f"EGO_MATTE {width}x{height} " + " ".join(f"{k}={v}" for k, v in piece.items()), flush=True)
         (out / f"{stem}.json").write_text(json.dumps({
             "wh": [width, height], "hfov_deg": 60.0, "vfov_deg": vfov, "supersample": scale, "K": k_full(wh).tolist(),
             "frame": "Panda world = (-ego_y, ego_x, ego_z); road and tyre contact plane z = 0; ego origin under chassis",
             "chassis_z": chassis_z, "contact_at_chassis_height": contact, "lens_offset_from_chassis": list(position),
             "lens_height_above_road": chassis_z + position[2], "hpr": list(CHASE_HPR),
-            "probe_max_error_px": {"panda_vs_splat": error, "panda_vs_numpy_model": model_error}}, indent=2))
+            "probe_max_error_px": {"panda_vs_splat": error, "panda_vs_numpy_model": model_error},
+            "ego_box_ego_frame": box_ego, "ego_box_px": list(box), "ego_matte": piece}, indent=2))
         print(f"EGO_SPRITE_SOURCE {out / stem} foreground_px={int((coverage[..., 3] < 128).sum())}", flush=True)
     finally:
         close_engine()

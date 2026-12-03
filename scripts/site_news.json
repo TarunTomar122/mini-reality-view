@@ -1,5 +1,14 @@
 [
  {
+  "when": "3 Dec, 14:39",
+  "text": "Building the car lesson: from our real-photo training pairs, every parked car is marked 'redraw' and the model must reproduce the real photo there. About 3 parked cars per frame in 58% of clips. The green zones sit on the parked cars (picture: real photo, the 3D hint, zones). Preparing the data now; training next.",
+  "img": "figs/carft_pairs_sample.jpg",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 14:06",
   "text": "Car-clarity test: letting today's model redraw the cars does not fix them yet. With the smudge as a guide it erases the cars and paints road where they were; with a 3D car shape as a guide it keeps crisp car outlines, but they look like the plain grey test models, not real cars. The model was only ever trained to fill holes with background, so it treats every redraw zone as a hole. Next: teach it with parked cars from real photos.",
   "img": "figs/carprobe_0234_frames.png",

@@ -246,7 +246,7 @@ def fast_tick(ctx, fast, tick, wh, clock, pending, next_files, source="pil", to_
         frames = fast.upload(host)  # timed with the resize (upload_resize)
     fast.clock = clock
     try:
-        rgb, alpha = fast.tick(frames, target, wh)
+        rgb, alpha = fast.tick(frames, target, wh, chase_culls=True)
         if to_cpu:
             rgb, alpha = rgb.cpu(), alpha.cpu()
             if clock:
@@ -260,20 +260,11 @@ def make_fast(ctx, cfg):
     fast = FastFrontEnd(ctx.sf, fp16=cfg.get("precision") == "fp16", graphs=cfg.get("graphs", False),
                         benchmark=cfg.get("benchmark", False), channels_last=cfg.get("channels_last", False),
                         net_wh=cfg.get("net_wh"), repo=ctx.a.repo, sparse=cfg.get("sparse", True),
-                        voxel_tf32=cfg.get("voxel_tf32", ctx.voxel_tf32))
+                        voxel_tf32=cfg.get("voxel_tf32", ctx.voxel_tf32), jit=cfg.get("jit", False))
     if cfg.get("jit"):
-        fast.jit_error = None
         geometry = ctx.geometry[ctx.ticks[0]]
-        fast.set_rig(geometry[1], geometry[2], (1600, 900))
-        w, h = fast.net_wh
-        example = (torch.rand(6, 3, h, w, device="cuda"), 5 + torch.rand(6, 1, h, w, device="cuda"),
-                   torch.rand(6, 64, h // 2, w // 2, device="cuda"), torch.rand(6, 64, h // 4, w // 4, device="cuda"),
-                   torch.rand(6, 128, h // 8, w // 8, device="cuda"))
-        try:
-            with torch.autocast("cuda", dtype=torch.float16, enabled=fast.fp16):
-                fast.heads = torch.jit.trace(fast.heads, example, check_trace=False)
-        except Exception as error:  # noqa: BLE001  (record and run eager)
-            fast.jit_error = f"{type(error).__name__}: {error}"[:500]
+        with Image.open(ctx.a.dataroot / geometry[0][0]) as image:
+            fast.set_rig(geometry[1], geometry[2], image.size)
     return fast
 
 
@@ -500,6 +491,13 @@ def image_bench(ctx):
 # ----------------------------------------------------------------------------------------------- final numbers
 def final_numbers(ctx, cfg, wh, out):
     """The default: latency from files, from host memory, from GPU frames; pipelined throughput; full drive."""
+    ticks_all = ctx.all_ticks if ctx.a.full_drive and cfg.get("full", True) else ()
+    if ticks_all:
+        torch.backends.cudnn.benchmark = False  # SingleFrame exporter settings, before fast layout/algorithms
+        for tick in ticks_all:
+            if (wh, tick) not in ctx.reference:
+                _, rgb_ref, alpha_ref = baseline_export_tick(ctx, tick, wh)
+                ctx.reference[wh, tick] = (rgb_ref, alpha_ref)
     fast = make_fast(ctx, cfg)
     ctx.use(cfg)
     res = {}
@@ -530,13 +528,8 @@ def final_numbers(ctx, cfg, wh, out):
     res["latency_from_gpu_frames_ms"] = run("gpu", False, False)
     res["latency_from_host_memory_to_cpu_ms"] = run("memory", False, True)
     # full drive: every accepted tick vs the reference path (export tick), with prefetch
-    if ctx.a.full_drive and cfg.get("full", True):
+    if ticks_all:
         metrics, pending = [], None
-        ticks_all = ctx.all_ticks
-        for n, tick in enumerate(ticks_all):
-            if (wh, tick) not in ctx.reference:
-                _, rgb_ref, alpha_ref = baseline_export_tick(ctx, tick, wh)
-                ctx.reference[wh, tick] = (rgb_ref, alpha_ref)
         for n, tick in enumerate(ticks_all):
             nxt = ctx.files(ticks_all[n + 1]) if n + 1 < len(ticks_all) else None
             rgb, alpha, pending = fast_tick(ctx, fast, tick, wh, None, pending, nxt, "pil", True)
@@ -731,7 +724,7 @@ def main():
     run("7_memory_input", dict(best, source="memory", prefetch=False))
     if not graphs:
         best, fp32_best = dict(best, graphs=False), dict(fp32_best, graphs=False)
-    # The default is fp32 (bit-level faithful); fp16 is reported next to it (it passes the 2/255 MAE gate but moves
+    # The default is fp32; fp16 is reported next to it (it passes the 2/255 MAE gate but moves
     # ~0.5% of alpha pixels by > 0.05 where a splat crosses a cull threshold).
     default = fp32_best if a.default_precision == "fp32" else best
     profile["default_name"] = f"graphs_{default['precision']}"

@@ -8,9 +8,9 @@ What changes vs SingleFrame (ffgs_chase.py). --self-test checks each one against
      'nvjpeg' (torchvision GPU decode) is measured as an option; it is not bit-exact.
   2. One GPU path. The six cameras go through the Gaussian heads as one batch. The voxel-fusion geometry (voxel
      projections, self-occlusion masks, sampling grids) depends only on the fixed rig, so it is computed once per rig
-     and not per tick. The only host sync is the nonzero() that sizes the splat list. The flying-pixel and
-     ego/lens/faint/tail culls form one mask and one gather. There is one coverage render (the export rendered it
-     twice), and frames stay on the GPU until the caller copies them.
+     for each new set of extrinsics. For one view, all culls form one mask and one gather. For multiple views,
+     gather the common fields once and apply each view's own culls outside the CUDA graph. There is one coverage
+     render per view (the reference export rendered it twice).
   3. SH. The rasterizer runs at SH degree 3 and reads only the first 16 of the 25 coefficients per colour
      (computeColorFromSH: shs + idx * M, M = shs.size(1)). The head's last 1x1 conv is cut to those 48 outputs, and
      the per-camera SH rotation (Wigner D from e3nn, as upstream) and sh_mask are folded into its weights, so the
@@ -356,11 +356,11 @@ def flying_pixels_batch(depth):
 
 
 class FastFrontEnd:
-    """The fast tick: uint8 camera images on the GPU -> culled Gaussians -> chase RGB + alpha, from a loaded
+    """The fast tick: uint8 camera images on the GPU -> culled Gaussians -> view RGB + alpha, from a loaded
     SingleFrame (its weights, masks, render and coverage functions)."""
 
     def __init__(self, sf, fp16=False, graphs=False, benchmark=False, channels_last=False, net_wh=None, repo=None,
-                 sparse=True, voxel_tf32=None):
+                 sparse=True, voxel_tf32=None, jit=False):
         from ffgs_chase import SOURCE_WH
 
         self.sf = sf
@@ -378,13 +378,15 @@ class FastFrontEnd:
                 raise ValueError("network input sides must be multiples of 32 (ResNet stride)")
             self.mask = load_masks(repo, sf.order, self.net_wh)
         self.heads = Heads(self.gs)
+        self.jit = jit
+        self.traced_heads = None
+        self.jit_error = None
         if channels_last:
             for module in (self.dn, self.gs, self.heads):
                 module.to(memory_format=torch.channels_last)
         self.resizers = {}
         self.rig_key = None
         self.graph = None
-        self.eye = sf.chase[4]
         self.last = {}
         self.clock = None  # fast_bench.py: a synchronising stage clock (never during graph capture / replay)
 
@@ -392,14 +394,22 @@ class FastFrontEnd:
         if self.clock is not None:
             self.clock.mark(stage)
 
-    # ---- per rig (fixed for a drive): camera matrices, fusion geometry, folded SH weights
+    # ---- per rig: camera matrices, fusion geometry, folded SH weights
     def set_rig(self, intrinsics, camera_to_ego, image_wh):
+        """Set the six camera-to-source-ego transforms in CAMS order before each tick.
+
+        Motion-compensated transforms are supported. A changed rig rebuilds fusion
+        geometry, refolds SH weights, and invalidates the trace and CUDA graph.
+        """
         from ffgs_chase import CAMS
 
         key = hashlib.sha256(np.ascontiguousarray(intrinsics).tobytes() + np.ascontiguousarray(camera_to_ego).tobytes()
                              + repr(tuple(image_wh)).encode()).hexdigest()
         if key == self.rig_key:
             return
+        self.rig_key = None
+        self.graph = None
+        self.traced_heads = None
         net_w, net_h = self.net_wh
         order = [CAMS.index(name) for name in self.sf.order]
         scaled = []
@@ -421,8 +431,23 @@ class FastFrontEnd:
         self.e2c = inputs["extrinsics_inv"][0]
         self._fusion_geometry()
         self.heads.fold_sh(inputs["extrinsics"][0, :, :3, :3])
+        if self.jit:
+            self._trace_heads()
         self.rig_key = key
-        self.graph = None  # captured tensors belong to the old rig
+
+    def _trace_heads(self):
+        w, h = self.net_wh
+        example = (torch.rand(6, 3, h, w, device=self.device), 5 + torch.rand(6, 1, h, w, device=self.device),
+                   torch.rand(6, 64, h // 2, w // 2, device=self.device),
+                   torch.rand(6, 64, h // 4, w // 4, device=self.device),
+                   torch.rand(6, 128, h // 8, w // 8, device=self.device))
+        self.heads.mark = None
+        self.jit_error = None
+        try:
+            with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.fp16):
+                self.traced_heads = torch.jit.trace(self.heads, example, check_trace=False)
+        except Exception as error:  # record the failed trace and run eager
+            self.jit_error = f"{type(error).__name__}: {error}"[:500]
 
     @torch.no_grad()
     def _fusion_geometry(self):
@@ -565,7 +590,7 @@ class FastFrontEnd:
         return proj
 
     def _network(self, rgb_u8):
-        """uint8 [6, 3, h, w] -> per-pixel Gaussian fields and the keep mask; no host sync."""
+        """uint8 [6, 3, h, w] -> per-pixel Gaussian fields and view-independent masks; no host sync."""
         m, dn = self.m, self.dn
         lev = m.fusion_level
         net_w, net_h = self.net_wh
@@ -592,37 +617,32 @@ class FastFrontEnd:
 
         xyz = depth2pc(depth, self.e2c, self.k0)  # [6, H * W, 3]
         self._mark("depth_maps")
-        if not isinstance(self.heads, torch.jit.ScriptModule):
-            self.heads.mark = self._mark if self.clock is not None else None
+        self.heads.mark = self._mark if self.clock is not None else None
+        heads = self.traced_heads if self.traced_heads is not None else self.heads
         with autocast:
-            small, sh = self.heads(rgb, depth, *feat_in)
+            small, sh = heads(rgb, depth, *feat_in)
         small = small.float()
         rot = F.normalize(small[:, 0:4], dim=1)
         scale = torch.clamp_max(F.softplus(small[:, 4:7], beta=100), 0.01)
         opacity = torch.sigmoid(small[:, 7:8])
         self._mark("gaussian_heads")
-        # culls: flying pixels, ego box, chase lens, faint, tail corridor (ffgs_chase.SingleFrame.cull), one mask
-        from ffgs_chase import EGO_BOX, FAINT_OPACITY, LENS_CLEARANCE_M, TAIL_CORRIDOR
+        from ffgs_chase import EGO_BOX, FAINT_OPACITY
 
         n = depth.shape[0]
         valid = (depth != 0.0).view(n, -1) & ~flying_pixels_batch(depth)
         flat = xyz.reshape(-1, 3)
         x, y, z = flat.unbind(-1)
         ego = (x > EGO_BOX["x"][0]) & (x < EGO_BOX["x"][1]) & (y.abs() < EGO_BOX["y"]) & (z < EGO_BOX["z"])
-        lens = (flat - self.eye.to(flat.dtype)).norm(dim=-1) < LENS_CLEARANCE_M
         faint = opacity.reshape(-1) < FAINT_OPACITY
-        c = TAIL_CORRIDOR
-        tail = (x > c["x"][0]) & (x < c["x"][1]) & (y.abs() < c["y"]) & (z > c["z"])
-        if not self.sf.chase_culls:
-            lens, tail = torch.zeros_like(lens), torch.zeros_like(tail)
-        valid = valid.reshape(-1)
-        keep = valid & ~(ego | lens | faint | tail)
         self._mark("masks_cull")
         return {"depth": depth, "xyz": flat, "rot": rot.reshape(n, 4, -1), "scale": scale.reshape(n, 3, -1),
-                "opacity": opacity.reshape(n, 1, -1), "sh": sh, "keep": keep,
-                "culls": torch.stack([valid, ego, lens, faint, tail])}
+                "opacity": opacity.reshape(n, 1, -1), "sh": sh, "valid": valid.reshape(-1),
+                "ego": ego, "faint": faint}
 
-    def network(self, rgb_u8):
+    def network(self, rgb_u8, *, copy=False):
+        """Return per-pixel maps. With graphs, tensors are borrowed until the next
+        replay. Pass copy=True to retain independent tensors across ticks.
+        """
         if not self.graphs:
             return self._network(rgb_u8)
         clock, self.clock = self.clock, None
@@ -645,12 +665,10 @@ class FastFrontEnd:
         self.graph.replay()
         self.clock = clock
         self._mark("network_graph")
-        return self.g_out
+        return {name: value.clone() for name, value in self.g_out.items()} if copy else self.g_out
 
-    def gather(self, maps):
-        """Keep mask -> compact Gaussians, in SingleFrame.predict's order (camera-major, pixel order)."""
-        index = maps["keep"].nonzero().squeeze(1)  # the one host sync: the splat count
-        self.last = {"culls": maps["culls"], "keep": maps["keep"]}
+    def _gather(self, maps, index):
+        """Compact Gaussians in SingleFrame.predict's order (camera-major, pixel order)."""
         hw = maps["rot"].shape[-1]
         cam, pix = index // hw, index % hw
         xyz = maps["xyz"][index]
@@ -660,6 +678,45 @@ class FastFrontEnd:
         sh = maps["sh"][cam, :, pix].float().view(-1, 3, SH_COEFFS).transpose(1, 2).contiguous()
         self._mark("gather")
         return xyz, rot, scale, opacity, sh
+
+    def _view_keep(self, xyz, valid, ego, faint, target, chase_culls):
+        from ffgs_chase import LENS_CLEARANCE_M, TAIL_CORRIDOR
+
+        if chase_culls is None:
+            chase_culls = target is self.sf.chase
+        radius = LENS_CLEARANCE_M if chase_culls else 1.0  # realook_pairs.LENS_M
+        lens = (xyz - target[4]).norm(dim=-1) < radius
+        if chase_culls:
+            x, y, z = xyz.unbind(-1)
+            c = TAIL_CORRIDOR
+            tail = (x > c["x"][0]) & (x < c["x"][1]) & (y.abs() < c["y"]) & (z > c["z"])
+        else:
+            tail = torch.zeros_like(lens)
+        keep = valid & ~(ego | lens | faint | tail)
+        self.last = {"culls": (valid, ego, lens, faint, tail), "keep": keep}
+        return keep
+
+    def gather(self, maps, target=None, *, chase_culls=None):
+        """Single-view path: apply all culls before the one compaction."""
+        if target is None:
+            target = self.sf.chase
+        keep = self._view_keep(maps["xyz"], maps["valid"], maps["ego"], maps["faint"], target, chase_culls)
+        return self._gather(maps, keep.nonzero().squeeze(1))
+
+    def gather_common(self, maps):
+        """Gather the source fields once for multiple renders. Retain ego/faint
+        masks on the valid splats so per-view counts include overlapping culls.
+        """
+        index = maps["valid"].nonzero().squeeze(1)
+        ego, faint = maps["ego"][index], maps["faint"][index]
+        return self._gather(maps, index), ego, faint
+
+    def cull_view(self, common, target, *, chase_culls=None):
+        """Apply the requested view's clearance and (for chase) tail corridor."""
+        fields, ego, faint = common
+        keep = self._view_keep(fields[0], torch.ones_like(ego), ego, faint, target, chase_culls)
+        index = keep.nonzero().squeeze(1)
+        return tuple(field[index] for field in fields)
 
     def cull_stats(self):
         """SingleFrame.cull_stats for the last tick (counts among valid, non-flying points); syncs."""
@@ -697,22 +754,25 @@ class FastFrontEnd:
         self._mark("unpremultiply")
         return frame, alpha
 
-    def tick(self, frames_u8, target, wh):
+    def tick(self, frames_u8, target, wh, *, chase_culls=None):
         """Full-resolution uint8 [6, 3, H, W] GPU frames in the model's camera order -> (rgb u8 [3, h, w], alpha
-        [h, w]), both on the GPU."""
-        fields = self.gather(self.network(self.resize(frames_u8)))
+        [h, w]), both on the GPU. The model's chase target uses chase culls; other
+        targets use the training-view lens. Pass chase_culls=True for a resized chase target.
+        """
+        fields = self.gather(self.network(self.resize(frames_u8)), target, chase_culls=chase_culls)
         return self.render(fields, target, wh)
 
 
 @torch.no_grad()
 def calibrate_voxel_tf32(sf, dataroot, geometry, frames, **kwargs):
     """Pick the voxel-conv TF32 setting whose depth is closest to SingleFrame.predict on one tick. On a GPU without
-    TF32 both give the same. Returns (setting, {setting: max relative depth error over all pixels})."""
+    TF32 both give the same. Respect a global opt-out of TF32. Returns (setting, max errors by setting)."""
     inputs = sf.batch(dataroot, *geometry)
     _, out = sf.predict(inputs)
     ref = torch.cat([out["cam", c]["depth", 0, 0] for c in range(6)])
     errors = {}
-    for flag in (True, False):
+    candidates = (True, False) if torch.backends.cudnn.allow_tf32 else (False,)
+    for flag in candidates:
         fast = FastFrontEnd(sf, voxel_tf32=flag, **kwargs)
         fast.set_rig(geometry[1], geometry[2], (frames.shape[-1], frames.shape[-2]))
         depth = fast.network(fast.resize(frames))["depth"]
@@ -941,32 +1001,41 @@ def export(a):
         ref = torch.load(path, map_location="cpu")
         ref.pop("lat", None)
         ticks = ref["ticks"].tolist()
+        if ref.get("swap_from", -1) != -1 or ref.get("src_ticks", ref["ticks"]).tolist() != ticks:
+            raise ValueError(f"{scene}: expected the original, unswapped timeline")
         accepted = (ref["ok"] & ~ref["hard"]).tolist()
         todo = [(i, tick) for i, tick in enumerate(ticks) if accepted[i]]
+        placements = [tick for _, tick in todo if tick % 5 == 0]
+        if not placements:
+            raise ValueError(f"{scene}: no accepted placement ticks")
+        for _, tick in todo:
+            key = KEYS / scene / f"t{tick:04d}.jpg"
+            if not key.is_file():
+                raise FileNotFoundError(f"Accepted tick has no scorer key: {key}")
         frames = torch.zeros(len(ticks), 3, height, width, dtype=torch.uint8)
         ref["alpha"] = torch.zeros(len(ticks), height, width, dtype=torch.float32)
-        rigs, elapsed = set(), []
+        elapsed = []
         geometries = [tick_geometry(by_file, nusc, manifest[scene][tick]) for _, tick in todo]
-        if a.decoder == "cv2" and todo:
+        rigs = {rig_sha256(geometry) for geometry in geometries}
+        if len(rigs) != 1:
+            raise ValueError(f"{scene}: rig calibration changed within the drive ({len(rigs)} versions)")
+        rig = rigs.pop()
+        if a.decoder == "cv2":
             first = model_order_files(sf, geometries[0][0])
             same = torch.equal(FrameLoader(a.dataroot, workers=1).submit(first).result()[0].clone(),
                                FrameLoader(a.dataroot, workers=1, decoder="cv2").submit(first).result()[0])
             loader.decoder = "cv2" if same else "pil"
             print(f"DECODER {scene} {loader.decoder} (cv2 == Pillow on the first tick: {same})", flush=True)
-        pending = loader.submit(model_order_files(sf, geometries[0][0]), upload=True) if todo else None
-        for n, (i, tick) in enumerate(todo):
-            key = KEYS / scene / f"t{tick:04d}.jpg"
-            if not key.is_file():
-                raise FileNotFoundError(f"Accepted tick has no scorer key: {key}")
+        pending = loader.submit(model_order_files(sf, geometries[0][0]), upload=True)
+        for n, (i, _) in enumerate(todo):
             start = time.perf_counter()
             geometry = geometries[n]
-            rigs.add(rig_sha256(geometry))
             host, sizes = pending.result()
             if n + 1 < len(todo):
                 pending = loader.submit(model_order_files(sf, geometries[n + 1][0]), upload=True)  # t+1 during t
             if fast is None:
-                frames = host if host.is_cuda else host.cuda().permute(0, 3, 1, 2)
-                voxel_tf32, errors = calibrate_voxel_tf32(sf, a.dataroot, geometry, frames)
+                calibration_frames = host if host.is_cuda else host.cuda().permute(0, 3, 1, 2)
+                voxel_tf32, errors = calibrate_voxel_tf32(sf, a.dataroot, geometry, calibration_frames)
                 print(f"VOXEL_TF32 {voxel_tf32} (max relative depth error vs SingleFrame: {errors})", flush=True)
                 timing["voxel_tf32"] = {"chosen": voxel_tf32, "depth_error": {str(k): v for k, v in errors.items()}}
                 fast = FastFrontEnd(sf, fp16=a.precision == "fp16", graphs=a.graphs, benchmark=a.benchmark,
@@ -975,16 +1044,15 @@ def export(a):
             rgb, alpha = fast.tick(fast.upload(host), sf.chase, sf.wh)
             frames[i], ref["alpha"][i] = rgb.cpu(), alpha.cpu()
             elapsed.append(time.perf_counter() - start)
-        if len(rigs) != 1:
-            raise ValueError(f"{scene}: rig calibration changed within the drive ({len(rigs)} versions)")
-        rig = rigs.pop()
+        assert len(elapsed) == sum(accepted)
         ref.update(rgb=frames, method="DrivingForward-SF tpv (ffgs_fast)", chase_wh=list(a.chase_wh), crop_top=0,
                    geometry_mode=GEOMETRY_MODE, geometry_version=GEOMETRY_VERSION, rig_sha256=rig)
         dst = a.out / "rgb" / path.name
         torch.save(ref, dst.with_suffix(".tmp"))
         os.replace(dst.with_suffix(".tmp"), dst)
         acc = torch.tensor(accepted)
-        timing["drives"][scene] = {"frames": len(elapsed), "rig_sha256": rig, "decoder": loader.decoder,
+        timing["drives"][scene] = {"frames": len(elapsed), "placement_ticks": placements, "rig_sha256": rig,
+                                   "decoder": loader.decoder,
                                    "coverage_ge_0p10": float((ref["alpha"][acc] >= 0.10).float().mean()),
                                    "tick_median_s": statistics.median(elapsed[3:] or elapsed)}
         (a.out / "timing.json").write_text(json.dumps(timing, indent=2) + "\n")

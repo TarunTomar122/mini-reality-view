@@ -83,9 +83,9 @@ not show it: 91.4 ms ≈ 71 + 6 + 2.5 + 10). The eager path renders in 5.1 + 4.9
    are computed once per rig. The fusion is then sparse. VFNet zeroes every voxel not seen by exactly 1 or 2
    cameras, and the invalid camera samples are exact zeros. So only the valid (camera, voxel) samples are taken:
    173k instead of 1.2M on this rig, which cuts peak memory from 3.8 to 1.9 GiB.
-6. **Gather and culls.** Flying-pixel, ego, lens, faint and tail culls form one mask with one gather, in the same
-   splat order. The only host sync is the `nonzero` that sizes the splat list. The network part is captured as one
-   CUDA graph.
+6. **Gather and culls.** The CUDA graph emits view-independent fields and masks. For one view, its lens and tail
+   rules are applied before the same single compaction. For pairs, `gather_common` compacts the valid source
+   splats once and `cull_view` applies either the chase rules or the 1 m target-camera clearance per view.
 
 ## Correctness (gate: against the current `--clean` path, same ticks)
 - **2080 Ti** (no TF32), fp32 default, full drive of 184 ticks:
@@ -99,7 +99,7 @@ not show it: 91.4 ms ≈ 71 + 6 + 2.5 + 10). The eager path renders in 5.1 + 4.9
   - Cause: cuDNN TF32 (on by default for convolutions on Ampere). It moves depth by up to 0.56%, so a few splats per
     tick cross a cull threshold.
   - `tf32_study_a6000.json` (8 ticks) confirms it:
-    - TF32 off for both paths: fast vs reference RGB MAE 0.0002, alpha max 0.0035, i.e. exact.
+    - TF32 off for both paths: worst RGB MAE 0.000183 u8, largest RGB difference 7 u8 levels, alpha max 0.00352.
     - The reference against itself with TF32 on vs off: RGB MAE 0.098, alpha max 0.82 on 0.2% of pixels. That is 3x
       larger than fast vs reference with TF32 on (MAE 0.030, alpha max 0.73).
   - So the A6000 differences are below the reference's own TF32 noise.
@@ -122,19 +122,36 @@ nodes adds transfer latency but not throughput.
 On one shared A6000 the two serialise: about 1000 / (88 + video ms per frame). With the 12–17 fps A6000 estimate for
 the model (60–80 ms), that is ~6–7 fps. 10 fps on one GPU would need the front end at ≤ 40 ms (PLAN-realook-live.md).
 
+## Exporter fix validation
+
+A6000 jobs 3771820 and 3771834 used `scripts_fast5/`. The real CLI exported and reloaded 20 chase frames from
+scene-0468 at 512x288. The six compared frames with the default TF32 settings had worst RGB MAE 0.02909 u8,
+RGB max 205 u8, alpha max 0.70403, and kept-splat counts differed by at most five. The export median was 103.1 ms.
+Two paired timing passes over 18 prefetched ticks each gave 92.3 ms/tick for the original and 89.5 for the fix.
+The corrected final benchmark measured 89.7 ms/tick with prefetch and rendered the missing references with
+cuDNN benchmarking disabled.
+
+With TF32 disabled, five motion-compensated ticks from `scene-0761_060.npz` matched kept-splat and cull counts
+for both views. Worst RGB MAE, RGB max, and alpha max were 0.000947 u8, 113 u8, and 0.003865 for chase, and
+0.001598 u8, 216 u8, and 0.002963 for CAM_FRONT. The largest CAM_FRONT RGB change was one pixel at the
+0.02 opacity cutoff. The per-tick rig rebuild plus both renders took 157 ms eager or 2.81 s with graph recapture,
+excluding source decoding and upload. JIT re-traced on a rig change, and copied maps survived another replay.
+Evidence is in `runs/realook/fastfix-a6000-3771820/` and `runs/realook/fastfix-retime-3771834/`.
+
 ## Risks
 - **A6000 TF32 noise:** a handful of splats per tick differ from the reference (alpha max error near 1 on ≤ 0.17% of
   pixels). It is below the reference's own TF32 noise, but it is not bit-identical. Setting
-  `torch.backends.cudnn.allow_tf32 = False` in both the fast path and the reference makes them match, at some cost
-  to speed.
-- **Static rig:** the voxel geometry and the folded SH weights are cached per rig (hash of intrinsics + extrinsics +
-  image size). A new rig re-computes them and re-captures the graph, which costs one slow tick.
+  `torch.backends.cudnn.allow_tf32 = False` in both paths (and `voxel_tf32=False` in the fast path) reduces
+  the differences at some cost to speed.
+- **Rig changes:** pass the current intrinsics and camera-to-source-ego matrices to `set_rig` each tick. A change
+  rebuilds voxel geometry, refolds SH, and refreshes the trace and graph when enabled. This includes motion
+  compensation that changes the matrices every tick.
 - **Lanczos self-test:** the GPU Lanczos is exact for Pillow 9.5's algorithm. A Pillow upgrade that changed its
   coefficients would show up in `--self-test-cpu`.
 - **OpenCV decode:** it is checked against Pillow per drive in the exporter, not per tick.
 - **CUDA graphs:** they hold the network's memory permanently (included in the 1.88 GiB peak). With other variants
   in one process, the 2080 Ti ran out of memory, so the final numbers run in a fresh process.
-- **Frames on the GPU:** frames stay on the GPU until the caller copies them. Callers that hold several frames must
-  copy them out before the next tick, because the graph's output buffers are reused.
+- **Borrowed network maps:** with graphs, `network()` returns tensors that the next replay overwrites. Use
+  `network(..., copy=True)` to keep the maps. The compacted fields and rendered frames have their own storage.
 - **SH-16 truncation:** it relies on the renderer using SH degree 3, which it does today (`sh_degree=3` in
   `gaussian_renderer.render`).

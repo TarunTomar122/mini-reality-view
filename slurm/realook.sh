@@ -21,7 +21,8 @@ export TMPDIR="$PWD/$run/tmp" HF_HOME="$PWD/hf" HF_HUB_OFFLINE=1 PYTHONUNBUFFERE
 export PYTHONPATH="$PWD/scripts_realook:$PWD/scripts:$PWD"
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 rev=ec4d2cb062b548996b179d493fdd05340de702a1
-cache=${MRV_CACHE:-$run/cache}  # MRV_REPAINT=1 runs use their own cache, e.g. MRV_CACHE=runs/realook/cache-repaint
+default_cache=$run/cache; [[ "${MRV_REPAINT:-0}" == 1 ]] && default_cache=$run/cache-repaint
+cache=${MRV_CACHE:-$default_cache}  # keep and repaint conditioning never share a cache
 case "$1" in
   pairs)
     exec ext/DrivingForward/.venv/bin/python scripts_realook/realook_pairs.py --shard "$2" --shards "$3"

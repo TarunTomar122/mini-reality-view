@@ -30,6 +30,18 @@ scan() {
     done
   done
 }
-while squeue -h -j "$train_job" 2>/dev/null | grep -q .; do scan; sleep 120; done
+finished() {  # only a terminal state from sacct counts; a failed query means keep watching
+  case "$(sacct -j "$1" -X -n -o State 2>/dev/null | head -1 | tr -d " ")" in
+    COMPLETED*|FAILED*|CANCELLED*|TIMEOUT*|OUT_OF_ME*|NODE_FAIL*) return 0 ;; *) return 1 ;; esac
+}
+until finished "$train_job"; do scan; sleep 120; done
+# Drain: keep retrying until every submitted eval reached a terminal state (Astra review).
+for i in $(seq 1 120); do
+  scan
+  open=0
+  for m in "$marks"/*; do [ -s "$m" ] && ! finished "$(tail -1 "$m")" && open=1; done
+  [ $open -eq 0 ] && break
+  sleep 120
+done
 scan
 echo "$(date -u +%H:%M) training $train_job ended; watcher exiting"

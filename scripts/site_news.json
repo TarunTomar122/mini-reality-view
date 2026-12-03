@@ -1,5 +1,15 @@
 [
  {
+  "when": "3 Dec, 16:59",
+  "text": "Live-speed test 1: drawing in 4 steps instead of 24 looks almost the same and is 6x faster. A ready-made fast video model (CausVid) with our trained part, in just 3 steps, makes strikingly sharp, real-looking cars out of the splat blobs, but it does not follow the 3D picture closely and sometimes invents cars (one drives at us head-on). Promising for both sharp cars and live speed if we train our part on top of it.",
+  "img": "figs/live1_scene-0468.jpg",
+  "video": "videos/live1_scene-0468.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "3 Dec, 16:23",
   "text": "Higher resolution works: the same model rendering at 832x480 instead of 512x288 turns smeared parked cars into clean dark sedans, with a cleaner truck and sharper crosswalk stripes (A = today, B and C = 832). New small flaw: a faint dotted texture on the road, since the model was trained at 512. Next: combine with the car lesson now training, and train at 832.",
   "img": "figs/n832_scene-0234_stills.jpg",

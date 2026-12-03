@@ -6,10 +6,11 @@
 #
 #   bash slurm/realook_port.sh selftest          login node, CPU: both venvs import the model, shims check out
 #   bash slurm/realook_port.sh submit            4 jobs (needs 4 free mrv-* slots of 16), ids -> submitted_jobs.tsv:
-#       mrv-realook-port-ref2080   2080 Ti: old venv (reference) then new venv, same GPU, same ticks
-#       mrv-realook-port-refa6000  A6000:   old venv then new venv (the old path's own GPU-to-GPU spread)
+#       mrv-realook-port-ref2080   2080 Ti: old venv reference
+#       mrv-realook-port-refa6000  A6000:   old venv (the old path's GPU-to-GPU spread)
 #       mrv-realook-port-h200      h200 1g: new venv fp32 with TF32 off, then TF32 default (after ref2080)
-#       mrv-realook-port-h200mix   h200 1g: new venv fp16 / bf16 / fp16-heads / bf16-heads (after ref2080)
+#       mrv-realook-port-h200mix   h200 1g: new venv bf16 / bf16-heads (after ref2080)
+#   bash slurm/realook_port.sh resume            2 H200 jobs using an already completed old-2080ti reference
 #   bash slurm/realook_port.sh compare           login node: every run vs old-2080ti -> equivalence.json + stills
 #   bash slurm/realook_port.sh cancel            scancel this user's mrv-realook-port* jobs only
 #SBATCH --partition=Teaching
@@ -38,28 +39,45 @@ case "${1:-}" in
     "$OLD" -u "$code/port_frontend.py" selftest
     "$NEW" -u "$code/port_frontend.py" selftest
     ;;
-  submit)
-    used=$(squeue -u "$USER" -h -r -o %j | grep -c '^mrv-' || true)
-    if squeue -u "$USER" -h -o %j | grep -q '^mrv-realook-port'; then echo "mrv-realook-port jobs already queued" >&2; exit 2; fi
-    (( used + 4 <= 16 )) || { echo "only $((16 - used)) mrv slots free" >&2; exit 2; }
-    sub() { local name=$1 gres=$2; shift 2
-      sbatch --parsable --job-name="$name" --gres="$gres" --export=ALL,MRV_PORT_GRES="$gres" "$@" "$0" "${name#mrv-realook-port-}"; }
-    r2080=$(sub mrv-realook-port-ref2080 gpu:nvidia_geforce_rtx_2080_ti:1 --exclude=damnii10,damnii11,saxa)
-    ra6000=$(sub mrv-realook-port-refa6000 gpu:nvidia_rtx_a6000:1 --exclude=damnii10,damnii11,saxa)
-    h200=$(sub mrv-realook-port-h200 gpu:h200_1g.18gb:1 --dependency=afterok:"$r2080")
-    h200mix=$(sub mrv-realook-port-h200mix gpu:h200_1g.18gb:1 --dependency=afterok:"$r2080")
-    for pair in "ref2080 $r2080" "refa6000 $ra6000" "h200 $h200" "h200mix $h200mix"; do
-      echo -e "$(date -u +%FT%TZ)\t${pair% *}\t${pair#* }" | tee -a "$base/submitted_jobs.tsv"; done
+  submit|resume)
+    slots=4
+    if [[ "$1" == resume ]]; then
+      [[ -s "$root/old-2080ti/run.json" ]] || { echo "No completed 2080 Ti reference" >&2; exit 2; }
+      slots=2
+    fi
+    lock="${MRV_SUBMIT_LOCK:-$HOME/.cache/mrv-slurm-submit.lock}"
+    mkdir -p "$(dirname "$lock")"
+    (
+      flock -x 9
+      queued=$(squeue -u "$USER" -h -r -o %j)
+      used=$(grep -c '^mrv-' <<< "$queued" || true)
+      if grep -q '^mrv-realook-port' <<< "$queued"; then echo "mrv-realook-port jobs already queued" >&2; exit 2; fi
+      (( used + slots <= 16 )) || { echo "only $((16 - used)) mrv slots free" >&2; exit 2; }
+      sub() {
+        local stage=$1 gres=$2 id
+        shift 2
+        id=$(sbatch --parsable --job-name="mrv-realook-port-$stage" --gres="$gres" \
+          --export=ALL,MRV_PORT_GRES="$gres" "$@" "$0" "$stage")
+        printf '%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$stage" "$id" | tee -a "$base/submitted_jobs.tsv" >&2
+        printf '%s\n' "${id%%;*}"
+      }
+      dependency=()
+      if [[ "$1" == submit ]]; then
+        r2080=$(sub ref2080 gpu:nvidia_geforce_rtx_2080_ti:1 --exclude=damnii10,damnii11,saxa)
+        sub refa6000 gpu:nvidia_rtx_a6000:1 --exclude=damnii10,damnii11,saxa >/dev/null
+        dependency=(--dependency=afterok:"$r2080" --kill-on-invalid-dep=yes)
+      fi
+      sub h200 gpu:h200_1g.18gb:1 "${dependency[@]}" >/dev/null
+      sub h200mix gpu:h200_1g.18gb:1 "${dependency[@]}" >/dev/null
+    ) 9>"$lock"
     ;;
   ref2080)
     job_header
     run "$OLD" old-2080ti "${SIZES[@]}"
-    run "$NEW" new-2080ti-fp32 "${SIZES[@]}" --fields-from "$root/old-2080ti"
     ;;
   refa6000)
     job_header
     run "$OLD" old-a6000 "${SIZES[@]}"
-    run "$NEW" new-a6000-fp32 "${SIZES[@]}" --fields-from "$root/old-a6000"
     ;;
   h200)
     job_header
@@ -68,7 +86,7 @@ case "${1:-}" in
     ;;
   h200mix)
     job_header
-    for p in fp16 bf16 fp16-heads bf16-heads; do run "$NEW" "new-h200-$p" --precision "$p"; done
+    for p in bf16 bf16-heads; do run "$NEW" "new-h200-$p" --tf32 off --precision "$p"; done
     ;;
   compare)
     news=()
@@ -79,5 +97,5 @@ case "${1:-}" in
   cancel)
     squeue -u "$USER" -h -o "%i %j" | awk '$2 ~ /^mrv-realook-port/ {print $1}' | xargs -r scancel
     ;;
-  *) echo "usage: $0 selftest|submit|compare|cancel" >&2; exit 2 ;;
+  *) echo "usage: $0 selftest|submit|resume|compare|cancel" >&2; exit 2 ;;
 esac

@@ -1,11 +1,12 @@
 """Make DrivingForward-SF importable under torch 2.x without its training stack (works unchanged in the old venv).
 
-DrivingForward's model package imports, at import time, three things inference never uses:
+DrivingForward's model package imports, at import time, training dependencies inference never uses:
   * pytorch3d.transforms (axis_angle_to_matrix in VFNet / geometry_util, matrix_to_euler_angles in the training loss).
     pytorch3d needs a CUDA build per torch version; shims/pytorch3d vendors pytorch3d 0.7.2's pure-torch
     rotation_conversions.py verbatim (the old venv's version), used only if the real package is missing.
   * its `dataset` package (nuScenes devkit + dgp + boto3 data loaders, for training): stubbed if it cannot import.
   * lpips / tensorboardX (losses and logging): stubbed only if missing (the modern venv installs both).
+  * utils.logger (training visualization): stubbed when matplotlib is missing.
 A stub raises if anything calls it. prepare() returns what was replaced, and every run records it.
 
 torch >= 2.6 defaults torch.load to weights_only=True; the DrivingForward weights and this project's timeline files
@@ -67,4 +68,7 @@ def prepare(repo):
             importlib.import_module(name)
         except ImportError as error:
             _stub(name, {attr: _unavailable(name)}, "training-only import stubbed ({})".format(error))
+    if importlib.util.find_spec("matplotlib") is None:
+        _stub("utils.logger", {"Logger": _unavailable("DrivingForward's training logger")},
+              "DrivingForward training logger stubbed (matplotlib missing)")
     return dict(REPLACED)

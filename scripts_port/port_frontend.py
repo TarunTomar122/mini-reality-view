@@ -203,7 +203,7 @@ def run(a):
     result = {"env": env, "drivingforward_pin_ok": env["drivingforward_revision"] == PIN, "precision": a.precision,
               "autocast_modules": autocast, "tf32": tf32, "port_env_replaced": replaced, "model_load_s": load,
               "path": "ffgs_chase.py --clean --full-alpha per-tick path (live_splat_profile.staged_tick)",
-              "warmup_ticks_excluded_per_size": WARMUP, "sizes": {}}
+              "warmup_ticks_excluded_per_size": WARMUP, "scenes": a.scenes, "sizes": {}}
     if a.fields_from:
         result["fields_from"] = str(a.fields_from)
     clock = Clock()
@@ -314,27 +314,34 @@ def side_by_side(ref, new, title, path):
 
 def compare_pair(ref_dir, new_dir, stills=None, label=None):
     out = {"ref": str(ref_dir), "new": str(new_dir), "sizes": {}}
-    for ref_info, new_info in ((ref_dir / "run.json", new_dir / "run.json"),):
-        for key, info in (("ref_env", ref_info), ("new_env", new_info)):
-            if info.exists():
-                data = json.loads(info.read_text())
-                out[key] = {k: data["env"].get(k) for k in ("device", "torch", "torch_cuda", "cudnn")}
-                out[key].update(precision=data.get("precision"), tf32=data.get("tf32"))
-    for size_dir in sorted(p for p in ref_dir.iterdir() if p.is_dir() and "x" in p.name and (new_dir / p.name).is_dir()):
+    ref_run, new_run = (json.loads((directory / "run.json").read_text()) for directory in (ref_dir, new_dir))
+    if ref_run["sizes"].keys() != new_run["sizes"].keys():
+        raise ValueError("Render sizes differ: {} vs {}".format(ref_dir, new_dir))
+    scenes = ref_run.get("scenes", list(DRIVES))
+    if set(scenes) != set(new_run.get("scenes", DRIVES)):
+        raise ValueError("Scenes differ: {} vs {}".format(ref_dir, new_dir))
+    for key, run_info in (("ref_env", ref_run), ("new_env", new_run)):
+        out[key] = {k: run_info["env"].get(k) for k in ("device", "torch", "torch_cuda", "cudnn")}
+        out[key].update(precision=run_info.get("precision"), tf32=run_info.get("tf32"))
+    for size in sorted(ref_run["sizes"]):
+        size_dir = ref_dir / size
         per_scene, pooled = {}, {}
-        for ref_path in sorted(size_dir.glob("scene-*.pt")):
+        for scene in scenes:
+            ref_path = size_dir / "{}.pt".format(scene)
             new_path = new_dir / size_dir.name / ref_path.name
-            if not new_path.exists():
-                continue
             ref = torch.load(ref_path, map_location="cpu")
             new = torch.load(new_path, map_location="cpu")
-            common = [t for t in ref["ticks"] if t in set(new["ticks"])]
-            ri = [ref["ticks"].index(t) for t in common]
-            ni = [new["ticks"].index(t) for t in common]
-            m = frame_metrics(ref["rgb"][ri], ref["alpha"][ri], new["rgb"][ni], new["alpha"][ni])
-            gauss = np.array([new["gaussians"][j] for j in ni]) - np.array([ref["gaussians"][j] for j in ri])
+            common = ref["ticks"]
+            if not common or len(common) != len(set(common)) or new["ticks"] != common:
+                raise ValueError("Missing, duplicate or mismatched ticks: {} vs {}".format(ref_path, new_path))
+            for key in ("rgb", "alpha"):
+                if new[key].shape != ref[key].shape or new[key].shape[0] != len(common):
+                    raise ValueError("Mismatched {} shape: {} vs {}".format(key, ref_path, new_path))
+            if not (ref["alpha"].isfinite().all() and new["alpha"].isfinite().all()):
+                raise ValueError("Non-finite alpha: {} vs {}".format(ref_path, new_path))
+            m = frame_metrics(ref["rgb"], ref["alpha"], new["rgb"], new["alpha"])
+            gauss = np.array(new["gaussians"]) - np.array(ref["gaussians"])
             worst = int(m["rgb_mae_u8"].argmax())
-            scene = ref["scene"]
             per_scene[scene] = {
                 "ticks": len(common),
                 "rgb_mae_u8": float(m["rgb_mae_u8"].mean()), "rgb_mae_u8_worst_frame": float(m["rgb_mae_u8"].max()),
@@ -343,15 +350,16 @@ def compare_pair(ref_dir, new_dir, stills=None, label=None):
                 "alpha_max_abs_median_frame": float(m["alpha_max_abs"].median()),
                 "keep_flip_frac": float(m["keep_flip_frac"].mean()),
                 "gaussian_count_diff": {"mean": float(gauss.mean()), "max_abs": int(np.abs(gauss).max()),
-                                        "ref_median": float(np.median([ref["gaussians"][j] for j in ri]))},
-                "worst_tick": common[worst]}
+                                        "ref_median": float(np.median(ref["gaussians"]))},
+                "worst_tick": common[worst], "worst_alpha_tick": common[int(m["alpha_max_abs"].argmax())]}
             for key, value in m.items():
                 pooled.setdefault(key, []).append(value)
             if stills is not None:
                 stills.mkdir(parents=True, exist_ok=True)
-                for kind, j in (("worst", worst), ("median", int(m["rgb_mae_u8"].argsort()[len(common) // 2]))):
+                for kind, j in (("worst", worst), ("median", int(m["rgb_mae_u8"].argsort()[len(common) // 2])),
+                                ("worst_alpha", int(m["alpha_max_abs"].argmax()))):
                     name = "{}_{}_{}_{}_t{:04d}.png".format(label or new_dir.name, size_dir.name, scene, kind, common[j])
-                    side_by_side((ref["rgb"][ri[j]], ref["alpha"][ri[j]]), (new["rgb"][ni[j]], new["alpha"][ni[j]]),
+                    side_by_side((ref["rgb"][j], ref["alpha"][j]), (new["rgb"][j], new["alpha"][j]),
                                  "{} | {} | {} t{:04d} | RGB MAE {:.3f}/255, alpha max err {:.4f}".format(
                                      label or new_dir.name, size_dir.name, scene, common[j],
                                      float(m["rgb_mae_u8"][j]), float(m["alpha_max_abs"][j])), stills / name)
@@ -361,14 +369,13 @@ def compare_pair(ref_dir, new_dir, stills=None, label=None):
                    "alpha_max_abs": float(pooled["alpha_max_abs"].max()),
                    "alpha_mean_abs": float(pooled["alpha_mean_abs"].mean()),
                    "keep_flip_frac": float(pooled["keep_flip_frac"].mean()), "frames": int(pooled["rgb_mae_u8"].numel())}
-        overall["gate"] = {"rgb_mae_lt_1_255": overall["rgb_mae_u8"] < GATE["rgb_mae_u8"],
+        overall["gate"] = {"rgb_mae_lt_1_255": all(row["rgb_mae_u8"] < GATE["rgb_mae_u8"] for row in per_scene.values()),
                            "alpha_max_lt_0p01": overall["alpha_max_abs"] < GATE["alpha_max_abs"]}
         overall["gate"]["pass"] = all(overall["gate"].values())
         out["sizes"][size_dir.name] = {"overall": overall, "scenes": per_scene}
     # Rasterizer only: the reference run's own Gaussians through the new run's rasterizer.
     raster = sorted((new_dir / "raster").glob("*.pt")) if (new_dir / "raster").is_dir() else []
-    if raster and new_dir.joinpath("run.json").exists() and \
-            json.loads((new_dir / "run.json").read_text()).get("fields_from", "").rstrip("/").endswith(ref_dir.name):
+    if raster and Path(new_run.get("fields_from", "")).resolve() == ref_dir.resolve():
         rows = {}
         for path in raster:
             ref = torch.load(ref_dir / "fields" / path.name, map_location="cpu")
@@ -394,7 +401,7 @@ def compare_pair(ref_dir, new_dir, stills=None, label=None):
 
 
 def compare(a):
-    report = {"gate": {"rgb_mae": "< 1/255 (mean over all pixels, channels and frames)", "alpha": "max abs error < 0.01"},
+    report = {"gate": {"rgb_mae": "< 1/255 (mean over pixels, channels and frames within each scene)", "alpha": "max abs error < 0.01"},
               "pairs": {}}
     for new_dir in a.new:
         label = new_dir.name
@@ -459,6 +466,10 @@ def selftest(a):
     assert (axis_angle_to_matrix(v) - rodrigues).abs().max() < 1e-12
     from models import DrivingForwardModel  # noqa: F401  the unchanged model code imports
     from models.gaussian import rotate_sh  # noqa: F401
+    from utils import get_config
+
+    cfg = get_config(a.repo / "configs/nuscenes/main.yaml", mode="eval", novel_view_mode="SF")
+    assert cfg["data"]["cameras"][0] == "CAM_FRONT"
     rgb = torch.zeros(2, 3, 4, 4, dtype=torch.uint8)
     alpha = torch.zeros(2, 4, 4)
     rgb2, alpha2 = rgb.clone(), alpha.clone()

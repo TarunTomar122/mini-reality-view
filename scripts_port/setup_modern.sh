@@ -42,7 +42,7 @@ ls "$CUDA_HOME/bin/nvcc" >/dev/null
 "$CUDA_HOME/bin/nvcc" --version | tail -2
 
 mkdir -p "$BUILD"
-rsync -a --delete --exclude build --exclude '*.egg-info' --exclude '*.so' --exclude __pycache__ "$SRC/" "$BUILD/diff-gaussian-rasterization/"
+rsync -a --timeout=60 --delete --exclude build --exclude '*.egg-info' --exclude '*.so' --exclude __pycache__ "$SRC/" "$BUILD/diff-gaussian-rasterization/"
 H="$BUILD/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h"
 grep -q '#include <cstdint>' "$H" || sed -i '0,/#include/s//#include <cstdint>\n#include/' "$H"
 { git -C "$SRC" rev-parse --show-toplevel HEAD 2>/dev/null || echo unknown; } > "$BUILD/diff-gaussian-rasterization.REVISION"

@@ -23,7 +23,7 @@ game rendering. This is the main line of work from 2 Dec on.
 | Focus | Why | Status |
 |---|---|---|
 | **1. Steady video** | Frames changed too much. Most of the jumping came from the seams between the model's 17-frame clips. | Clips now rendered together, so the seam jump is gone (21 → 12 on the brick street). Some frames got softer; testing noise seeds. Next: longer clips (49–81 frames), steadier splat input. |
-| **2. Sharper frames** | The look is right, but detail is soft. | Text prompt tested (3 runs): the gain is too small to see in video and costs 2-3x render time, so it is dropped ([video](docs/videos/realook_text3_side.mp4)). Next: 832×480 (Astra's test showed visibly clearer crosswalks and lane edges) and sharper splat colours from the full-resolution cameras. |
+| **2. Sharper frames** | Cars stay smudged: the model is told to keep every pixel the cameras saw, so it copies smudged cars, and training never supervised moving cars. Text prompt gave too small a gain ([video](docs/videos/realook_text3_side.mp4)). | Running: 832×480 with the 3D picture drawn at full size (pilot on the brick street). Next: redraw only cars and people (projected nuScenes boxes), keep road and buildings. |
 | **3. Live (10 fps)** | Today it is offline at ~0.8 fps, and it needs future frames. | Plan by Astra, reviewed by Neon ([PLAN-realook-live.md](council/PLAN-realook-live.md)). Few-step (2–4 instead of 24), frame-by-frame generation on Causal Forcing++, plus a faster splat front end. Estimate: ~12–17 fps on one A6000, 25–45 fps on an H200. |
 
 ![Seams fixed: separate clips vs joined](docs/figs/realook_blend_stills.png)

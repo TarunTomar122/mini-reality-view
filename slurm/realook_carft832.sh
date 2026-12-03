@@ -123,7 +123,13 @@ case "${1:-}" in
         ;;
       train)
         steps="${3:?steps}"
-        encs=$(awk -F'\t' '$3 ~ /^mrv-realook-carft832-encode-/ {last[$3] = $4} END {s = ""; for (k in last) s = s ":" last[k]; print s}' "$ledger")
+        # afterok only on encode jobs still known to Slurm (finished ones are purged and refuse as a dependency)
+        encs=""
+        for id in $(awk -F'\t' '$3 ~ /^mrv-realook-carft832-encode-/ {last[$3] = $4} END {for (k in last) print last[k]}' "$ledger"); do
+          st=$(sacct -j "$id" -X -n -o State | head -1 | tr -d " ")
+          case "$st" in COMPLETED*) ;; PENDING*|RUNNING*) encs="$encs:$id" ;;
+            *) echo "encode $id is $st: rerun prep before training" >&2; exit 3 ;; esac
+        done
         after=()
         [[ -n "$encs" ]] && after=(--dependency="afterok$encs")
         train=$(submit_job mrv-realook-carft832-train "${after[@]}" --gres="gpu:$gpu:1" --cpus-per-task=4 --mem=64G \

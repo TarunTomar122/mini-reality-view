@@ -1,5 +1,14 @@
 [
  {
+  "when": "4 Dec, 23:54",
+  "text": "First fully live run, end to end: six real camera images in at 10 frames a second, 3D splats built live on one GPU, our model on five more, 3.4 s from camera to screen. Left: real front camera. Middle: live 3D splats. Right: our live output.",
+  "img": "figs/report_live_e2e_0234.jpg",
+  "video": "videos/live_e2e_0234.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "4 Dec, 22:41",
   "text": "Why our car floats in the one-frame-at-a-time model (left: offline model with a proper shadow; middle: step 150; right: step 300). The shadow and tyres sit in the part of the road the cameras cannot see, and training gave that area zero weight, so the model never learned to draw them. The bigger run will count a strip around and under our car at full detail.",
   "img": "figs/report_live_shadow_crops.jpg",

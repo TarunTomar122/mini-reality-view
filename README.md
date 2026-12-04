@@ -22,9 +22,9 @@ game rendering. This is the main line of work from 2 Dec on.
 
 | Focus | Why | Status |
 |---|---|---|
-| **1. Steady video** | Frames changed too much. Most of the jumping came from the seams between the model's 17-frame clips. | Clips now rendered together, so the seam jump is gone (21 → 12 on the brick street). Some frames got softer; testing noise seeds. Next: longer clips (49–81 frames), steadier splat input. |
-| **2. Sharper frames** | Cars stayed smudged with our original model. | **Best so far ([video](docs/videos/live3_egoctl_scene-0234.mp4)):** the fast CausVid backbone (a distilled Wan 2.1 1.3B) + our trained part, 3 steps, at 832x480, with our own car placed into the input: photographic parked cars, no invented car, joined clips with no jumps. Also training overnight: the car lesson at 832 on the original model. |
-| **3. Live (10 fps)** | Needs both the 3D-picture step and the video model fast, without future frames. | 3D-picture step: **552 -> 90 ms/frame** (same output, [write-up](council/fast-frontend.md)). Video model: 4 steps ≈ 24 in look; CausVid 3-step ~9 fps model-only. Together ~9 fps on two GPUs. Building: frame-by-frame (causal) model and an H200 port of the 3D step. |
+| **1. Steady video** | Frames jumped at clip switches. | Fixed: clips rendered jointly (no 8-frame jumps) in the CausVid renderer ([video](docs/videos/live3_more_0396.mp4)). |
+| **2. Sharper frames** | Cars were smudged at 512 and the base model copied them. | **Best: CausVid backbone + our trained part, 3 steps, 832x480, our car placed in the input** — photographic cars, no invented cars, checked on 4 drives. A car-lesson fine-tune on the original model did not fix car colours, so it is not used. Next: train on the new 8,800-clip set (parked + moving cars, lidar-trusted pixels). |
+| **3. Live (10 fps)** | Needs the 3D-picture step and the video model both fast, without future frames. | 3D-picture step 552 -> 90 ms ([write-up](council/fast-frontend.md)). Frame-by-frame model built and provably causal, but untrained it drifts and runs 3 fps at 832; training it now (Step 2.5). 10 fps likely needs 512 for the live view. |
 
 ![Seams fixed: separate clips vs joined](docs/figs/realook_blend_stills.png)
 

@@ -1,5 +1,15 @@
 [
  {
+  "when": "4 Dec, 05:41",
+  "text": "Overnight summary: our best renderer is the fast CausVid model at 832x480 with our car in its input: photographic, no made-up cars, no jumps, checked on four drives. The car-lesson training finished but does not fix car colours (a white trailer still comes out rusty), so it is not used. The 3D-picture step is now 6x faster (0.09 s per frame). The bigger 8,800-clip dataset is done. The live frame-by-frame model is training now.",
+  "img": "figs/live3_more_0396.jpg",
+  "video": "videos/live3_more_0396.mp4",
+  "tags": [
+   "video",
+   "splat"
+  ]
+ },
+ {
   "when": "4 Dec, 03:41",
   "text": "Started training the frame-by-frame (live) model: our trained part is being taught to work frame by frame on top of the fast causal model, so it keeps the scene instead of drifting. A short 500-step test at 832, with checks at steps 250 and 500.",
   "tags": [

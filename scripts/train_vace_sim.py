@@ -273,6 +273,8 @@ def main():
                         help="Real-photo pairs encoded by realook_encode.py (x0, context, moving-object weight)")
     parser.add_argument("--bind-cache-content", action="store_true",
                         help="Bind checkpoints (and resume) to the SHA-256 of every --photo-cache file's bytes")
+    parser.add_argument("--stream-photo-cache", action="store_true",
+                        help="Validate the photo cache at startup and load only the examples drawn during training")
     parser.add_argument("--ffgs-control", type=Path, help="Render the five dev drives with full FF-GS TPV controls")
     parser.add_argument("--aligned-swap", action="store_true", help="Also render each sim dev clip with the other's control")
     parser.add_argument("--preview-steps", type=int, nargs="+", default=[], help="Also preview these saved updates")
@@ -376,6 +378,8 @@ def main():
         parser.error("--photo-cache trains alone (pass --aligned-sim for the format; --init-checkpoint optional)")
     if args.bind_cache_content and not args.photo_cache:
         parser.error("--bind-cache-content needs --photo-cache")
+    if args.stream_photo_cache and not args.photo_cache:
+        parser.error("--stream-photo-cache needs --photo-cache")
     if not args.photo_cache and bool(args.real_train) != bool(args.init_checkpoint):
         parser.error("Mixed training requires --real-train and --init-checkpoint together")
     if args.real_train and (not args.aligned_windows or
@@ -678,6 +682,32 @@ def run(args):
         dist.destroy_process_group()
 
 
+def read_photo_example(path, size, payload, expected_sha256=None):
+    if expected_sha256 and hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise ValueError(f"{path}: photo cache contents changed during training")
+    item = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+    latent = (5, size[1] // 8, size[0] // 8)
+    if (tuple(item["x0"].shape) != (1, 16, *latent) or tuple(item["context"].shape) != (1, 96, *latent)
+            or tuple(item["weight"].shape) != (1, 1, *latent)):
+        raise ValueError(f"{path.name}: latents {tuple(item['x0'].shape)} do not fit {wh_tag(size)} training")
+    return item["x0"], item["context"], item["weight"]
+
+
+def prepare_photo_cache(files, size, stream, bind_content):
+    cached, hashes = [], {}
+    content = hashlib.sha256()
+    for path in files:
+        payload = path.read_bytes()
+        if bind_content:
+            digest = hashlib.sha256(payload).hexdigest()
+            hashes[path] = digest
+            content.update(f"{path.name}\t{digest}\n".encode())
+        example = read_photo_example(path, size, payload)
+        cached.append(path if stream else example)
+        del payload, example
+    return cached, hashes, content.hexdigest()
+
+
 def run_on_device(args, device, rank):
     stop_signal = torch.zeros((), device=device, dtype=torch.int32) if args.ddp else None
 
@@ -740,27 +770,17 @@ def run_on_device(args, device, rank):
         identity["photo_clips_sha256"] = hashlib.sha256("\n".join(p.name for p in files).encode()).hexdigest()
         if checkpoint and not args.bind_cache_content and checkpoint["identity"] != identity:
             raise ValueError("Checkpoint data or model identity changed")
-        cached = []
-        content = hashlib.sha256()
-        for path in files:
-            payload = path.read_bytes()
-            if args.bind_cache_content:  # resume only onto byte-identical cache files (realook_carft, Astra 3 Dec)
-                content.update(f"{path.name}\t{hashlib.sha256(payload).hexdigest()}\n".encode())
-            item = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
-            latent = (5, size[1] // 8, size[0] // 8)
-            if (tuple(item["x0"].shape) != (1, 16, *latent) or tuple(item["context"].shape) != (1, 96, *latent)
-                    or tuple(item["weight"].shape) != (1, 1, *latent)):
-                raise ValueError(f"{path.name}: latents {tuple(item['x0'].shape)} do not fit {wh_tag(size)} training")
-            cached.append((item["x0"], item["context"], item["weight"]))
-            del payload
+        cached, photo_hashes, content_sha256 = prepare_photo_cache(
+            files, size, args.stream_photo_cache, args.bind_cache_content)
         if args.bind_cache_content:
-            identity["photo_cache_content_sha256"] = content.hexdigest()
-            print(f"PHOTO_CACHE_CONTENT {content.hexdigest()}", flush=True)
+            identity["photo_cache_content_sha256"] = content_sha256
+            print(f"PHOTO_CACHE_CONTENT {content_sha256}", flush=True)
             if checkpoint and checkpoint["identity"] != identity:
                 raise ValueError("Checkpoint data or model identity changed (photo cache content differs from the "
                                  "cache this run was trained on)")
         real_cached = None
-        print(f"Loaded {len(cached)} real-photo clips", flush=True)
+        action = "Validated for streaming" if args.stream_photo_cache else "Loaded"
+        print(f"{action} {len(cached)} real-photo clips", flush=True)
         del vae
         torch.cuda.empty_cache()
     elif args.mode == "train":
@@ -935,6 +955,8 @@ def run_on_device(args, device, rank):
             pair = rng.choice(domain)
             if args.ddp:
                 pair = torch.load(pair, map_location="cpu", weights_only=True, mmap=True)
+            elif args.stream_photo_cache:
+                pair = read_photo_example(pair, size, pair.read_bytes(), photo_hashes.get(pair))
             x0, condition, *weight = (tensor.to(device) for tensor in pair)
             context = blank if projection is not None else condition
             conditioned_text = projection(text, condition) if projection is not None else text

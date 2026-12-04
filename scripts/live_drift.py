@@ -82,6 +82,16 @@ def rollout(live, rgb, cov, seed, *, sink=1, window=8, commit_sigma=0.0, later_s
                 commit = clean
             if need_latents:
                 latents.append(clean.cpu())
+            if commit_sigma:
+                eps = noise(commit.shape, 2**47 + CF.noise_seed(seed, k), live)
+                commit = ((1 - commit_sigma) * commit.float() + commit_sigma * eps.float()).to(live.dtype)
+            reanchor = bool(anchor and k and k % anchor == 0)
+            if reanchor:
+                # The decoder needs its peak workspace before the composite is ready to commit.
+                st.krot = [None] * st.n_layers
+            else:
+                # Commit releases the rotated keys layer by layer before the decoder's peak allocation.
+                live._forward(commit, 1000 * commit_sigma, ctx, commit=True)
             rendered = CF.to_uint8(live.vs.decode(clean))
             frames.append(rendered)
             if anchor:
@@ -89,12 +99,8 @@ def rollout(live, rgb, cov, seed, *, sink=1, window=8, commit_sigma=0.0, later_s
                 trusted = keep & anchor_coverage[ticks]
                 composite = np.where(trusted[..., None], src, rendered)
                 z = encode_pixels(live, "anchor", composite)
-                if k and k % anchor == 0:
-                    commit = z
-            if commit_sigma:
-                eps = noise(commit.shape, 2**47 + CF.noise_seed(seed, k), live)
-                commit = ((1 - commit_sigma) * commit.float() + commit_sigma * eps.float()).to(live.dtype)
-            live._forward(commit, 1000 * commit_sigma, ctx, commit=True)
+                if reanchor:
+                    live._forward(z, 0, ctx, commit=True)
             if timing:
                 rows.append((timer() - start) * 1000)
         return np.concatenate(frames)[:len(rgb)], rows, latents
@@ -130,6 +136,7 @@ def offline_latents(drive, ref):
     text = torch.zeros((1, 1, model.config.text_dim), device=device, dtype=dtype)
     ctx = [encode_context(vae, *clip) for clip in E.joined_inputs(*drive["variants"][True])]
     z = E.causvid_joined(model, ctx, text, noises[0], E.SCALE, 0)
+    del model, ctx
     decoded = L.decode_rgb(vae, z)[:len(ref)]
     idx = drive["selected"]
     mae = float(np.abs(decoded[idx].astype(np.float32) - ref[idx]).mean())

@@ -364,7 +364,7 @@ def train():
 
 
 @torch.no_grad()
-def evaluate(step, *, output_root=ROOT, after_render=None):
+def evaluate(step, *, output_root=ROOT, after_render=None, after_drive=None):
     path = output_root / f"checkpoint-{step:05d}.pt"
     root = output_root / "eval" / f"{step:05d}"
     root.mkdir(parents=True, exist_ok=True)
@@ -401,6 +401,8 @@ def evaluate(step, *, output_root=ROOT, after_render=None):
                                        causvid=D.summarize(ref, drive, ego))
             layers = [("CausVid", ref), ("Update 0", base), (f"Update {step}", current)]
             layer_by_seed[seed] = layers
+            if after_drive is not None:   # e.g. the ego-shadow check; returns extra per-seed metrics
+                result[scene][seed].update(after_drive(root, scene, seed, selected, layers))
             ix = np.flatnonzero(selected)
             ticks = ix[np.linspace(0, len(ix) - 1, 7, dtype=int)]
             D.grid(root / f"{scene}-seed{seed}.png", [("Control", seen), *layers], ticks, f"{scene} | seed {seed}")

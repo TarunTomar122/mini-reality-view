@@ -18,6 +18,7 @@ import live_distill_verdict as V
 
 CUTS = (14, 23)
 SEED = 0
+SHADOW_GATE = 15.0   # == live_distill.SHADOW_GATE (kept here so --verdict needs no torch)
 
 
 def load_drives(sprite, E):
@@ -103,13 +104,17 @@ def evaluate(step, ckpt_root, out_root):
         del saved
         report = dict(step=step, checkpoint=str(path), checkpoint_sha256=L.sha256_file(path), seed=SEED,
                       drives={}, swaps={})
-        free = {}
+        free, crops = {}, []
         for scene, drive in drives.items():
             rgb, cov = drive["variants"][True]
             frames, _, prefix = D.rollout(live, rgb, cov, SEED, need_latents=True)
             free[scene] = frames, prefix
+            late = np.arange(len(frames))[len(frames) * 2 // 3:]
             report["drives"][scene] = dict(student=D.summarize(frames, drive, ego),
-                                           causvid=D.summarize(causvid[scene], drive, ego))
+                                           causvid=D.summarize(causvid[scene], drive, ego),
+                                           shadow_contrast=dict(student=LD.shadow_contrast(frames, sprite, late)[0],
+                                                                causvid=LD.shadow_contrast(causvid[scene], sprite, late)[0]))
+            crops.append((scene, frames[late[-8]], causvid[scene][late[-8]]))
             seen = np.where(cov[..., None], rgb, 0)
             ticks = np.linspace(0, len(rgb) - 1, 7, dtype=int)
             D.grid(root / f"{scene}.png", [("Control", seen), ("CausVid teacher", causvid[scene]),
@@ -118,6 +123,11 @@ def evaluate(step, ckpt_root, out_root):
                                                             for k, v in report["drives"][scene].items()}), flush=True)
             L.atomic_json(report, root / "partial.json")
             marker.touch()   # keep the claim fresh during a long eval
+        # One crop sheet of the area under our car: a late tick per drive, CausVid next to the student.
+        stack = lambda i: np.stack([c[i] for c in crops])
+        LD.shadow_crops(root / "shadow-crops.png", sprite, [("CausVid", stack(2)), (f"Update {step}", stack(1))],
+                        list(range(len(crops))), f"held-out contact shadow, update {step} (rows: "
+                        + ", ".join(c[0].removeprefix("scene-") for c in crops) + ")")
         for a, b in pairs(drives):
             da, db = drives[a], drives[b]
             n = len(da["selected"])
@@ -174,8 +184,18 @@ def verdict(out_root):
         teacher = {s: r["causvid"]["late_covered_mae"] for s, r in report["drives"].items()}
         swaps = {case: V.paired_swap(r, zero["swaps"][case]) for case, r in report["swaps"].items()}
         rows = [row for case in swaps.values() for plane in case.values() for row in plane.values()]
+        shadow = {s: r["shadow_contrast"]["student"] for s, r in report["drives"].items()}
         out[step] = {
             "drives": len(late),
+            "shadow_contrast_mean": float(np.mean(list(shadow.values()))),
+            "shadow_contrast_causvid_mean": float(np.mean([r["shadow_contrast"]["causvid"]
+                                                           for r in report["drives"].values()])),
+            "shadow_gate_pass": all(v >= SHADOW_GATE for v in shadow.values()),
+            "shadow_ratio_min": min(r["shadow_contrast"]["student"] / r["shadow_contrast"]["causvid"]
+                                    for r in report["drives"].values() if r["shadow_contrast"]["causvid"] > 0),
+            "shadow_pass_strict": all(r["shadow_contrast"]["student"] >= .5 * r["shadow_contrast"]["causvid"]
+                                      for r in report["drives"].values()),
+            "shadow_per_drive": shadow,
             "late_covered_mae_mean": float(np.mean(list(late.values()))),
             "update0_mean": float(np.mean(list(late0.values()))),
             "causvid_mean": float(np.mean(list(teacher.values()))),

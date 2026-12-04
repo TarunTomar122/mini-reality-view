@@ -28,6 +28,8 @@ DEFAULTS = dict(shadow_weight=0.0, shadow_px=16, shadow_down=48, fine_pool=0, fi
                 max_chase=0, min_chase=4, min_photo=2)
 OPTS = dict(DEFAULTS)
 SHADOW_THRESHOLD = .02
+SHADOW_GATE = 15.0          # the strip under our car must be this many levels darker than the road below it
+SHADOW_STRIP, SHADOW_ROAD = (0, 24), (40, 80)   # px below the sprite's lowest pixel (road clipped to the frame)
 
 
 def active_options():
@@ -122,6 +124,54 @@ def pooled_layout_loss(x0, teacher, covered):
     return (residual.square() * counts).sum() / (counts.sum().clamp_min(1e-6) * errors.shape[1])
 
 
+def shadow_regions(sprite):
+    """Pixel masks (strip, road) for the contact-shadow check: rows 0-24 px under the sprite's lowest pixel and the
+    road 40-80 px under it (clipped to the frame, at least 8 rows), both over the sprite's column span."""
+    alpha = sprite["alpha"] > 0
+    rows, cols = np.flatnonzero(alpha.any(1)), np.flatnonzero(alpha.any(0))
+    h, w = alpha.shape
+    bottom, left, right = rows[-1], cols[0], cols[-1] + 1
+    strip, road = np.zeros((h, w), bool), np.zeros((h, w), bool)
+    strip[bottom + 1 + SHADOW_STRIP[0]:bottom + 1 + SHADOW_STRIP[1], left:right] = True
+    top = min(bottom + 1 + SHADOW_ROAD[0], h - 8)
+    road[top:bottom + 1 + SHADOW_ROAD[1], left:right] = True
+    road &= ~alpha
+    strip &= ~alpha & ~road
+    return strip, road
+
+
+def shadow_contrast(frames, sprite, ticks=None):
+    """Mean luminance of the road below minus the strip under the car, per frame -> (mean, per-frame list)."""
+    strip, road = shadow_regions(sprite)
+    frames = frames if ticks is None else frames[ticks]
+    lum = frames.astype(np.float32) @ np.array([.2126, .7152, .0722], np.float32)
+    values = lum[:, road].mean(1) - lum[:, strip].mean(1)
+    return float(values.mean()), values.tolist()
+
+
+def shadow_crops(path, sprite, panels, ticks, title):
+    """Crop sheet of the area around and under our car: one row per tick, one column per panel."""
+    alpha = sprite["alpha"] > 0
+    rows, cols = np.flatnonzero(alpha.any(1)), np.flatnonzero(alpha.any(0))
+    h, w = alpha.shape
+    y0, x0, x1 = max(rows[0] - 16, 0), max(cols[0] - 48, 0), min(cols[-1] + 49, w)
+    tiles = [L.tile(np.ascontiguousarray(frames[t, y0:, x0:x1]), f"t{t:03d} | {label}") for t in ticks
+             for label, frames in panels]
+    L.grid(tiles, len(panels), title).save(path)
+
+
+def shadow_hook(root, scene, seed, selected, layers):
+    """live_roll.evaluate hook: contact-shadow contrast for every layer and a crop sheet at four late ticks."""
+    sprite = E.load_sprite()
+    ix = np.flatnonzero(selected)
+    late = ix[len(ix) * 2 // 3:]
+    out = {label: shadow_contrast(frames, sprite, late)[0] for label, frames in layers}
+    shadow_crops(root / f"shadow-{scene}-seed{seed}.png", sprite, layers, late[np.linspace(0, len(late) - 1, 4, dtype=int)],
+                 f"{scene} seed {seed} | contact shadow (road below minus strip under car): "
+                 + ", ".join(f"{k} {v:.1f}" for k, v in out.items()))
+    return {"shadow_contrast": out, "shadow_gate": SHADOW_GATE}
+
+
 def weighted_layout_loss(x0, teacher, covered, pool, edge_gain=0.0):
     """pooled_layout_loss at a finer pool, optionally weighting cells by the teacher latent's edge strength.
 
@@ -152,9 +202,9 @@ def shadow_band(sprite, px, down=0):
     the ground up to `down` px below it (where joined CausVid draws the contact shadow), excluding KEEP pixels
     (those are pasted, not generated)."""
     keep = E.sprite_keep(sprite)
-    below = keep.copy()
+    below = sprite["alpha"] > 0       # the whole sprite: body, tyres, lower bumper, exhaust
     for d in range(1, down + 1):
-        below[d:] |= keep[:-d]
+        below[d:] |= (sprite["alpha"] > 0)[:-d]
     grown = F.max_pool2d(torch.from_numpy(below).float()[None, None], 2 * px + 1, stride=1, padding=px)[0, 0].numpy() > 0
     band = ((sprite["shadow"] > SHADOW_THRESHOLD) | grown) & ~keep
     h, w = band.shape
@@ -588,6 +638,13 @@ def next_run_test():
     assert cells[:, 10:].max() == 0 and cells[7:].max() == 0             # far away
     lower = shadow_band(dict(alpha=alpha, shadow=shadow, rgb=np.zeros((H, W, 3), np.float32)), 4, down=20)
     assert lower[7, 4:8].min() == 1 and lower[3, 4:8].max() == 0 and (lower >= cells).all()   # ground below the car
+    sprite_t = dict(alpha=alpha, shadow=shadow, rgb=np.zeros((H, W, 3), np.float32))
+    strip, road = shadow_regions(sprite_t)
+    assert strip[40:64].any() and not strip[:40].any() and not road[:H - 8].any() and road[H - 8:, 32:64].all()
+    frames = np.full((2, H, W, 3), 120, np.uint8)
+    frames[0][strip] = 90                    # a 30-level contact shadow
+    contrast, per_frame = shadow_contrast(frames, sprite_t)
+    assert abs(per_frame[0] - 30) < 1e-3 and abs(per_frame[1]) < 1e-3 and abs(contrast - 15) < 1e-3
     band = torch.from_numpy(cells)[None, None, None]
     off_band = teacher.clone()
     off_band[..., band[0, 0, 0] == 0] += 3
@@ -673,7 +730,7 @@ def main():
     if a.action == "train":
         train(a.step)
     elif a.action == "eval":
-        R.evaluate(a.step, output_root=ROOT, after_render=swap_eval)
+        R.evaluate(a.step, output_root=ROOT, after_render=swap_eval, after_drive=shadow_hook)
     elif a.action == "bank":
         bank()
     else:

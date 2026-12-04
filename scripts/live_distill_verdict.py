@@ -79,6 +79,17 @@ def main():
             "swaps": swaps,
             "paired_swap_pass": all(row["passes"] for plane in swaps.values() for row in plane.values()),
         }
+        shadow = {f"{scene}/{seed}": {label: round(v, 2) for label, v in row["shadow_contrast"].items()}
+                  for scene, seeds in report["drives"].items() for seed, row in seeds.items() if "shadow_contrast" in row}
+        if shadow:   # contact-shadow check (live_distill.shadow_hook): the trained layer must reach the gate
+            gate = next(row["shadow_gate"] for seeds in report["drives"].values() for row in seeds.values()
+                        if "shadow_gate" in row)
+            result[step]["shadow_contrast"] = shadow
+            result[step]["shadow_pass"] = all(v[f"Update {step}"] >= gate for v in shadow.values() if f"Update {step}" in v)
+            # Stricter: at least half of CausVid's own contrast on the same drive (a dark smear can pass 15 levels).
+            ratios = [v[f"Update {step}"] / v["CausVid"] for v in shadow.values() if f"Update {step}" in v and v["CausVid"] > 0]
+            result[step]["shadow_ratio_min"] = min(ratios) if ratios else None
+            result[step]["shadow_pass_strict"] = bool(ratios) and min(ratios) >= .5
     print(json.dumps(result, indent=2))
 
 

@@ -2933,3 +2933,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-04 20:40 UTC Owner on update 150: "decent, not too bad, our car is floating" (no ego shadow), "keep improving". Launched Opus high builder to prepare the scale run: 128-drive chase teacher bank (+ matched photo), >= 8 fresh held-out eval drives with two-way swaps, trainer flags (ego-shadow band weight, finer layout term, on-policy second step), launcher ready but not submitted. Monitor told to check the ego shadow at update 300.
 
 - 2026-12-04 21:15 UTC on-track check: VPN dropped about 21:10, reconnected. Distillation pilot at update 243 (300 + eval about 21:50-22:10). Scale-run prep running: 4 chase-export tasks (3774370, 2080 Ti) + teacher bank (3774371, 1g). E2E live 3774349 still pending (Resources, 6 A6000s). Kerberos to 06:33.
+
+- 2026-12-04 21:55 UTC on-track check: 4th VPN drop today (about 21:50), reconnected. Distillation pilot finished update 300, eval/00300 being written; slice ends about 22:00 (requeues itself if needed). Scale prep: chase export array 3774449 (4x 2080 Ti) + bank array 3774468 (1g). E2E 3774349 still pending.

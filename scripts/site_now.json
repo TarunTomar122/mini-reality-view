@@ -1,15 +1,24 @@
 {
- "updated": "4 Dec, 09:00 UTC",
- "intro": "Two things are running now: making it live, and a much bigger training set.",
+ "updated": "4 Dec, 11:53 UTC",
+ "intro": "The offline renderer is finished: real-looking cars and steady video. All work now goes into making it live, and a much bigger training set for that.",
  "items": [
   {
    "title": "Making it live, 10 frames a second",
    "status": "work",
    "status_text": "in progress",
    "facts": [
-    ["552 → 90 ms", "the 3D step, per frame, on one A6000 GPU (6× faster)"],
-    ["≈1 s", "per frame for our offline renderer today"],
-    ["100 ms", "per frame is the live target (10 fps)"]
+    [
+     "552 → 90 ms",
+     "the 3D step, per frame, on one A6000 GPU (6× faster)"
+    ],
+    [
+     "≈1 s",
+     "per frame for our offline renderer today"
+    ],
+    [
+     "100 ms",
+     "per frame is the live target (10 fps)"
+    ]
    ],
    "paras": [
     "Today our renderer takes about one second per frame, and it needs to see a little into the future (it makes 17 frames at once). Live, it must keep up with the cameras and use only what has already happened.",
@@ -20,7 +29,8 @@
    "caption": "Late in a drive. <b>Middle:</b> our offline model, correct and sharp. <b>Right:</b> the frame-by-frame model before training, which has lost the street.",
    "paras2": [
     "<b>The first training run blurred everything.</b> After 250 training steps the picture became a smooth smear; only our car stayed sharp. The reason: in the noisiest part of training the model was asked to hit one exact photo, so it learned to average all the possibilities into blur. A small check confirmed this (fine detail dropped by more than a third while the average error went down).",
-    "<b>The fix, now in test:</b> learn from the real photo only where we can trust it, and everywhere else copy the untrained model's own sharp guesses. The test run is queued on the cluster."
+    "<b>The fix, now in test:</b> learn from the real photo only where we can trust it, and everywhere else copy the untrained model's own sharp guesses. A 300-step test is queued for a GPU (expected start about 13:10 UTC); we will know if it stays sharp by about 15:30 UTC.",
+    "<b>Speed at full size (832×480).</b> The frame-by-frame model now takes about 1.3 s per 4 frames: reading the input 0.21 s, drawing 0.51 s, turning the result into pixels 0.35 s, remembering the past 0.25 s. Live needs 0.4 s. We are now trying a small fast decoder and encoder, building our add-on into the model's weights, and compiling the model, each checked side by side for sharpness."
    ],
    "img2": "figs/report_live_blur.jpg",
    "caption2": "The same frame before training (left) and after 250 steps of the first training run (right)."
@@ -30,12 +40,21 @@
    "status": "work",
    "status_text": "clips built, preparing to train",
    "facts": [
-    ["8,778", "training clips, up from 951"],
-    ["1,047", "night clips"],
-    ["1,807", "rain clips"]
+    [
+     "8,778",
+     "training clips, up from 951"
+    ],
+    [
+     "1,047",
+     "night clips"
+    ],
+    [
+     "1,807",
+     "rain clips"
+    ]
    ],
    "paras": [
-    "We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; the step that prepares them for training is running.",
+    "We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; the step that prepares them for training is about two-thirds done.",
     "<b>Moving cars get graded too.</b> We move a car's splats along with that car's real motion, so they land where the photo shows it, and the model can finally learn from moving traffic.",
     "<b>Lidar trust.</b> The test car's laser scanner tells us which splat pixels are in the right place, and training trusts those pixels more. Lidar is only used for training, never while driving.",
     "Night and rain splat pictures are rough (dark and warped), so we are checking how much the model should learn from them. Plan: <a href=\"https://github.com/TarunTomar122/mini-reality-view/blob/main/council/DATA-more-training.md\">DATA-more-training.md</a>."

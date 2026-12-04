@@ -293,7 +293,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
 <!-- 6 -->
 <section id="now">
   <h2><span class="n">6</span>What we're doing now</h2>
-  <p>Two things are running now: making it live, and a much bigger training set. <i>(Last updated 4 Dec, 09:00 UTC.)</i></p>
+  <p>The offline renderer is finished: real-looking cars and steady video. All work now goes into making it live, and a much bigger training set for that. <i>(Last updated 4 Dec, 11:53 UTC.)</i></p>
   <div class="now-item"><h3>Making it live, 10 frames a second <span class="status work">in progress</span></h3>
   <div class="facts"><div class="fact"><div class="big">552 → 90 ms</div><div class="what">the 3D step, per frame, on one A6000 GPU (6× faster)</div></div><div class="fact"><div class="big">≈1 s</div><div class="what">per frame for our offline renderer today</div></div><div class="fact"><div class="big">100 ms</div><div class="what">per frame is the live target (10 fps)</div></div></div>
   <p>Today our renderer takes about one second per frame, and it needs to see a little into the future (it makes 17 frames at once). Live, it must keep up with the cameras and use only what has already happened.</p>
@@ -301,12 +301,13 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <p><b>The frame-by-frame video model is built.</b> It uses Causal Forcing++, a frame-by-frame version of Wan, with our trained branch plugged in. We checked that it never looks at future frames. But before any training it slowly loses the street and drifts into a dark, empty road (picture below), and it runs at about 3 frames a second.</p>
   <figure><img src="figs/report_live_drift.jpg" alt="" loading="lazy" data-zoom><figcaption>Late in a drive. <b>Middle:</b> our offline model, correct and sharp. <b>Right:</b> the frame-by-frame model before training, which has lost the street.</figcaption></figure>
   <p><b>The first training run blurred everything.</b> After 250 training steps the picture became a smooth smear; only our car stayed sharp. The reason: in the noisiest part of training the model was asked to hit one exact photo, so it learned to average all the possibilities into blur. A small check confirmed this (fine detail dropped by more than a third while the average error went down).</p>
-  <p><b>The fix, now in test:</b> learn from the real photo only where we can trust it, and everywhere else copy the untrained model's own sharp guesses. The test run is queued on the cluster.</p>
+  <p><b>The fix, now in test:</b> learn from the real photo only where we can trust it, and everywhere else copy the untrained model's own sharp guesses. A 300-step test is queued for a GPU (expected start about 13:10 UTC); we will know if it stays sharp by about 15:30 UTC.</p>
+  <p><b>Speed at full size (832×480).</b> The frame-by-frame model now takes about 1.3 s per 4 frames: reading the input 0.21 s, drawing 0.51 s, turning the result into pixels 0.35 s, remembering the past 0.25 s. Live needs 0.4 s. We are now trying a small fast decoder and encoder, building our add-on into the model's weights, and compiling the model, each checked side by side for sharpness.</p>
   <figure><img src="figs/report_live_blur.jpg" alt="" loading="lazy" data-zoom><figcaption>The same frame before training (left) and after 250 steps of the first training run (right).</figcaption></figure>
   </div>
   <div class="now-item"><h3>A much bigger training set <span class="status work">clips built, preparing to train</span></h3>
   <div class="facts"><div class="fact"><div class="big">8,778</div><div class="what">training clips, up from 951</div></div><div class="fact"><div class="big">1,047</div><div class="what">night clips</div></div><div class="fact"><div class="big">1,807</div><div class="what">rain clips</div></div></div>
-  <p>We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; the step that prepares them for training is running.</p>
+  <p>We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; the step that prepares them for training is about two-thirds done.</p>
   <p><b>Moving cars get graded too.</b> We move a car's splats along with that car's real motion, so they land where the photo shows it, and the model can finally learn from moving traffic.</p>
   <p><b>Lidar trust.</b> The test car's laser scanner tells us which splat pixels are in the right place, and training trusts those pixels more. Lidar is only used for training, never while driving.</p>
   <p>Night and rain splat pictures are rough (dark and warped), so we are checking how much the model should learn from them. Plan: <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/DATA-more-training.md">DATA-more-training.md</a>.</p>
@@ -317,6 +318,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
+  <li><time>4 Dec, 11:53 UTC</time>The offline renderer is done (real-looking cars, steady video), so from now on everything goes into making it live. New today: work on speeding up the frame-by-frame model at full 832×480 size (fast decoder and encoder, compiled model). Live needs 0.4 s per 4 frames; today it takes 1.3 s.</li>
   <li><time>4 Dec, 05:41 UTC</time>Overnight summary: our best renderer is the fast CausVid model at 832x480 with our car in its input: photographic, no made-up cars, no jumps, checked on four drives. The car-lesson training finished but does not fix car colours (a white trailer still comes out rusty), so it is not used. The 3D-picture step is now 6x faster (0.09 s per frame). The bigger 8,800-clip dataset is done. The live frame-by-frame model is training now. <span class="m">(<a href="figs/live3_more_0396.jpg">picture</a> · <a href="videos/live3_more_0396.mp4">video</a>)</span></li>
   <li><time>4 Dec, 03:41 UTC</time>Started training the frame-by-frame (live) model: our trained part is being taught to work frame by frame on top of the fast causal model, so it keeps the scene instead of drifting. A short 500-step test at 832, with checks at steps 250 and 500.</li>
   <li><time>4 Dec, 01:51 UTC</time>First frame-by-frame (live-style) version: it provably never peeks at future frames, but without retraining it loses the scene, drifting into a dark empty road (right column) while our offline renderer (middle) stays sharp and correct. It also runs at about 3 frames a second, not 10. Next: train our part for frame-by-frame use and speed up the encode/decode steps. <span class="m">(<a href="figs/livecf_scene-0043_late_t0091.jpg">picture</a>)</span></li>
@@ -326,7 +328,6 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <li><time>3 Dec, 20:40 UTC</time>Teaching moving cars too: in our training pairs the 3D picture is from about 2 s away, so moving cars do not line up. Now each moving car&#x27;s part of the 3D picture is moved along with its real box, so it lands on the photographed car (picture: real photo, moved car, learn-from zones in green). Adds moving-car lessons to roughly 1 in 6 clips. <span class="m">(<a href="figs/mov_vehicle_crops.jpg">picture</a>)</span></li>
   <li><time>3 Dec, 20:36 UTC</time>The 3D-picture step is now 6x faster: 0.09 s per frame instead of 0.55-0.58 s, with the same picture (checked pixel by pixel). Biggest wins: loading camera images in the background, doing all six cameras in one batch on the GPU, and skipping a huge calculation that was almost all zeros. On its own it can now keep up with about 11 frames a second; together with the fast video model, about 9.</li>
   <li><time>3 Dec, 20:20 UTC</time>More training data: we only use about a third of nuScenes today (3 clips per drive, front camera only). Using every stretch of every drive plus the back camera gives about 5,300 clips instead of 951, with five times more night and rain. Building that now, drawn natively at 832. Later: a second dataset (Argoverse 2) for thousands more.</li>
-  <li><time>3 Dec, 19:57 UTC</time>Best result so far: the fast CausVid model at 832x480, with our own red car placed into its input. The made-up car in our lane is gone on every frame, parked cars and trucks look photographic, our car sits on the road with a real shadow, and joining the clips removed the 8-frame jumps. No new training needed, and only 3 drawing steps (compare the last column: today&#x27;s model). <span class="m">(<a href="figs/live3_egoctl_scene-0234.jpg">picture</a> · <a href="videos/live3_egoctl_scene-0234.mp4">video</a>)</span></li>
   </ul>
 </section>
 
@@ -336,7 +337,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 4 Dec 2026, 10:01 UTC.</p>
+  <p>Page last built 4 Dec 2026, 11:53 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

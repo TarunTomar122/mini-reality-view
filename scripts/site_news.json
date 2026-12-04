@@ -1,5 +1,13 @@
 [
  {
+  "when": "4 Dec, 16:40",
+  "text": "Live model test: given good past frames it draws the right street, but when we swap its input to another drive it ignores the swap and keeps the old street. So it mostly copies its past and barely listens to the input. Next: teach it to copy our offline model (which follows the input), with practice runs where its past is deliberately wrong.",
+  "img": "figs/report_live_oracle_swap.jpg",
+  "tags": [
+   "image"
+  ]
+ },
+ {
   "when": "4 Dec, 15:15",
   "text": "Why the live model drifts: our reviewer confirmed the last training only practised the first moment of each clip. Started two tracks: quick no-training tests plus a training run that practises the later seconds, and a backup that streams our offline model with a ~1.6 s delay.",
   "tags": [

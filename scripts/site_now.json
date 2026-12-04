@@ -1,5 +1,5 @@
 {
- "updated": "4 Dec, 15:15 UTC",
+ "updated": "4 Dec, 16:40 UTC",
  "intro": "The offline renderer is finished: real-looking cars and steady video. All work now goes into making it live, and a much bigger training set for that.",
  "items": [
   {
@@ -30,6 +30,7 @@
    "paras2": [
     "<b>The first training run blurred everything.</b> After 250 training steps the picture became a smooth smear; only our car stayed sharp. The reason: in the noisiest part of training the model was asked to hit one exact photo, so it learned to average all the possibilities into blur. A small check confirmed this (fine detail dropped by more than a third while the average error went down).",
     "<b>The blur fix works, but the drift is still there.</b> The 300-step test finished. The picture no longer turns to blur: it is as sharp as before training. But after a few seconds the frame-by-frame model still stops following the splat input and draws its own generic street (picture below: barriers, road arrows and buildings are in the input but not in its output), while our offline model follows the input. Our reviewer checked the code and confirmed why: all 300 training steps only practised the very first moment of a clip, so the model never practised the later seconds, where its own earlier frames start to disagree with the input. <b>Next, two tracks at once:</b> (1) quick tests without training (remember less of the past, trust its own frames less), then a training run that rolls the model forward 10 seconds on its own and corrects it at several points along the way; (2) a backup: stream our offline model, which already looks right, with a short delay (about 1.6 s) and check that it keeps up at 10 frames a second.",
+    "<b>A key test: does the live model actually look at its input?</b> We gave it good past frames (from our offline model) and it drew the right street again. Then we swapped its current input to a completely different drive, and it kept drawing the old street. So it mostly copies its own past and barely listens to the input. Training it on more of its own past would not fix that, so we are now teaching it to copy our offline model, which does follow the input, including practice runs where its past is deliberately wrong so the input is the only thing that helps. <a href=\"figs/report_live_oracle_swap.jpg\">Picture of the test</a>.",
     "<b>Speed at full size (832×480).</b> The frame-by-frame model took about 1.3 s per 4 frames; live needs 0.4 s. First results: a small fast decoder turns the result into pixels in 0.018 s instead of 0.35 s with almost the same picture, and pre-recording the model's GPU work cuts drawing from 0.51 to 0.40 s with exactly the same output. Reading the input and remembering the past are next."
    ],
    "img2": "figs/report_live_cft2_0043.jpg",

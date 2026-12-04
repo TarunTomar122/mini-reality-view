@@ -204,21 +204,33 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
 <!-- 4 -->
 <section id="training">
   <h2><span class="n">4</span>How we trained it</h2>
-  <p>The model needs examples of "rough splat picture in, real photo out". But nobody has a real photo taken from 7.5 m
-  behind the car. So we used a trick that gives us real answers for free:</p>
-  <div class="box">
-    <p><b>Build the 3D splats from one moment, then look at them from where the front camera will be a moment
-    later.</b> The car keeps driving, so a moment later its front camera really is at that spot, and it took a real
-    photo there. That real photo is the correct answer.</p>
-  </div>
-  <p>The splat view from "a moment later" has the same kinds of holes and smears as our chase view, so the model learns
-  exactly the job we need: repair and fill in, and make it look like the real photo. On average the camera has moved
-  about 6 m and 1.7 seconds between the two moments.</p>
+  <p>The model has one job: take a rough, holey splat picture and draw a clean, real-looking version of it, <b>from
+  the same viewpoint</b>. To learn that, it needs examples where we know the right answer. But nobody has a real photo
+  taken from 7.5 m behind the car. So we train on a different viewpoint where a real photo <i>does</i> exist.</p>
   <figure>
-    <img src="figs/report_train_pair.jpg" alt="Two training examples: splats from an earlier moment, and the real photo taken later" data-zoom>
-    <figcaption>Two training examples. <b>Left:</b> what the model gets. <b>Right:</b> the real photo it should
-    produce. Red areas are moving cars, which the model is not graded on.</figcaption>
+    <img src="figs/train_vs_use.jpg" alt="Training: splats seen from the front camera's spot, checked against the real front-camera frame. Final use: splats seen from behind the car, giving our chase view." data-zoom>
+    <figcaption><b>Top, training:</b> the input is splats seen from where the <b>front camera</b> was 1.7 s later;
+    the model's output must match the real front-camera frame. <b>Bottom, final use:</b> the input is splats seen from
+    the <b>chase camera</b> behind our car; the output is our chase view, with nothing to check it against.</figcaption>
   </figure>
+  <div class="box">
+    <p><b>Where does the real photo come from?</b> The dataset (nuScenes) is a recording: six cameras filming the
+    whole drive, plus the car's exact position and each camera's exact placement at every moment.</p>
+    <ol>
+      <li>Build the 3D splats from the six camera frames at one moment.</li>
+      <li>About 1.7 s later the car has driven about 6 m on. We know exactly where its front camera was then.</li>
+      <li>Look at the splats from exactly that spot. That gives a rough picture with holes, just like the chase view.</li>
+      <li>The answer is simply the front camera's own frame at that moment: a later frame of the same recording.</li>
+    </ol>
+  </div>
+  <div class="box">
+    <p><b>Training:</b> input = splats seen from the <b>front camera's</b> spot. Output is checked against the
+    <b>real front-camera frame</b>.</p>
+    <p><b>Final use:</b> input = splats seen from the <b>chase camera</b> (7.5 m behind, 2.4 m up). There is no real
+    photo there, so nothing is checked. We just use the output.</p>
+  </div>
+  <p>The model never sees a chase-camera view while training. It learns "turn a rough splat picture into a real
+  picture" on front-camera views, and that same skill carries over when we point the camera behind the car.</p>
   <ul class="plain">
     <li><b>Moving cars are ignored.</b> A car that drove off between the two moments is in a different place in the
     splats and in the photo, so we cannot grade the model on it. Those areas get no score (red above).</li>
@@ -324,7 +336,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 4 Dec 2026, 09:22 UTC.</p>
+  <p>Page last built 4 Dec 2026, 10:01 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

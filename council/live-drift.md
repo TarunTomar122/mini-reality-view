@@ -135,3 +135,92 @@ Update 0 ignored the swapped control (drop 1-3, and it still preferred 0043 by 6
 - Weaknesses: the picture is softer and less colourful than CausVid (late saturation 0.15-0.16 vs 0.19-0.21). Hole-side splat texture leaks through: the trees have streaky splat grain, and the nearest edge cars are smeared or half-transparent (0043 left car around t090-t108, 0234 left car at t175). The ego car has no ground shadow. There is no global blur like the old Step 2.5 collapse, but local smear on the edge cars is visible.
 
 **Verdict at 150: passes all three gates** (paired swap, late MAE on both drives, look items: truck, markings, traffic, barrier line, road layout, no invented traffic, no pops), with the softness and edge-car smear noted above. This is the first live checkpoint that follows the current control instead of its history.
+
+## Next run (ready)
+
+Status: code, data jobs and launcher are ready; the scale run is **not submitted**. It starts after the pilot (3774019) frees its A6000 and the teacher bank reaches 128 chase + 64 photo trajectories.
+
+**Data (new folder `runs/realook/live_distill2/832x480/`; the pilot's folder is untouched).**
+- Audit `data_audit.json`: the pilot's audit rules and candidate order (`live_distill2_audit.py` reuses `live_roll.candidates / continuity_error / good_controls / trusted_cells`), run on to 240 drives instead of 20. The first 20 are the pilot's 20, in the same order (`pilot_prefix_identical: true`). 655 timelines checked: 310 failed the target-time check, the rest of the rejects were source joins or control jumps. The first attempt stopped at 180 drives, but 30% of drives fail the chase export's 190 ms camera-recency rule, so 180 would leave about 126 chase drives. The bank had only built held-out items at that point, so the 180 audit was moved to `old-audit-180/` and replaced before any training item was made.
+- Chase controls `chase/`: the pilot's exporter rules (`target_tokens`, `causal_rigs`, DrivingForward pin), via work-stealing 2080 Ti workers (claims, so workers can be added at any time). Drives that fail the 190 ms rule get a `.skip` file.
+- Teacher bank `bank/`: identical teacher to the pilot (joined CausVid with our LoRA, ego KEEP, 832×480, noise 0, VACE scale 1.3, steps 1000/757/522; same `identity` fields). Work-stealing h200_1g.18gb workers. Order: held-out drives, the 128 densest exported chase drives, 64 photo-aligned drives (photo updates stay at 20%, about 60 of 300 updates, so a larger photo set would go unused; the pilot had 16), then the reserve chase drives. `live_distill2_bank.py --check-ready` passes only when the 128 chase + 64 photo and the held-out latents are final, and the scale submission refuses to run until it does.
+- Held-out eval drives `heldout/`: fresh drives from the `decision` held-out list, minus the five old eval drives and the `final` test list. The pairs2 training index excludes every held-out list, so none of these has been in any training. Each gets a 97-tick timeline: the first run of 97 rear-camera frames on a 17-frame grid whose six-camera rigs pass the same 190 ms rule. The chase controls and the teacher latents are exported the same way as for training. The eval uses the first 10 in a fixed order.
+
+**Trainer flags (`scripts/live_distill.py`, all off by default; with no flag the pilot function runs unchanged).**
+1. `--shadow-weight W` (with `--shadow-px 16 --shadow-down 48`): an extra per-latent-cell teacher match on an ego-shadow band. The band is the sprite's shadow, a 16 px ring around the KEEP car and the ground down to 48 px below it, minus KEEP. Why: the owner saw that "our car is floating". The band sits mostly in holes, where the pooled layout loss (covered cells only) never asks for the shadow CausVid draws. Applied on chase updates only (photo controls have no sprite). Picture: `shadow_band.png` in the run folder.
+2. `--fine-pool {1,2} --fine-weight W [--fine-edge-gain G]`: a finer layout term next to the 4×4 one, on the same covered non-photo cells, optionally weighted up on teacher-latent edges. Why: suspect (b). In the 4×4 pooled signed error, a narrow marking or a car edge displaced by one cell cancels. This may cause the edge-car smear and tree grain.
+3. `--onpolicy`: the t=833.33 step is graded on the exact latent deployment feeds it: the student's own first estimate, re-noised with the deployment noise (`sample_plane_trace`, bit-equal to `live_drift.sample_plane`). The target is still the aligned teacher latent (photo cells: the velocity that lands on the photo). Why: suspect (a). The pilot re-noises the target at that step, so it never practises fixing its own first estimate. This costs nothing extra: the trace reuses the rollout's own forward passes.
+4. `--max-chase 128 --min-chase 128 --min-photo 64`: train on the first 128 chase drives in audit order. `--root / --data-root / --audit` separate the run folder from the shared data.
+
+CPU self-test (`live_distill.py self-test`, tiny 1×1×1-conv student, run on the mlp login node: PASS). It checks:
+- flags off gives exactly the pilot function;
+- the on-policy path, fed the off-policy noisy latent, reproduces the pilot gradients, and the traced first estimate and re-noise equal deployment;
+- a 2×2 checkerboard and a one-cell-wide displaced marking cancel in the 4×4 pool but not at pool 1;
+- edge gain weights teacher edges;
+- the band is empty inside KEEP, covers the shadow and the ground below the car, and grades only band cells;
+- all three terms fall with training on one plane;
+- `--max-chase` picks by density, not by file name.
+
+**Eval.** The standard eval is unchanged (0234/0043 late MAE, causality, paired swap). `scripts/live_distill2_eval.py` adds the held-out eval on the 10 fresh drives (seed 0):
+- late covered MAE against each drive's own control, next to the joined-CausVid teacher;
+- control swaps in both directions for each pair (d0↔d1, d2↔d3, …), at planes 14 and 23 with free and oracle history. Each swap is scored against the swapped-in drive's pixels and judged by `live_distill_verdict.paired_swap` against the same case at update 0.
+`--verdict` gives the mean late MAE vs update 0 and CausVid, the number of drives better than update 0, the swap pass fraction, the mean extra drop and the preference margin.
+
+**Hyperparameters.** These stay as in the pilot: warm start from the cft2 update-0 LoRA, lr 3e-5 with 50 warmup updates, 300 updates, bands (1-4, 9-12, 14-18, 21-24), 25% mismatched-prefix updates, 20% photo updates, 4×4 pool, photo weight 0.20 and the CF++ schedules. Pilot loss scale for weighting: layout median 0.043 (p90 0.106) and photo flow median 0.147 per scored plane. The new terms are logged per plane (`fine`, `shadow`, `onpolicy`) in `updates.json`, so the first 10 updates show whether a weight dominates.
+
+**Launcher.** `slurm/realook_live_distill2.sh` (cluster copy `scripts_distill2/`), A6000, 2 h slices, requeues itself on the stop signal. Order: train to 150, eval 0 and 150, train to 300, eval 300, then held-out eval 0/150/300 and its verdict. Arms share the data and train in `arm-<name>/`.
+
+Submit commands, run on mlp after the pilot's A6000 is free (each refuses until the data check passes):
+
+```bash
+# main arm: scale + the three fixes
+ssh mlp 'cd ~/mini-reality-view && MRV_ARM=main bash scripts_distill2/realook_live_distill2.sh submit scale --max-chase 128 --min-chase 128 --min-photo 64 --shadow-weight 0.1 --fine-pool 2 --fine-weight 0.5 --fine-edge-gain 1.0 --onpolicy' < /dev/null
+# control arm (optional, needs a second A6000): the pilot recipe on the same 128 drives
+ssh mlp 'cd ~/mini-reality-view && MRV_ARM=control bash scripts_distill2/realook_live_distill2.sh submit scale --max-chase 128 --min-chase 128 --min-photo 64' < /dev/null
+```
+
+Expected time per arm: about 300 × 35 s ≈ 2.9 h of training, plus about 1 h of standard evals and about 2 h of held-out evals, in 2 h slices.
+
+## Distillation pilot verdict: update 300
+
+The second 2-hour slice trained updates 151-300, ending about 21:50 UTC. The slice ended at 21:59 during the update-300 eval, and the job requeued itself again. On restart it ran only the 300 eval, and job 3774019 then finished COMPLETED. No setting was changed at any point. Files are in `pulled/realook/live_distill/eval/00300/` and the scorer output is in `pulled/realook/live_distill/eval/verdict.json`.
+
+**Late covered MAE** (two seeds, gate 40.7 / 39.6):
+
+| Drive | Update 0 | CausVid | Update 150 | Update 300 seed 0 / seed 1 | Update 300 mean | Gate |
+|---|---:|---:|---:|---:|---:|---|
+| 0234 | 45.26 | 36.07 | 29.39 | 32.34 / 32.77 | **32.55** | pass |
+| 0043 | 46.48 | 32.78 | 27.87 | 30.41 / 30.77 | **30.59** | pass |
+
+**Paired control swap** (a5832f9 scorer):
+
+| Plane, history | Before | After | Drop | Update-0 drop | Extra drop | Prefers 0234 by | Pass |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 14, oracle | 58.40 | 33.91 | 24.49 | 3.18 | 21.31 | 13.67 | yes |
+| 14, free | 59.80 | 34.31 | 25.49 | 0.90 | 24.59 | 14.37 | yes |
+| 23, oracle | 58.29 | 29.69 | 28.60 | 1.42 | 27.18 | 16.45 | yes |
+| 23, free | 56.60 | 30.05 | 26.55 | 0.81 | 25.74 | 16.16 | yes |
+
+The future-control causality test passes. The swap stills look the same as at 150: the 0234 truck appears at plane 14 and the 0234 zebra crossing and pedestrians at plane 23, with faint ghosts of the old 0043 barriers at the left edge.
+
+**Look test** (`00300/scene-0234-seed{0,1}.png`, `scene-0043-seed{0,1}.png`, `scene-0234.mp4`, `scene-0043.mp4`):
+- 0234 keeps the truck, the intersection and zebra markings, the yellow centre lines and the traffic through t184. 0043 keeps the barrier line, lane arrows, road text, overpass and traffic through t108. No invented traffic.
+- No pops. The largest late frame jump (18.5 on 0234 at frame 79) is a smooth camera turn that matches the control's own maximum (18.4). The 0043 maximum (18.1) is below update 0's (21.0).
+- Picture quality is about the same as 150: softer and less colourful than CausVid (saturation 0.165 vs about 0.20), splat grain in trees and at the vanishing point, and smeared nearest edge cars (0043 left car at t090-t108).
+- On 0234 t121 (seed 0), update 300 draws a white zebra-like slab under and beside our car with a dark smear to its right. CausVid shows plain road there. Update 150 has a smaller version of the same white blocks.
+
+**Ego shadow, checked explicitly** (crops of the area under our car, CausVid | 150 | 300: 0043 t055 and t090, 0234 t121 and t184): CausVid draws a soft contact shadow, tyres and the lower bumper. **Neither 150 nor 300 draws a shadow.** The road paint runs straight under the bumper, and only the high-alpha body of the sprite shows. At 150 the exhaust tips float as detached dark blobs. At 300 there is a faint dark smudge on some frames, offset from the car rather than under it. The car looks like it is floating, which is what the owner reported. Update 300 is not better than 150.
+
+**Why the shadow is missing.** `live_egoctl.ego_control` pastes the sprite with its shadow, but marks only the KEEP pixels (alpha at or above SPRITE_KEEP) as covered. The pasted shadow, the tyres and the lower bumper all sit in the black, uncovered band under the chase camera. `pooled_layout_loss` weights each latent cell by its covered fraction, so that band carries zero weight. The student is never told what the teacher draws under the car. The 4×4 pooling would also average a thin contact shadow away even if the band had weight.
+
+**Verdict at 300: passes all three gates** (paired swap, late MAE on both drives, look items), with the same caveats as 150 plus the missing shadow. Update 150 is slightly better than 300 on late MAE (by 2.7 to 3.2 levels) and looks the same. Doubling the updates on 16 drives did not help, so the next run should add more drives, not more updates on these 16.
+
+## Recommended next run (not launched)
+
+Astra's scale-up: 128 distinct chase drives × 300 updates, same recipe. Eval on at least 8 fresh drives with swaps in both directions, and keep the update-150 milestone eval, since 150 beat 300 here. Add one change for the floating car:
+
+1. **Ego contact band.** Build a band mask per chase render: sprite alpha > 0, dilated by about 2 latent cells, plus the pasted-shadow footprint and about 3 latent cells below the sprite, minus the KEEP pixels. Add an unpooled per-cell latent L2 to the teacher on that band (no 4×4 pooling), weighted about equally to the layout term. The teacher already draws the shadow, tyres and bumper there.
+2. **Optional companion change:** count the pasted shadow and tyre pixels as covered in the control, so the shadow becomes part of the input rather than something the model has to invent.
+3. **Shadow gate for the next eval:** mean luminance in a band 0-24 px below the sprite should be at least 15 levels darker than the road 40-80 px below it on every eval drive, matching CausVid's contrast. Plus a crop sheet of that region in the look test.
+
+Still-open suspects from Astra's review: the 2nd-step re-noising mismatch (training re-noises the clean target, deployment re-noises the student's own first estimate), and the 4×4 pooled layout loss. The pooled loss plausibly explains the soft look, the smeared edge cars and the spurious white markings in uncovered road. A finer visible-edge term on covered cells is the matching fix if those persist at scale.

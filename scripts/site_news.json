@@ -1,5 +1,12 @@
 [
  {
+  "when": "4 Dec, 18:02",
+  "text": "Training started: the frame-by-frame model is learning to copy our offline model (which follows the input), on 32 practice drives of about 10 seconds each. First test videos at steps 150 and 300.",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "4 Dec, 16:56",
   "text": "No-training fix for the frame-by-frame model: every 0.8 s we push the trusted parts of the splat input back into its memory. Late in the drive the street comes back (yellow lines, traffic, buildings; columns left to right: input, offline model, live model before, live model with the fix), and the error drops almost to the offline model's level. But it visibly snaps every 0.8 s and parked cars look rough, so it is not good enough to ship. The training fix (copy the offline model) is being prepared.",
   "img": "figs/report_live_anchor_0234.jpg",

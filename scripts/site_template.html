@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mini Reality View</title>
+<meta name="description" content="A home-made Tesla Reality View: six car cameras in, a real-looking chase view of our car out. How it works, how we trained it, and what we are doing now.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;1,400&family=Cormorant+Garamond:ital,wght@0,400;0,600;1,400&display=swap">
+<style>
+:root{
+  --bg:#fdfbf7; --ink:#1a1a1a; --soft:#3a342d; --muted:#615a52;
+  --accent:#8b5e34; --border:#e3ddd3; --panel:#f5f1e9;
+  --link:#2f5f7a; --link-hover:#1d4258; --good:#e3f1de; --good-b:#8cc283; --warn:#fbeee0; --warn-b:#dba38b;
+  --serif:'Crimson Pro',Georgia,serif; --display:'Cormorant Garamond',Georgia,serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+body{background:var(--bg);color:var(--ink);font-family:var(--serif);font-size:21px;line-height:1.65;
+  -webkit-font-smoothing:antialiased}
+a{color:var(--link);text-decoration:underline;text-decoration-color:rgba(47,95,122,.35);text-underline-offset:3px}
+a:hover{color:var(--link-hover);text-decoration-color:var(--link-hover)}
+.page{max-width:860px;margin:0 auto;padding:0 20px 4rem}
+header.top{text-align:center;padding:3.5rem 0 1.5rem}
+header.top h1{font-family:var(--display);font-weight:600;font-size:3.4rem;line-height:1.1;letter-spacing:.01em}
+header.top .sub{font-size:1.3rem;color:var(--soft);margin:.9rem auto 0;max-width:680px}
+.wide{width:min(1180px,calc(100vw - 32px));position:relative;left:50%;transform:translateX(-50%)}
+figure{margin:1.6rem 0 2rem}
+figure img,figure video{display:block;width:100%;height:auto;border:1px solid var(--border);border-radius:6px;background:#111}
+figure img{background:var(--panel);cursor:zoom-in}
+figcaption{font-size:1.05rem;color:var(--muted);margin-top:.6rem;line-height:1.5}
+figcaption b{color:var(--soft)}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start}
+nav.toc{background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:1rem 1.4rem;margin:1.5rem 0 1rem;font-size:1.1rem}
+nav.toc ol{margin-left:1.4rem;columns:2;column-gap:2rem}
+nav.toc li{break-inside:avoid}
+section{margin-top:3.6rem}
+h2{font-family:var(--display);font-weight:600;font-size:2.4rem;line-height:1.15;margin-bottom:1rem;color:var(--ink)}
+h2 .n{color:var(--accent);margin-right:.4rem}
+h3{font-family:var(--display);font-weight:600;font-size:1.75rem;line-height:1.2;margin:2.6rem 0 .6rem;color:var(--accent)}
+p{margin:0 0 1rem}
+ul.plain{margin:0 0 1.2rem 1.3rem} ul.plain li{margin:.35rem 0}
+.box{border:1px solid var(--border);border-left:5px solid var(--accent);background:var(--panel);border-radius:6px;padding:1rem 1.3rem;margin:1.4rem 0}
+.box p:last-child{margin-bottom:0}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:1.4rem 0}
+.fact{background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:.8rem 1rem}
+.fact .big{font-family:var(--display);font-weight:600;font-size:2.1rem;line-height:1.1;color:var(--accent)}
+.fact .what{font-size:1.02rem;color:var(--soft);line-height:1.35;margin-top:.2rem}
+.drives{display:grid;grid-template-columns:1fr 1fr;gap:18px 18px}
+.drives figure{margin:0} .drives .full{grid-column:1/-1}
+.now-item{border:1px solid var(--border);border-radius:6px;padding:1.2rem 1.4rem;margin:1.2rem 0;background:#fff}
+.now-item h3{margin-top:0}
+.status{display:inline-block;font-size:.95rem;font-weight:600;padding:.05rem .6rem;border-radius:999px;margin-left:.3rem;vertical-align:middle;font-family:var(--serif)}
+.status.done{background:var(--good);border:1px solid var(--good-b);color:#2d5a24}
+.status.work{background:var(--warn);border:1px solid var(--warn-b);color:#7a3d1e}
+.updates{list-style:none;margin:0}
+.updates li{padding:.9rem 0;border-top:1px solid var(--border)}
+.updates time{display:block;font-size:1rem;color:var(--muted);font-weight:600}
+.updates .m{font-size:1rem}
+footer{margin-top:4rem;padding-top:1.6rem;border-top:1px solid var(--border);font-size:1.05rem;color:var(--muted)}
+footer p{margin-bottom:.6rem}
+dialog{border:0;padding:0;background:transparent;max-width:98vw}
+dialog::backdrop{background:rgba(20,20,20,.88)}
+dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
+@media (max-width:760px){
+  body{font-size:19px}
+  header.top{padding-top:2.2rem}
+  header.top h1{font-size:2.5rem}
+  header.top .sub{font-size:1.15rem}
+  h2{font-size:2rem} h3{font-size:1.5rem}
+  nav.toc ol{columns:1}
+  .drives,.pair{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="top">
+  <h1>Mini Reality View</h1>
+  <p class="sub">A home-made version of Tesla's "Reality View": six ordinary car cameras go in, and a real-looking
+  video of our car, seen from a camera floating behind it, comes out.</p>
+</header>
+
+<figure class="wide">
+  <video controls muted playsinline loop preload="metadata" poster="figs/posters/splat_vs_model_0234.jpg">
+    <source src="videos/x/splat_vs_model_0234.mp4" type="video/mp4"></video>
+  <figcaption><b>Left:</b> what the 3D step alone can build from the car's cameras, full of holes and smears.
+  <b>Right:</b> the same moment after our video model. A real drive through a Boston junction (17 seconds).</figcaption>
+</figure>
+
+<nav class="toc" aria-label="Contents">
+  <ol>
+    <li><a href="#goal">The goal</a></li>
+    <li><a href="#glance">The pipeline at a glance</a></li>
+    <li><a href="#steps">Step by step</a></li>
+    <li><a href="#training">How we trained it</a></li>
+    <li><a href="#results">Results on four drives</a></li>
+    <li><a href="#now">What we're doing now</a></li>
+  </ol>
+</nav>
+
+<!-- 1 -->
+<section id="goal">
+  <h2><span class="n">1</span>The goal</h2>
+  <p>Tesla cars can show the driver a "chase cam" view of the car driving through the real street around it. We want
+  to build the same thing ourselves, from the car's <b>six cameras only</b>: no laser scanner (lidar) and no
+  pre-made map while it runs.</p>
+  <p>The view sits <b>7.5 m behind and 2.4 m above</b> our car. Nothing ever filmed the street from there, so we
+  have to work out what that camera would see. The final aim is to do it <b>live, 10 times a second</b>.</p>
+  <p>We test on real drives from <a href="https://www.nuscenes.org/">nuScenes</a>, a public set of drives recorded
+  in Boston and Singapore with six cameras around the car.</p>
+</section>
+
+<!-- 2 -->
+<section id="glance">
+  <h2><span class="n">2</span>The pipeline at a glance</h2>
+  <p>There are three steps: build a rough 3D copy of the street from the cameras, add our own car, then let a video
+  model turn that rough picture into a real-looking video.</p>
+  <figure class="wide">
+    <img src="figs/pipeline.jpg" alt="Six car cameras, then 3D splats seen from behind, then our car added, then our model output" data-zoom>
+    <figcaption>One real moment, step by step. Click any picture to see it bigger.</figcaption>
+  </figure>
+</section>
+
+<!-- 3 -->
+<section id="steps">
+  <h2><span class="n">3</span>Step by step</h2>
+
+  <h3>Step 1: a 3D copy of the street from six cameras</h3>
+  <p>A ready-made network called <b>DrivingForward</b> looks at the six camera pictures once and builds the street
+  out of thousands of small coloured 3D blobs, called <b>"splats"</b>. It does this in one quick pass, with no
+  slow fitting per street.</p>
+  <p>We then look at those splats from our chase camera behind the car. The result is recognisable but rough: holes
+  where no camera could see, smeared edges, and a big black gap under and behind us.</p>
+  <p>We clean it up before going on: we remove "flying" stray splats, remove anything sitting in the space right
+  behind us (for example a car following us, which would otherwise be drawn on top of our view), and leave every
+  part that nobody saw black, so the next step knows exactly what it must fill in.</p>
+  <figure class="pair wide">
+    <img src="figs/how_rl_cams.jpg" alt="The six real camera pictures" data-zoom>
+    <img src="figs/how_rl_splat.jpg" alt="The cleaned splats seen from the chase camera, with black holes" data-zoom>
+  </figure>
+  <figure style="margin-top:-1.2rem"><figcaption><b>First:</b> the six cameras. <b>Second:</b> the splats seen from
+  behind the car, after cleaning. Black means "no camera saw this".</figcaption></figure>
+
+  <h3>Step 2: put our own car into the picture</h3>
+  <p>Next we draw our own car (the red car) into the picture and mark it <b>"keep"</b>, meaning the video model must
+  leave it exactly as it is.</p>
+  <p>This small step fixed a big problem. Without it, the place where our car should be was just a black hole in
+  front of the camera, and the model liked to fill it with a made-up car, often facing us. With our car in the
+  input, that invented car is gone on every frame we checked. On one drive, an automatic car detector counted 8 and 7
+  made-up cars (two random starts) before the change, and 0 after.</p>
+  <figure class="wide">
+    <img src="figs/live3_egoctl_0043_t0034.jpg" alt="Top row: without our car, the model invents a car facing us. Bottom row: with our car in the input, no invented car." data-zoom>
+    <figcaption><b>Top row:</b> no car in the input; the model invents a car in the empty slot (red box), with two
+    different random starts. <b>Bottom row:</b> our car is in the input; the road is drawn correctly around it.</figcaption>
+  </figure>
+
+  <h3>Step 3: the video model turns it into a real-looking video</h3>
+  <p>The heart of the system is a video model: <b>Wan2.1-VACE</b> (1.3 billion parameters), an open model that makes
+  short videos. Its "VACE" branch lets us give it a guide video. We give it the splat picture as the guide and tell
+  it two things for every pixel: <b>keep</b> (a camera saw this, copy it) or <b>fill</b> (black hole, invent
+  something believable that fits).</p>
+  <p>Out of the box the model knows nothing about splats, so we trained its VACE branch on real photos (see
+  <a href="#training">How we trained it</a>). That version followed the street well, but the result was soft and
+  blurry, and it took 24 steps per clip.</p>
+  <p>Then we swapped the main model for <b>CausVid</b>, a sped-up copy of Wan that makes a video in just
+  <b>3 steps</b>, and plugged our trained branch into it unchanged. The pictures became much crisper: blobs turned
+  into real-looking cars, kerbs and crossings, and it is 8 times fewer steps.</p>
+  <figure class="wide">
+    <img src="figs/report_model_0468.jpg" alt="Input splats, the blurry 24-step result, and the crisp CausVid 3-step result" data-zoom>
+    <figcaption>A rainy junction. Same input and same trained branch: the old 24-step model (middle) is
+    blurry; CausVid in 3 steps (right) draws crisp cars and road.</figcaption>
+  </figure>
+  <figure class="wide">
+    <img src="figs/live3_more_0396.jpg" alt="Real front camera, input with our car, and two outputs of our model" data-zoom>
+    <figcaption>A brick street. <b>Top left:</b> the real front camera, for comparison. <b>Top right:</b> what our
+    model gets (splats plus our car; black is unseen). <b>Bottom:</b> our output from two different random starts.</figcaption>
+  </figure>
+
+  <h3>Step 4: no jumps between clips</h3>
+  <p>The model makes video in short clips of 17 frames. If you make each clip on its own and glue them together,
+  the picture "jumps" every time a new clip starts, because each clip makes slightly different choices.</p>
+  <p>So the clips overlap, and neighbouring clips are made <b>together</b>, sharing the overlapping frames. That
+  removed the jumps: the biggest frame-to-frame change at a clip boundary fell from about 1.9 times the normal change
+  to about the normal change (0.9 to 1.0 times).</p>
+  <figure class="wide">
+    <img src="figs/realook_blend_stills.png" alt="Before: separate clips. Now: joined clips." data-zoom>
+    <figcaption>Stills from the first test of joined clips (before the switch to CausVid). In motion, the left
+    side jumps every 8 frames and the right side does not.</figcaption>
+  </figure>
+
+  <h3>Step 5: a bigger picture, 832×480</h3>
+  <p>We first worked at 512×288 pixels. Running the same trained model at <b>832×480</b> gave a clear, visible gain:
+  parked cars come out as clean dark cars instead of purple or blue smears, and crossings are sharper. Our best
+  setup now runs at 832×480. One new flaw: a faint fine grid on the road, because the model was trained at 512.</p>
+  <figure class="wide">
+    <img src="figs/n832_scene-0234_stills.jpg" alt="Three moments at 512x288 (left) and at 832x480 (middle and right)" data-zoom>
+    <figcaption><b>Left column:</b> 512×288, enlarged to match. <b>Middle and right:</b> 832×480. Same trained model.
+    (This test used the older 24-step model; the gain carried over to CausVid.)</figcaption>
+  </figure>
+</section>
+
+<!-- 4 -->
+<section id="training">
+  <h2><span class="n">4</span>How we trained it</h2>
+  <p>The model needs examples of "rough splat picture in, real photo out". But nobody has a real photo taken from 7.5 m
+  behind the car. So we used a trick that gives us real answers for free:</p>
+  <div class="box">
+    <p><b>Build the 3D splats from one moment, then look at them from where the front camera will be a moment
+    later.</b> The car keeps driving, so a moment later its front camera really is at that spot, and it took a real
+    photo there. That real photo is the correct answer.</p>
+  </div>
+  <p>The splat view from "a moment later" has the same kinds of holes and smears as our chase view, so the model learns
+  exactly the job we need: repair and fill in, and make it look like the real photo. On average the camera has moved
+  about 6 m and 1.7 seconds between the two moments.</p>
+  <figure>
+    <img src="figs/report_train_pair.jpg" alt="Two training examples: splats from an earlier moment, and the real photo taken later" data-zoom>
+    <figcaption>Two training examples. <b>Left:</b> what the model gets. <b>Right:</b> the real photo it should
+    produce. Red areas are moving cars, which the model is not graded on.</figcaption>
+  </figure>
+  <ul class="plain">
+    <li><b>Moving cars are ignored.</b> A car that drove off between the two moments is in a different place in the
+    splats and in the photo, so we cannot grade the model on it. Those areas get no score (red above).</li>
+    <li><b>951 short clips</b> (17 frames each, about 1.4 seconds) from real nuScenes drives. The drives we show on
+    this page are kept out of training.</li>
+    <li><b>Only a small add-on is trained.</b> The big model stays frozen. We train a small add-on (a "LoRA") on its
+    VACE guide branch for <b>3,000 steps</b>. That same trained branch is what we plug into CausVid.</li>
+  </ul>
+  <p><b>What did not help.</b> A text prompt ("a sharp, photo-real city street") sharpened the picture only a tiny bit,
+  invented road markings inside the holes, and made rendering 2 to 3 times slower, so we dropped it. A special
+  training round to teach parked cars ("the car lesson") made the model draw solid cars, but often in the wrong
+  colour (a white trailer came out rusty orange), so we do not use it. More in
+  <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a>.</p>
+</section>
+
+<!-- 5 -->
+<section id="results">
+  <h2><span class="n">5</span>Results on four drives</h2>
+  <p>These drives were never used in training. Each video shows the real front camera or the input next to our
+  output, so you can compare. Everything is 832×480, CausVid in 3 steps, our car in the input, joined clips.</p>
+  <div class="drives wide">
+    <figure class="full">
+      <video controls muted playsinline loop preload="none" poster="figs/posters/live3_egoctl_scene-0234.jpg">
+        <source src="videos/live3_egoctl_scene-0234.mp4" type="video/mp4"></video>
+      <figcaption><b>Boston junction, a truck crossing.</b> Top row: without our car in the input. Bottom row: with
+      it. The right column is the old 24-step model.</figcaption>
+    </figure>
+    <figure>
+      <video controls muted playsinline loop preload="none" poster="figs/posters/live3_more_0396.jpg">
+        <source src="videos/live3_more_0396.mp4" type="video/mp4"></video>
+      <figcaption><b>Brick street with parked cars.</b> Top: real camera and our input. Bottom: our output, two
+      random starts.</figcaption>
+    </figure>
+    <figure>
+      <video controls muted playsinline loop preload="none" poster="figs/posters/live3_more_0285.jpg">
+        <source src="videos/live3_more_0285.mp4" type="video/mp4"></video>
+      <figcaption><b>Construction zone with a road worker and a crossing car.</b> Same layout as the brick street.</figcaption>
+    </figure>
+    <figure class="full">
+      <video controls muted playsinline loop preload="none" poster="figs/posters/live3_egoctl_scene-0043.jpg">
+        <source src="videos/live3_egoctl_scene-0043.mp4" type="video/mp4"></video>
+      <figcaption><b>City road with barriers.</b> Top row: without our car in the input. Bottom row: with it.</figcaption>
+    </figure>
+  </div>
+  <h3>What works</h3>
+  <ul class="plain">
+    <li>It looks like a real photo: real-looking parked cars, trucks, crossings and buildings, in the right places.</li>
+    <li>No made-up car in front of us, on every frame of every drive we checked.</li>
+    <li>No jumps between clips. Our car sits naturally on the road, with a believable shadow.</li>
+  </ul>
+  <h3>Honest weaknesses</h3>
+  <ul class="plain">
+    <li>Parked cars standing close together sometimes <b>merge</b> into one or change identity.</li>
+    <li>People can get <b>lost</b>: in the construction zone two workers disappear early on.</li>
+    <li>Painted <b>lettering turns to scribbles</b> (a "SKANSKA" sign comes out garbled).</li>
+    <li>It is not live yet: offline it takes about 1 second per frame.</li>
+  </ul>
+</section>
+
+<!-- 6 -->
+<section id="now">
+  <h2><span class="n">6</span>What we're doing now</h2>
+<!--NOW-->
+</section>
+
+<!--UPDATES-->
+
+<footer>
+  <p><b>Licences.</b> nuScenes and CausVid are for non-commercial research only.</p>
+  <p><a href="https://github.com/TarunTomar122/mini-reality-view#readme">README</a> ·
+  <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
+  <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
+  <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
+  <p>Page last built <!--BUILT--> UTC.</p>
+</footer>
+</div>
+<dialog id="zoom"><img alt=""></dialog>
+<script>
+document.addEventListener("click", e => { const i = e.target.closest("img[data-zoom]"); if (!i) return;
+  const z = document.getElementById("zoom"); z.querySelector("img").src = i.src; z.showModal(); });
+document.getElementById("zoom").addEventListener("click", e => e.currentTarget.close());
+</script>
+</body>
+</html>

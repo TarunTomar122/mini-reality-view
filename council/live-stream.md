@@ -95,10 +95,34 @@ What I saw in the frames (stills, seam strips and 16-frame contact sheets around
   - `pulled/realook/live_stream/1g/{timing.json,summary.md}`
 - Code: `scripts/live_stream.py`, `slurm/realook_stream.sh` (cluster copy in `scripts_stream/`). Jobs: 3773800 (A6000), 3773801 (1g).
 
-## What is left / options
-1. **This route cannot reach 10 Hz at 832 on our GPUs.** Options, none tried:
-   - Fewer steps (2 instead of 3): about 1.0 s of denoise. Still over budget, and it changes the look.
-   - Split the work over 2 GPUs (encode/decode on one, denoise on the other): limited by the 1.5 s denoise, so about 5 new fps.
-   - A full H100/H200-class GPU: maybe 3-5x an A6000. Plausibly enough, but not measured, and full H200s are not ours to use now.
-2. **As a "near-live" demo it works today:** about 3 new frames per second, about 3.3 s behind the camera, at the offline look.
+## What it would take to reach 0.8 s per advance
+All numbers below are **estimates** built from the measured A6000 stage times: encode 0.57 s compiled, one model pass 0.50 s compiled + merged, decode 0.49 s Wan or 0.04 s tiny. Today's best is 2.6 s per advance (2.47 s with the tiny decoder).
+
+| idea | est. time per advance (A6000) | reaches 0.8 s? | keeps today's look? |
+|---|---|---|---|
+| 2 steps instead of 3 | 0.57 + 1.0 + 0.04 = **~1.6 s** | no | no: CausVid is tuned for 3 steps, needs a look check |
+| 1 step | 0.57 + 0.5 + 0.04 = **~1.1 s** | no | no: likely blurry |
+| shorter window: 13 frames, 1 frozen latent instead of 2, still 8 new frames | ~0.45 + ~1.1 + 0.04 = **~1.6 s** | no | probably not: trained on 17-frame windows, and weaker continuity |
+| cache the overlap: reuse the frozen frames' attention keys/values, compute only the 3 other slots | 0.57 + ~0.9 + 0.04 = **~1.5 s** | no | no: not exact in a two-way (bidirectional) model; turns it half-causal, which is what drifts in the causal track |
+| encode only the 8 new frames (one streaming encoder over the drive) | saves ~0.3 s: **~2.2 s** | no | no: changes the control the model was trained on |
+| 2 GPUs: encode + decode on one, denoise on the other | limited by the 1.5 s denoise: **~1.5 s** | no | yes |
+| 1 step + 13-frame window together | ~0.45 + ~0.36 + 0.04 = **~0.85 s** | borderline | no: big look change |
+| full H100/H200-class GPU (est. 2.5-3x an A6000) | **~0.8-1.0 s** | borderline | yes, but full H200s are HALO's until ~10 Dec |
+| **step pipeline over GPUs (exact; replay variant)** | **~0.5-0.6 s per advance** | **yes** | **yes, frame-exact** |
+
+**Step pipeline (the one route that keeps the look exactly):**
+- In the replay variant, window k's step s needs only window k-1's step-s input. The other values from the previous window (its final result and its noise draws) only touch the frozen slots, which are overwritten at the next step or thrown away. Checked in `scripts/live_stream.py` `denoise_window`.
+- So the 3 steps can run on 3 GPUs as a conveyor belt. GPU 1 does step 1 of window k+2 while GPU 2 does step 2 of window k+1 and GPU 3 does step 3 of window k.
+- Each GPU does one 0.5 s pass per advance. A 4th GPU encodes (0.57 s) and decodes with the tiny decoder (0.04 s). With the Wan decoder, add a 5th GPU for the decode (0.49 s).
+- Throughput: **about 0.6 s per advance (4 A6000s)**, under the 0.8 s budget with about 25% headroom.
+- Delay: one window still takes encode + 3 passes + decode, about 2.1-2.6 s plus transfers (about 1 MB of latents per hop). So the delay from camera to screen is **about 2.8-3.3 s for the oldest of the 8 frames** (0.7 s waiting for the newest + the pipeline).
+- On 1g slices:
+  - a compiled + merged pass is about 0.63 s, under budget;
+  - the 1.3 s encode needs 2 slices taking turns;
+  - so about 6 slices in total.
+- Effort: about 1 day (one process per GPU, latents passed over CUDA IPC/NCCL, on a 4-GPU A6000 node). This is an estimate; nothing here was run.
+
+## What is left
+1. **As a "near-live" demo it works today on one A6000:** about 3 new frames per second, about 3.3 s behind the camera, at the offline look.
+2. **For real 10 Hz at 832 with this look:** build the step pipeline above (4-5 A6000s or about 6 1g slices).
 3. **Untested idea for the seam shimmer:** let the frozen frames enter at lower noise in the last step (the CausVid steps sit at 90-100% noise, so the frozen frames give only a weak hint).

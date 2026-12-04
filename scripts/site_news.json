@@ -1,5 +1,14 @@
 [
  {
+  "when": "4 Dec, 15:09",
+  "text": "Live model, blur-fix test (300 steps): the blur is fixed (as sharp as before training), but the drift is not. After a few seconds the frame-by-frame model still ignores the splat input and draws a generic street. Likely cause: training only covered the first moment of each clip. Next: our reviewer picks the fix.",
+  "img": "figs/report_live_cft2_0043.jpg",
+  "video": "videos/live_cft2_300_0043.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "4 Dec, 13:25",
   "text": "Speed, first numbers at 832×480: a small fast decoder turns the model's result into pixels 19× faster (0.35 s → 0.018 s per 4 frames, almost the same picture), and the drawing step is 0.51 → 0.40 s with identical output. The blur-fix test for the live model started at 13:12. The bigger training set is being packed for training.",
   "tags": [

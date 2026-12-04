@@ -66,7 +66,11 @@ case "${1:-}" in
                 tasks="${1:?worker count}"; shift
                 opts=(--gres=gpu:h200_1g.18gb:1 --time=02:00:00 --requeue --array=0-$((tasks - 1)))
                 ;;
-            scale) opts=(--gres=gpu:nvidia_rtx_a6000:1 --time=02:00:00 --requeue) ;;
+            scale)
+                # Refuse until the 128 chase + 128 photo teacher latents and the held-out bank are final.
+                "$py" "$code/live_distill2_bank.py" --check-ready || exit 1
+                opts=(--gres=gpu:nvidia_rtx_a6000:1 --time=02:00:00 --requeue)
+                ;;
             heldout) opts=(--gres=gpu:nvidia_rtx_a6000:1 --time=02:00:00 --requeue) ;;
             *) exit 2 ;;
         esac

@@ -127,12 +127,33 @@ def run(previews):
     raise SystemExit(75)
 
 
+def ready():
+    """Exit 0 only when the scale run's data is final: chase and held-out exports complete, the first 128 chase
+    drives and 128 photo drives in bank order all have teacher latents, and the held-out teacher latents exist."""
+    rows, photo = C2.audit_rows()
+    items = work_items(rows, photo)
+    chase = [i for i in items if i[0] == "chase"][:C2.SCALE_CHASE]
+    photos = [i for i in items if i[0] == "photo"]
+    held = [i for i in items if i[0] == "heldout"]
+    status = dict(chase_export=(C2.RUN / "chase_done.json").is_file(), heldout_export=(C2.HELD / "chase_done.json").is_file(),
+                  chase=sum(i[2].is_file() for i in chase), chase_needed=C2.SCALE_CHASE,
+                  photo=sum(i[2].is_file() for i in photos), photo_needed=min(C2.PHOTO_CAP, len(photo)),
+                  heldout=sum(i[2].is_file() for i in held), heldout_needed=len(held))
+    ok = (status["chase_export"] and status["heldout_export"] and status["chase"] == C2.SCALE_CHASE == len(chase)
+          and status["photo"] == status["photo_needed"] and status["heldout"] == len(held) >= C2.HELD_MIN)
+    print("READY" if ok else "NOT_READY", json.dumps(status), flush=True)
+    raise SystemExit(0 if ok else 1)
+
+
 def main():
     import signal
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--previews", type=int, default=2)
+    p.add_argument("--check-ready", action="store_true")
     a = p.parse_args()
+    if a.check_ready:
+        ready()
     signal.signal(signal.SIGUSR1, L.request_stop)
     run(a.previews)
 

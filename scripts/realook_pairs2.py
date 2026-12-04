@@ -51,6 +51,7 @@ HELD_OUT = Path("data/temporal_lists.json")
 HELD_KEYS = ("dev", "decision", "final", "dev_features")
 EVAL_DRIVES = ("scene-0234", "scene-0043", "scene-0396", "scene-0285", "scene-0468")  # must always be held out
 CAMS = ["CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_BACK_LEFT", "CAM_BACK", "CAM_BACK_RIGHT"]  # mrv.nusc
+DIAGNOSTIC_ROOT = Path("runs/realook/live_cft2/check/pairs")
 TARGETS = {"CAM_FRONT": +1, "CAM_BACK": -1}   # sign of s - t
 SHORT = {"CAM_FRONT": "front", "CAM_BACK": "back"}
 STRIDE = FRAMES                                # non-overlapping windows
@@ -335,10 +336,10 @@ def plan(a):
 
     nusc = NuScenes("v1.0-trainval", str(a.dataroot), verbose=False)
     by_name = {s["name"]: s for s in nusc.scene}
-    scenes = eligible_scenes()
+    scenes = EVAL_DRIVES if a.holdout_diagnostic else eligible_scenes()
     a.out.mkdir(parents=True, exist_ok=True)
     old, old_delta = defaultdict(int), []
-    for path in Path(a.old_pairs).glob("scene-*.npz"):
+    for path in (() if a.holdout_diagnostic else a.old_pairs.glob("scene-*.npz")):
         if not path.name.endswith(".partial.npz"):
             old[path.stem.rsplit("_", 1)[0]] += 1
             with np.load(path) as pair:
@@ -401,6 +402,14 @@ def plan(a):
         if n % 50 == 0:
             print(f"plan {n}/{len(scenes)} {scene} windows={len(windows)} {time.time() - started:.0f}s", flush=True)
 
+    if a.holdout_diagnostic:
+        # Prefer front-facing views and preserve the declared drive order.
+        first_by_drive = {}
+        for window in windows:
+            first_by_drive.setdefault(window["scene"], window)
+        windows = list(first_by_drive.values())[:2]
+        if len(windows) != 2:
+            raise RuntimeError("need two held-out windows that pass the pairs2 alignment checks")
     with open(a.out / "plan.jsonl", "w") as fh:
         for w in windows:
             fh.write(json.dumps(w, default=jsonable) + "\n")
@@ -528,6 +537,14 @@ def render(a):
     import ffgs_chase as f
 
     windows = [json.loads(line) for line in open(a.out / "plan.jsonl")]
+    held = held_out()
+    if a.holdout_diagnostic:
+        if (len(windows) != 2 or len({w["scene"] for w in windows}) != 2
+                or any(w["scene"] not in held or w["scene"] not in EVAL_DRIVES for w in windows)):
+            raise SystemExit("diagnostic plan must contain two distinct held-out eval drives")
+    elif any(w["scene"] in held for w in windows):
+        raise SystemExit("pairs2 training plan contains a held-out drive")
+    frame_count = 1 if a.holdout_diagnostic else FRAMES
     if a.sample:
         wanted = set(Path(a.sample).read_text().split())
         windows = [w for w in windows if w["clip"] in wanted]
@@ -541,15 +558,12 @@ def render(a):
         return
     nusc = NuScenes("v1.0-trainval", str(a.dataroot), verbose=False)
     by_name = {s["name"]: s for s in nusc.scene}
-    held = held_out()
     model = f.SingleFrame(a.repo, a.repo / "weights_SF", "tpv", clean=True, wh=(W, H))
     model.chase_culls = False
     lidar_cache = {}
     written = 0
     with torch.inference_mode():
         for w in todo:
-            if w["scene"] in held:
-                raise SystemExit(f"{w['clip']}: held-out drive in the plan")
             started = time.perf_counter()
             if w["scene"] not in lidar_cache:
                 lidar_cache.clear()
@@ -557,15 +571,15 @@ def render(a):
                 lidar_cache[w["scene"]] = (stream, np.array([sd["timestamp"] for sd in stream], np.int64))
             lidar_stream, lidar_stamps = lidar_cache[w["scene"]]
             cam = w["cam"]
-            rgb = np.zeros((FRAMES, H, W, 3), np.uint8)
-            alpha = np.zeros((FRAMES, H, W), np.uint8)
-            target = np.zeros((FRAMES, H, W, 3), np.uint8)
-            moving = np.zeros((FRAMES, H, W), bool)
-            chase_alpha = np.zeros((FRAMES, H, W), np.uint8)
-            trust = np.zeros((FRAMES, H, W), np.uint8)
-            trust_seen = np.zeros((FRAMES, H, W), bool)
+            rgb = np.zeros((frame_count, H, W, 3), np.uint8)
+            alpha = np.zeros((frame_count, H, W), np.uint8)
+            target = np.zeros((frame_count, H, W, 3), np.uint8)
+            moving = np.zeros((frame_count, H, W), bool)
+            chase_alpha = np.zeros((frame_count, H, W), np.uint8)
+            trust = np.zeros((frame_count, H, W), np.uint8)
+            trust_seen = np.zeros((frame_count, H, W), bool)
             frames = []
-            for i in range(FRAMES):
+            for i in range(frame_count):
                 sd_t = nusc.get("sample_data", w["targets"][i])
                 rig = [nusc.get("sample_data", w["rigs"][i][c]) for c in CAMS]
                 sd_s = rig[CAMS.index(cam)]
@@ -813,7 +827,12 @@ def main():
     p.add_argument("--count", type=int, default=60)
     p.add_argument("--rows-per-page", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--holdout-diagnostic", action="store_true", help="plan/render plane 0 on two eval drives")
     a = p.parse_args()
+    if a.holdout_diagnostic:
+        if (a.stage not in ("plan", "render") or a.out != DIAGNOSTIC_ROOT
+                or a.shards != 1 or a.sample):
+            p.error(f"holdout diagnostic requires plan/render, one shard, and --out {DIAGNOSTIC_ROOT}")
     if not 0 <= a.shard < a.shards:
         p.error("bad shard")
     dict(plan=plan, render=render, sheet=sheet, sample=choose_sample)[a.stage](a) if a.stage != "self-test" \

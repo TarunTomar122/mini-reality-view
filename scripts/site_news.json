@@ -1,5 +1,12 @@
 [
  {
+  "when": "4 Dec, 03:41",
+  "text": "Started training the frame-by-frame (live) model: our trained part is being taught to work frame by frame on top of the fast causal model, so it keeps the scene instead of drifting. A short 500-step test at 832, with checks at steps 250 and 500.",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "4 Dec, 01:51",
   "text": "First frame-by-frame (live-style) version: it provably never peeks at future frames, but without retraining it loses the scene, drifting into a dark empty road (right column) while our offline renderer (middle) stays sharp and correct. It also runs at about 3 frames a second, not 10. Next: train our part for frame-by-frame use and speed up the encode/decode steps.",
   "img": "figs/livecf_scene-0043_late_t0091.jpg",

@@ -320,6 +320,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
+  <li><time>4 Dec, 18:33 UTC</time>Started the first full live run: six real car cameras in at 10 frames a second, the 3D splat step live on its own GPU, then the 5-GPU conveyor belt, then the screen. It measures the true camera-to-screen delay.</li>
   <li><time>4 Dec, 18:05 UTC</time>LIVE: 10 frames a second at 832×480 with the offline look (left offline, right live). The good model&#x27;s 3 drawing passes run on 3 GPUs like a conveyor belt (5 A6000s in total). 0.57 s per 8 new frames (budget 0.8 s), 3.2 s from camera to screen, output identical pixel for pixel to the one-GPU version. <span class="m">(<a href="figs/report_live_pipeline_0234.jpg">picture</a> · <a href="videos/live_pipeline_0234.mp4">video</a>)</span></li>
   <li><time>4 Dec, 18:02 UTC</time>Training started: the frame-by-frame model is learning to copy our offline model (which follows the input), on 32 practice drives of about 10 seconds each. First test videos at steps 150 and 300.</li>
   <li><time>4 Dec, 16:56 UTC</time>No-training fix for the frame-by-frame model: every 0.8 s we push the trusted parts of the splat input back into its memory. Late in the drive the street comes back (yellow lines, traffic, buildings; columns left to right: input, offline model, live model before, live model with the fix), and the error drops almost to the offline model&#x27;s level. But it visibly snaps every 0.8 s and parked cars look rough, so it is not good enough to ship. The training fix (copy the offline model) is being prepared. <span class="m">(<a href="figs/report_live_anchor_0234.jpg">picture</a>)</span></li>
@@ -329,7 +330,6 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <li><time>4 Dec, 15:15 UTC</time>Why the live model drifts: our reviewer confirmed the last training only practised the first moment of each clip. Started two tracks: quick no-training tests plus a training run that practises the later seconds, and a backup that streams our offline model with a ~1.6 s delay.</li>
   <li><time>4 Dec, 15:09 UTC</time>Live model, blur-fix test (300 steps): the blur is fixed (as sharp as before training), but the drift is not. After a few seconds the frame-by-frame model still ignores the splat input and draws a generic street. Likely cause: training only covered the first moment of each clip. Next: our reviewer picks the fix. <span class="m">(<a href="figs/report_live_cft2_0043.jpg">picture</a> · <a href="videos/live_cft2_300_0043.mp4">video</a>)</span></li>
   <li><time>4 Dec, 13:25 UTC</time>Speed, first numbers at 832×480: a small fast decoder turns the model&#x27;s result into pixels 19× faster (0.35 s → 0.018 s per 4 frames, almost the same picture), and the drawing step is 0.51 → 0.40 s with identical output. The blur-fix test for the live model started at 13:12. The bigger training set is being packed for training.</li>
-  <li><time>4 Dec, 11:53 UTC</time>The offline renderer is done (real-looking cars, steady video), so from now on everything goes into making it live. New today: work on speeding up the frame-by-frame model at full 832×480 size (fast decoder and encoder, compiled model). Live needs 0.4 s per 4 frames; today it takes 1.3 s.</li>
   </ul>
 </section>
 
@@ -339,7 +339,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 4 Dec 2026, 18:05 UTC.</p>
+  <p>Page last built 4 Dec 2026, 18:33 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

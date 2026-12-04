@@ -1,5 +1,12 @@
 [
  {
+  "when": "4 Dec, 18:33",
+  "text": "Started the first full live run: six real car cameras in at 10 frames a second, the 3D splat step live on its own GPU, then the 5-GPU conveyor belt, then the screen. It measures the true camera-to-screen delay.",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "4 Dec, 18:05",
   "text": "LIVE: 10 frames a second at 832×480 with the offline look (left offline, right live). The good model's 3 drawing passes run on 3 GPUs like a conveyor belt (5 A6000s in total). 0.57 s per 8 new frames (budget 0.8 s), 3.2 s from camera to screen, output identical pixel for pixel to the one-GPU version.",
   "img": "figs/report_live_pipeline_0234.jpg",

@@ -50,8 +50,8 @@ submit() {
         return 3
     fi
     used=$(awk '$2 ~ /^mrv-/ {used++} END {print used + 0}' <<< "$queue")
-    if (( used >= 10 )); then
-        echo "MRV cap: $used active jobs; need one free slot below 10" >&2
+    if (( used + 1 > 16 )); then
+        echo "16-job MRV cap: $used mrv-* jobs active, this submit needs 1" >&2
         return 3
     fi
     touch "$root/jobs.tsv"

@@ -247,9 +247,12 @@ class LiveCF:
         s.cv.reset()
         s.vs.reset()
 
+    def forward_kwargs(s, x, t, ctx):
+        return dict(hidden_states=x, timestep=torch.tensor([float(t)], dtype=torch.float32, device=s.device),
+                    encoder_hidden_states=s.text, control_hidden_states=ctx, control_hidden_states_scale=s.scales)
+
     def _forward(s, x, t, ctx, commit=False):
-        kwargs = dict(hidden_states=x, timestep=torch.tensor([float(t)], dtype=torch.float32, device=s.device),
-                      encoder_hidden_states=s.text, control_hidden_states=ctx, control_hidden_states_scale=s.scales)
+        kwargs = s.forward_kwargs(x, t, ctx)
         return s.cv.commit(**kwargs) if commit else s.cv.step(**kwargs)
 
     @torch.no_grad()

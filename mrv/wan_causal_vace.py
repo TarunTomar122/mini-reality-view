@@ -186,6 +186,12 @@ class CausalVACE:
     def step(s, **kwargs):
         return s._run(False, kwargs)
 
+    @contextlib.contextmanager
+    def differentiable_step(s, **kwargs):
+        """Keep the read-only history and rotary state live through checkpoint recomputation."""
+        with s._stream(False, kwargs["hidden_states"]):
+            yield s._call(kwargs)
+
     def commit(s, **kwargs):
         out = s._run(True, kwargs)
         s.state.pos.append(s.state.next_pos)
@@ -199,8 +205,15 @@ class CausalVACE:
         return st.planes_cached() if st.rope == "cache" else st.next_pos
 
     def _run(s, append, kwargs):
+        with s._stream(append, kwargs["hidden_states"]):
+            return s._call(kwargs)
+
+    @contextlib.contextmanager
+    def _stream(s, append, hidden_states):
         st = s.state
-        if s._geom(kwargs["hidden_states"]) != 1:
+        if st.mode is not None:
+            raise RuntimeError("CausalVACE stream is already active")
+        if s._geom(hidden_states) != 1:
             raise ValueError("step / commit take exactly one latent plane")
         rope = s.model.rope
         m = st.planes_cached()
@@ -208,7 +221,7 @@ class CausalVACE:
         st.rot_hist = rotary_for(rope, list(range(m)), st.pph, st.ppw) if (st.rope == "cache" and m) else None
         st.mode, st.append = "cache", append
         try:
-            return s._call(kwargs)
+            yield
         finally:
             st.mode, st.append = None, False
 

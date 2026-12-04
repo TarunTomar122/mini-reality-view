@@ -614,7 +614,7 @@ def _plain(value):
     return [_plain(v) for v in value] if isinstance(value, (tuple, list)) else value
 
 
-def load_vace_with_lora(device, dtype, path=None, size=(512, 288), step=None):
+def load_vace_with_lora(device, dtype, path=None, size=(512, 288), step=None, *, trainable=False):
     """VACE base + our LoRA from a train_vace_sim checkpoint (default CHECKPOINT, a 512x288 fit). size picks the
     CHECKPOINT_CASES entry the checkpoint must match; step, if given, must equal the checkpoint's saved step."""
     from peft import LoraConfig
@@ -648,8 +648,11 @@ def load_vace_with_lora(device, dtype, path=None, size=(512, 288), step=None):
         raise ValueError(f"Checkpoint tensor shapes differ: {shapes[:5]}")
     with torch.no_grad():
         for name, p in parameters.items():
+            if trainable:
+                p.data = p.data.float()
             p.copy_(checkpoint["lora"][name])
-    model.requires_grad_(False)
+    if not trainable:
+        model.requires_grad_(False)
     if model.config.vace_in_channels != 96:
         raise ValueError("Unexpected VACE context channel count")
     return model.eval(), checkpoint_sha256

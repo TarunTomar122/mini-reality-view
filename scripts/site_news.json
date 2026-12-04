@@ -1,5 +1,12 @@
 [
  {
+  "when": "4 Dec, 20:40",
+  "text": "Preparing the next, bigger training run for the one-frame-at-a-time model: 128 practice drives instead of 16, 8 new test drives it has never seen, and fixes for the 'floating car' (no shadow under our car) and small details getting lost.",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "4 Dec, 20:34",
   "text": "Breakthrough for the one-frame-at-a-time model: after 150 steps of learning to copy our offline model, it follows the input through the whole drive (columns: input, offline model, before training, after 150 steps). It passes all three tests: input-swap, late-drive error (29 and 28, better than the 40 target) and the look check. Still softer than the offline model.",
   "img": "figs/report_live_distill150_0234.jpg",

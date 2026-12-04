@@ -181,7 +181,7 @@ def grid(path, panels, ticks, title):
     L.grid(tiles, len(panels), title).save(path)
 
 
-def video(path, scene, title, selected, panels):
+def video(path, scene, title, selected, panels, tick_offset=0):
     from PIL import Image
 
     def frames():
@@ -190,7 +190,7 @@ def video(path, scene, title, selected, panels):
             for label, rgb in panels:
                 thumb = Image.fromarray(rgb[shown]).resize((416, 240), Image.Resampling.LANCZOS)
                 tiles.append(L.tile(np.asarray(thumb), label))
-            yield L.grid(tiles, min(4, len(tiles)), f"{scene} | {title} | tick {i}")
+            yield L.grid(tiles, min(4, len(tiles)), f"{scene} | {title} | tick {i + tick_offset}")
 
     L.write_mp4(frames(), path)
 
@@ -217,9 +217,16 @@ def oracle_screen(live, a, b, base, z, ego):
     free, rows, prefix = rollout(live, rgb, cov, 0, timing=True, need_latents=True)
     sel = a["selected"][:n]
     parity = float(np.abs(free[sel].astype(np.float32) - base[:n][sel]).mean())
-    if parity > 2.0:
-        raise RuntimeError(f"screen rollout differs from saved update-0 RGB: MAE {parity:.3f}")
-    L.atomic_json(summarize(free, a, ego, rows) | {"baseline_replay_rgb_mae": parity}, ROOT / "baseline.json")
+    # Compare the deployed sampler within the slice. The published A6000 replay may diverge after many updates.
+    verify_ticks = 17
+    deployed, deployed_latents, _ = live.run(rgb[:verify_ticks], cov[:verify_ticks], verify_ticks, "buffered", 0)
+    local_parity = float(np.abs(free[:verify_ticks].astype(np.float32) - deployed).mean())
+    if local_parity > .5 or not all(torch.equal(x, y.float()) for x, y in zip(deployed_latents, prefix)):
+        raise RuntimeError(f"oracle replay differs from deployed sampler on the same GPU: MAE {local_parity:.3f}")
+    print(f"BASELINE_PARITY same_device_rgb_mae={local_parity:.4f} published_rgb_mae={parity:.4f}", flush=True)
+    L.atomic_json(summarize(free, a, ego, rows) | {"baseline_replay_rgb_mae": parity,
+                  "same_device_deployed_rgb_mae": local_parity, "same_device_parity_ticks": verify_ticks},
+                  ROOT / "baseline.json")
     shown_a = np.where(cov[..., None], rgb, 0)
     shown_b = np.where(b["variants"][True][1][:n, ..., None], b["variants"][True][0][:n], 0)
     swap = b["variants"][True]
@@ -248,7 +255,7 @@ def oracle_screen(live, a, b, base, z, ego):
         panels = [("Original control", shown_a), ("Swap control", shown_b), *renders.items()]
         grid(ROOT / f"oracle-plane{k}.png", panels, [start, 4 * k], f"{SCREEN_SCENE} | history and control swap")
         video(ROOT / f"oracle-plane{k}.mp4", SCREEN_SCENE, f"plane {k} intervention",
-              a["selected"][start - 4:stop], [(label, f[start - 4:stop]) for label, f in panels])
+              a["selected"][start - 4:stop], [(label, f[start - 4:stop]) for label, f in panels], tick_offset=start - 4)
         print(f"ORACLE plane={k} {json.dumps({label: data[0] for label, data in per_arm.items()})}", flush=True)
     L.atomic_json(report, ROOT / "oracle.json")
 

@@ -1,5 +1,90 @@
 # Streaming version of the offline renderer (4 Dec)
 
+## UPDATE 4 Dec 18:00 UTC: the live step pipeline is built and keeps up at 10 Hz
+
+**Result:**
+- On **5 A6000s on one node** (landonia11, job 3774003), the streaming renderer runs live at 832x480 with the offline look.
+- Each GPU does one job:
+  - GPU 0 encodes the control;
+  - GPUs 1-3 each do one of the 3 denoising steps;
+  - GPU 4 runs the full Wan decoder.
+- **Speed:** it can produce a new 8-frame advance every **544 ms (p50) / 567 ms (p95)**, against a budget of 800 ms. That is about **15 new frames per second**, so it keeps up with the 10 Hz camera with about 30% headroom.
+- **Delay:** the oldest of each 8 frames reaches the screen **3.2 s after its camera exposure** (p50; p95 3.7-4.0 s). The newest takes 2.5 s.
+- **Exactness:** the pictures are **bit-identical** to the same renderer run serially on one GPU.
+
+**How it works (Astra checked it):**
+- In the replay variant, a window's step s needs from the previous window only its step-s input.
+- So step 1 of window k+2, step 2 of window k+1 and step 3 of window k run at the same time on three GPUs, like a conveyor belt.
+- Code: `scripts/live_pipeline.py`, launcher `slurm/realook_pipeline.sh`.
+- The stages pass data through bounded queues as plain bytes:
+  - each message carries its drive and window number;
+  - per advance: the 5.7 MiB context to each denoiser, 0.95 MiB between steps, and the latents to the decoder.
+- The camera is replayed at 10 Hz from the saved controls, using the **real camera exposure times**:
+  - a window starts when the last of the 6 cameras' exposures for its last frame exists;
+  - on 0234, 15 of 22 window endpoints come later than the nominal tick, by up to 49.9 ms; on 0043, 9 of 13 (max 49.8 ms).
+- **Delays are measured from those exposures.**
+
+**Timing (A6000, 832x480; "capacity" = camera never waits, so it shows the slowest stage; "paced" = camera at 10 Hz):**
+
+| arm | GPUs | capacity: one advance every p50 / p95 | paced: backlog start -> end | camera-to-screen, oldest of 8 (p50 / p95) | newest of 8 (p50 / p95) | first picture after camera start |
+|---|---|---|---|---|---|---|
+| **fast, Wan decoder (default)** | 5 | **544 / 567 ms** | 0234: 0.36 -> 0.00 s; 0043: 0.51 -> 0.16 s | **3.23 / 3.72 s** (0234), 3.25 / 3.96 s (0043) | 2.51 / 3.00 s | 5.2-5.5 s |
+| fast, tiny decoder (labelled; slightly softer) | 5 | 564 / 567 ms | 0.38 -> 0.00 s; 0.35 -> 0.17 s | 2.85 / 3.02 s | 2.12 / 2.30 s | 4.3-4.5 s |
+| lownoise (fast + frozen frames at half noise in step 3; labelled) | 5 | 570 / 585 ms | 0.40 -> 0.00 s; 0.35 -> 0.17 s | 3.30 / 3.84 s | 2.58 / 3.12 s | 5.3-5.4 s |
+| eager (no speed levers) | 5 | 871 / 891 ms | 1.01 -> 2.65 s (**grows**) | 6.37 / 7.06 s | 5.72 / 6.41 s | 7.0 s |
+
+- Each stage (fast arm, compute only, p50):
+  - encode 556 ms;
+  - step 1 487, step 2 486, step 3 475 ms;
+  - Wan decode 474 ms (37-49 ms with the tiny decoder).
+- **The queue between stages never held more than 1 window.** The backlog left by startup drains and does not grow.
+- In paced runs the gap between advances varies 0.76-0.93 s. That is the camera itself: exposure times wobble by up to 50 ms around the 0.8 s rhythm, plus the drain after startup.
+- **Readout caveat:** the on-screen "new fps" (10.4-11.6) is the average over the whole drive. It includes the 17-frame first window, so it reads above 10. Steady state is exactly the camera's 10 fps.
+- Peak memory per GPU: encode 5.9 GiB, each denoiser 4.1 GiB, Wan decoder 11.8 GiB (tiny decoder 7.2 GiB).
+- **Where the delay comes from:**
+  - about 0.7 s waiting for the newest of the 8 frames;
+  - plus about 2.5 s of pipeline: encode, 3 passes and decode, about 0.5 s each.
+  - The splat front end is not included.
+- **The eager path misses the budget:** its 0.88 s encode is the bottleneck. The compiled VAE is what makes it fit.
+
+**Exactness gates (all PASS):**
+- Pipeline vs the serial optimized replay on one GPU, with the same levers and the same decoder, on both drives:
+  - every emitted latent is identical (22 windows on 0234, 13 on 0043);
+  - every uint8 frame is identical (185 / 113 frames);
+  - this holds for the eager, fast and tiny-decoder arms, including startup and the reset between drives.
+- The eager pipeline also equals the earlier single-GPU replay render pixel for pixel.
+- The fast arm differs from eager only by compile/merge rounding: 37.0 / 36.4 dB.
+- Serial optimized replay on one A6000, for reference (this is the correct replay number; the earlier 2.6 s / 34.5 dB were measured on the renoise variant):
+  - 2558 / 2581 ms per advance (p50 / p95) with the Wan decoder;
+  - 2136 / 2144 ms with the tiny decoder;
+  - 3808 / 3939 ms eager.
+
+**Look (I looked at the stills, 3 per drive):**
+- The live output is the replay look: photo-real, the same layout as offline, sharp parked cars, continuous lanes, no invented cars.
+- **Boundary shimmer:** measured only at real advance boundaries (corrected statistic), the change at a boundary vs other frames is:
+  - live fast 1.29 (0234) / 1.28 (0043);
+  - offline 1.20 / 1.14.
+- **The lownoise arm does not reduce it** (1.31 / 1.28), so it is not adopted.
+- The tiny decoder is slightly softer: sharpness 11.2 vs 12.9, parked cars a little smeared.
+- On 0043 around t57 the faint streak across the road is still visible (the same oddity as in the single-GPU replay).
+
+**Files:**
+- MP4s ("Offline" left, "Live pipeline" right, big labels, green delay/fps readout):
+  - `pulled/realook/live_stream/pipeline/compare/scene-0234_offline_vs_live_fast.mp4`
+  - `pulled/realook/live_stream/pipeline/compare/scene-0043_offline_vs_live_fast.mp4`
+  - also `_fast_tae` and `_lownoise` versions of both.
+- Stills: `scene-0234_offline_vs_live_fast_t049.jpg`, `_t089.jpg`, `_t137.jpg` and `scene-0043_offline_vs_live_fast_t025.jpg`, `_t057.jpg`, `_t081.jpg` (same names for the other arms).
+- Numbers: `pulled/realook/live_stream/pipeline/{timing.json, serial_timing.json, summary.md}`.
+
+**Not done / caveats:**
+- A 1g-slice layout was not built. One Wan decoder there takes 0.97 s, over budget, so it would need the tiny decoder plus 2 encoders taking turns.
+- No window skipping. If a live system ever drops a window, the saved frozen inputs and the decoder memory are wrong, so it must restart from a fresh window 0.
+- The benchmark keeps every frame for the videos; a live viewer would release them.
+
+---
+
+# Earlier: streaming on ONE GPU (first part of today)
+
 **Question:** our offline renderer is photo-real and follows the splats, but it renders the whole drive at once. Can a streaming version keep the same look and run live at 10 Hz at 832x480?
 
 **Short answer:**
@@ -28,6 +113,12 @@
 - "vs exact" = how much the picture changes against the plain path:
   - 35 dB = rounding-level, not visible;
   - 27 dB = the labelled tiny-decoder arm.
+
+Note: these benchmark rows ran the **renoise** variant, so its "vs exact" numbers are renoise vs renoise. The compute per advance is the same for replay; the replay numbers are in the update above. The seam ratios further down use the old statistic, which also counted 2 transitions inside the first window. Corrected values at real advance boundaries only:
+- offline 1.20 / 1.14;
+- replay 1.30 / 1.28;
+- renoise 1.24 / 1.27;
+- keepout 1.27 / 1.26.
 
 | setup (each adds to the row above unless noted) | A6000 p50 / p95 (ms) | 1g slice p50 / p95 (ms) | vs exact |
 |---|---|---|---|

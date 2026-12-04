@@ -14,15 +14,14 @@ Videos: [Boston junction](docs/videos/live3_egoctl_scene-0234.mp4) ·
 
 ## How it works
 
-```
-6 cameras ─► DrivingForward: one-pass 3D Gaussian splats            (scripts/ffgs_chase.py, fast: scripts/ffgs_fast.py)
-          ─► render from a virtual chase camera, 832×480            (7.5 m behind, 2.4 m up; holes left black)
-          ─► place OUR car into that picture and mark it "keep"     (stops the model inventing a car there)
-          ─► CausVid (a 3-step distilled Wan 2.1) + our trained     (scripts/live_egoctl.py)
-             VACE branch: keeps what the cameras saw, fills holes,
-             makes it photo-real; overlapping clips denoised
-             together so there are no jumps
-```
+![Pipeline: 6 cameras → 3D Gaussian splats → plus our car → our model output](docs/figs/pipeline.jpg)
+
+| Step | What happens | Code |
+|---|---|---|
+| 1. 3D splats | DrivingForward turns the 6 camera images into 3D Gaussian splats in one pass | `scripts/ffgs_chase.py` (fast: `scripts/ffgs_fast.py`) |
+| 2. Chase view | Splats rendered from a virtual camera 7.5 m behind, 2.4 m up, at 832×480; unseen parts stay black | `scripts/ffgs_chase.py --clean` |
+| 3. Our car | Our car is placed into that picture and marked "keep" | `scripts/live_egoctl.py` |
+| 4. Video model | CausVid (3-step Wan 2.1) + our trained VACE branch fills holes and makes it photo-real; overlapping clips are denoised together, so no jumps | `scripts/live_egoctl.py` |
 
 Why it works: our VACE branch, trained on real photos, keeps the model on the real scene. The CausVid backbone draws
 crisp, confident detail in only 3 steps. Putting our own car into the input removes the empty slot where the model

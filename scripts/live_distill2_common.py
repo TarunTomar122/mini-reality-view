@@ -19,7 +19,7 @@ EVAL_DRIVES = ("scene-0234", "scene-0043", "scene-0396", "scene-0285", "scene-04
 HELD_TARGET = 10   # export this many fresh held-out drives; evaluation needs at least HELD_MIN
 HELD_MIN = 8
 SCALE_CHASE = 128   # training chase drives the scale run uses (densest first); extra exports are a reserve
-PHOTO_CAP = 128     # photo-aligned trajectories, 1:1 with chase as in the pilot (16:16)
+PHOTO_CAP = 64      # photo-aligned drives: 300 updates x 20% photo = ~60 photo updates, so more than 64 would go unused
 STALE_SECONDS = 20 * 60   # one item takes about 2 minutes; an older claim belongs to a dead job
 
 

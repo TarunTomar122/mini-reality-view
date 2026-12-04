@@ -64,6 +64,7 @@ case "${1:-}" in
                 ;;
             bank)
                 tasks="${1:?worker count}"; shift
+                # h200_1g.18gb only: the joined-CausVid teacher needs a 7.7 GiB buffer and runs out of memory on a 2080 Ti.
                 opts=(--gres=gpu:h200_1g.18gb:1 --time=02:00:00 --requeue --array=0-$((tasks - 1)))
                 ;;
             scale)

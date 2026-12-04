@@ -1,5 +1,13 @@
 [
  {
+  "when": "4 Dec, 22:41",
+  "text": "Why our car floats in the one-frame-at-a-time model (left: offline model with a proper shadow; middle: step 150; right: step 300). The shadow and tyres sit in the part of the road the cameras cannot see, and training gave that area zero weight, so the model never learned to draw them. The bigger run will count a strip around and under our car at full detail.",
+  "img": "figs/report_live_shadow_crops.jpg",
+  "tags": [
+   "image"
+  ]
+ },
+ {
   "when": "4 Dec, 22:36",
   "text": "One-frame-at-a-time model after 300 training steps: about the same as at 150. It still follows the input through the whole drive and passes the tests, but the error went slightly up (32 and 31 vs 29 and 28 at step 150) and our car still floats (no shadow). The bigger run with 128 practice drives and a shadow fix is being prepared.",
   "tags": [

@@ -2923,3 +2923,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-04 18:32 UTC Sol (codex) hit its usage limit (until 10 Dec 07:39); the distillation pilot 3774019 keeps running (update 11+, 34.6 s/update, 17.70 GiB peak). Paired-swap scorer a5832f9 committed by Sol. Handed monitoring/resume/judging to an Opus 5.5 high builder. Codex Astra likely out too: Opus reviews meanwhile.
 
 - 2026-12-04 18:33 UTC on-track check: VPN/Kerberos fine; distillation pilot 3774019 running (33 min, Opus monitoring). Launched Opus high builder: end-to-end live demo (6 camera JPEGs at 10 Hz -> fast splat front end on a 6th GPU -> sprite KEEP -> 5-A6000 step pipeline -> 3-panel video, real camera-to-screen delay).
+
+- 2026-12-04 19:17 UTC on-track check: distillation pilot 3774019 at update 121 (32.6 s/update, 18.0 GiB reserved), 150 + evals due about 19:35-20:00. End-to-end live job 3774112 (6 A6000s) already submitted, pending Resources. VPN/Kerberos fine (Kerberos to 22:33).

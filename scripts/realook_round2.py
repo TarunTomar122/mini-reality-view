@@ -27,6 +27,7 @@ TRUST_ALPHA = 128  # uint8 alpha >= 0.5
 TRUST_MIN = .25
 CELLS = (5, carft.H // 8, carft.W // 8)
 COUNTS = ("static_cells", "moving_cells", "trust_weighted_cells", "zero_cells")
+SUPPORT_COUNTS = (*COUNTS[:-1], "static_car_cells")
 RING_CLIP = "scene-0164_back_102"
 MIN_WEIGHT_MASS = 1e-6
 MANIFEST_VERSION = 2
@@ -70,6 +71,7 @@ def example(a, clip, pair, zones, motion, motion_meta):
     masks = dict(static_cells=static, moving_cells=moving, trust_weighted_cells=(base > 0) & (multiplier < 1),
                  zero_cells=weight == 0)
     counts = {key: int(mask.sum()) for key, mask in masks.items()}
+    counts["static_car_cells"] = int((static & carft.latent_cells(zones["high_veh"])).sum())
     return (rgb, coverage, redraw, hint, valid), weight, masks, counts
 
 
@@ -263,8 +265,9 @@ def encoded_record(path, clip, identity, expected_sha256=None):
     mass = weight_mass(weight, path)
     counts = meta["loss_cells"]
     zero = int((weight == 0).sum())
-    if (mass <= MIN_WEIGHT_MASS or set(counts) != set(COUNTS) or counts["zero_cells"] != zero
-            or any(type(counts[k]) is not int or not 0 <= counts[k] <= weight.size - zero for k in COUNTS[:-1])
+    if (mass <= MIN_WEIGHT_MASS or set(counts) != {*SUPPORT_COUNTS, "zero_cells"} or counts["zero_cells"] != zero
+            or any(type(counts[k]) is not int or not 0 <= counts[k] <= weight.size - zero for k in SUPPORT_COUNTS)
+            or counts["static_car_cells"] > counts["static_cells"]
             or counts["moving_cells"] + counts["static_cells"] > weight.size - zero):
         raise ValueError(f"{path}: invalid loss counts or negligible positive weight mass")
     if not isinstance(meta["tags"], dict) or not np.isfinite(meta["worst_gap_s"]):
@@ -305,7 +308,7 @@ def encode(a):
         if not isinstance(meta["tags"], dict) or not np.isfinite(meta["worst_gap_s"]):
             raise ValueError(f"{path}: invalid weather tags or sync gap")
         with np.load(a.root / "zones" / path.name) as archive:
-            zones = {k: archive[k] for k in ("ids", "poses", "car", "weight")}
+            zones = {k: archive[k] for k in ("ids", "poses", "car", "weight", "high_veh")}
         motion, motion_meta = carft.load_moving(a.moving_examples / path.name, identity["pair_sha256"])
         inputs, weight, masks, counts = example(a, clip, pair, zones, motion, motion_meta)
         mass = weight_mass(weight, clip)
@@ -351,7 +354,7 @@ def write_tile(path, meta, target, inputs, weight, masks):
     draw = ImageDraw.Draw(row)
     draw.text((5, 4), f"{meta['clip']}  f{frame}", fill="white")
     counts = meta["loss_cells"]
-    draw.text((2 * w + 5, 4), f"car {counts['static_cells']}   warp {counts['moving_cells']}   "
+    draw.text((2 * w + 5, 4), f"static {counts['static_cells']}   warp {counts['moving_cells']}   "
               f"trust {counts['trust_weighted_cells']}   zero {counts['zero_cells']}", fill="white")
     path.parent.mkdir(parents=True, exist_ok=True)
     row.save(path, quality=94)
@@ -423,13 +426,13 @@ def finish(a):
             canvas = Image.new("RGB", (w, 33 + h * len(tiles[start:start + 10])), (22, 22, 25))
             ImageDraw.Draw(canvas).text((5, 8), "Target                                             "
                 "Context RGB                                              "
-                "Final weight  |  car green  warp cyan  trust amber  zero red", fill="white")
+                "Final weight  |  static green  warp cyan  trust amber  zero red", fill="white")
             for i, tile in enumerate(tiles[start:start + 10]):
                 with Image.open(tile) as row:
                     canvas.paste(row, (0, 33 + h * i))
             canvas.save(a.root / f"sheet-{page:02d}.jpg", quality=94)
     indexes = {group: [item["file"] for item in receipts if item["loss_cells"][key] > 0]
-               for group, key in (("moving", "moving_cells"), ("static_car", "static_cells"))}
+               for group, key in (("moving", "moving_cells"), ("static_car", "static_car_cells"))}
     probe.atomic_json(a.root / "summary.json", summary)
     probe.atomic_json(a.root / "cache_manifest.json", dict(version=MANIFEST_VERSION, summary=summary, clips=receipts,
                                                             rejected=rejected, indexes=indexes))
@@ -450,8 +453,10 @@ def self_test(a):
     assert mult[0, 0, 0] == .25 and mult[1, 0, 0] == .8125
     assert (mult[2:] == 1).all() and (mult[:, :, 1:] == 1).all()
     pair.update(rgb=np.zeros((*shape, 3), np.uint8), chase_alpha=pair["alpha"], moving=~kept)
-    zones = dict(car=np.zeros(shape, bool), ids=np.zeros(shape, np.int8), poses=json.dumps([[]] * shape[0]),
+    zones = dict(car=np.zeros(shape, bool), high_veh=np.zeros(shape, bool), ids=np.zeros(shape, np.int8),
+                 poses=json.dumps([[]] * shape[0]),
                  weight=np.ones(CELLS, np.float32))
+    zones["high_veh"][0, 8:48, :40] = True
     zones["weight"][0, 0, 2] = 0
     zones["weight"][:, 1:6, :10] = a.static_weight
     motion = dict(redraw=~kept, valid=~kept, blocked=np.zeros(shape, bool), hint=np.ones_like(pair["rgb"]),
@@ -461,7 +466,7 @@ def self_test(a):
     _, weight, _, counts = example(a, "test", pair, zones, motion, {"accepted_instances": [[]] * shape[0]})
     assert weight[0, 0, 0] == .25 and weight[1, 0, 0] == .8125 and weight[0, 0, 1] == 0
     assert weight[0, 0, 2] == 0 and weight[1, 0, 2] == mov.WEIGHT
-    assert counts == dict(static_cells=250, moving_cells=1, trust_weighted_cells=2, zero_cells=2)
+    assert counts == dict(static_cells=250, static_car_cells=25, moving_cells=1, trust_weighted_cells=2, zero_cells=2)
     motion["weight"].fill(1)
     zones["weight"].fill(0)
     _, weight, _, counts = example(a, "test", pair, zones, motion, {"accepted_instances": [[]] * shape[0]})

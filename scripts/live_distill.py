@@ -24,7 +24,7 @@ POOL = 4
 MISMATCH_FRACTION = .25
 PHOTO_FRACTION = .20
 # Next-run options (all off = the pilot's exact recipe). Set from the command line in main().
-DEFAULTS = dict(shadow_weight=0.0, shadow_px=16, fine_pool=0, fine_weight=0.0, fine_edge_gain=0.0, onpolicy=False,
+DEFAULTS = dict(shadow_weight=0.0, shadow_px=16, shadow_down=48, fine_pool=0, fine_weight=0.0, fine_edge_gain=0.0, onpolicy=False,
                 max_chase=0, min_chase=4, min_photo=2)
 OPTS = dict(DEFAULTS)
 SHADOW_THRESHOLD = .02
@@ -147,11 +147,15 @@ def band_loss(x0, teacher, band):
     return (err * wt).sum() / wt.sum().clamp_min(1e-6)
 
 
-def shadow_band(sprite, px):
-    """Latent-cell weights [h/8, w/8] in [0, 1]: the sprite's ground shadow plus a px-wide ring around the KEEP car,
-    excluding KEEP pixels (those are pasted, not generated)."""
+def shadow_band(sprite, px, down=0):
+    """Latent-cell weights [h/8, w/8] in [0, 1]: the sprite's ground shadow, a px-wide ring around the KEEP car and
+    the ground up to `down` px below it (where joined CausVid draws the contact shadow), excluding KEEP pixels
+    (those are pasted, not generated)."""
     keep = E.sprite_keep(sprite)
-    grown = F.max_pool2d(torch.from_numpy(keep).float()[None, None], 2 * px + 1, stride=1, padding=px)[0, 0].numpy() > 0
+    below = keep.copy()
+    for d in range(1, down + 1):
+        below[d:] |= keep[:-d]
+    grown = F.max_pool2d(torch.from_numpy(below).float()[None, None], 2 * px + 1, stride=1, padding=px)[0, 0].numpy() > 0
     band = ((sprite["shadow"] > SHADOW_THRESHOLD) | grown) & ~keep
     h, w = band.shape
     return band.reshape(h // 8, 8, w // 8, 8).mean(axis=(1, 3)).astype(np.float32)
@@ -324,7 +328,8 @@ def train(until):
     } | ({"next": active_options()} if active_options() else {})}
     band = None
     if OPTS["shadow_weight"]:
-        band = torch.from_numpy(shadow_band(E.load_sprite(), OPTS["shadow_px"]))[None, None, None].to(student.device)
+        cells = shadow_band(E.load_sprite(), OPTS["shadow_px"], OPTS["shadow_down"])
+        band = torch.from_numpy(cells)[None, None, None].to(student.device)
     L.atomic_json(ident, ROOT / "training_identity.json")
     rng, generator = random.Random(0), torch.Generator().manual_seed(0)
 
@@ -581,6 +586,8 @@ def next_run_test():
     assert cells.shape == (h, w) and cells[3:4, 4:8].max() == 0          # inside KEEP
     assert cells[5, 4:8].min() > .9 and cells[1, 4:8].min() >= .5      # shadow below, ring above
     assert cells[:, 10:].max() == 0 and cells[7:].max() == 0             # far away
+    lower = shadow_band(dict(alpha=alpha, shadow=shadow, rgb=np.zeros((H, W, 3), np.float32)), 4, down=20)
+    assert lower[7, 4:8].min() == 1 and lower[3, 4:8].max() == 0 and (lower >= cells).all()   # ground below the car
     band = torch.from_numpy(cells)[None, None, None]
     off_band = teacher.clone()
     off_band[..., band[0, 0, 0] == 0] += 3
@@ -634,6 +641,8 @@ def main():
     p.add_argument("--shadow-weight", type=float, default=DEFAULTS["shadow_weight"],
                    help="weight of the per-cell teacher match in the ego-shadow band (0 = off)")
     p.add_argument("--shadow-px", type=int, default=DEFAULTS["shadow_px"], help="ring width around KEEP, pixels")
+    p.add_argument("--shadow-down", type=int, default=DEFAULTS["shadow_down"],
+                   help="band reaches this many pixels below the car (contact shadow)")
     p.add_argument("--fine-pool", type=int, choices=(1, 2), default=None, help="finer layout pool (latent cells)")
     p.add_argument("--fine-weight", type=float, default=DEFAULTS["fine_weight"], help="weight of the finer layout term")
     p.add_argument("--fine-edge-gain", type=float, default=DEFAULTS["fine_edge_gain"],
@@ -646,11 +655,11 @@ def main():
     a = p.parse_args()
     if a.fine_weight and a.fine_pool is None:
         p.error("--fine-weight needs --fine-pool")
-    OPTS.update(shadow_weight=a.shadow_weight, shadow_px=a.shadow_px, fine_pool=a.fine_pool or 0,
+    OPTS.update(shadow_weight=a.shadow_weight, shadow_px=a.shadow_px, shadow_down=a.shadow_down, fine_pool=a.fine_pool or 0,
                 fine_weight=a.fine_weight, fine_edge_gain=a.fine_edge_gain, onpolicy=a.onpolicy,
                 max_chase=a.max_chase, min_chase=a.min_chase, min_photo=a.min_photo)
     if not a.shadow_weight:
-        OPTS["shadow_px"] = DEFAULTS["shadow_px"]
+        OPTS["shadow_px"], OPTS["shadow_down"] = DEFAULTS["shadow_px"], DEFAULTS["shadow_down"]
     if a.root is not None:
         ROOT, BANK, CHASE = a.root, a.root / "bank", a.root / "chase"
     if a.data_root is not None:

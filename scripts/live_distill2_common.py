@@ -18,6 +18,8 @@ TEMPORAL = Path("data/temporal_lists.json")
 EVAL_DRIVES = ("scene-0234", "scene-0043", "scene-0396", "scene-0285", "scene-0468")
 HELD_TARGET = 10   # export this many fresh held-out drives; evaluation needs at least HELD_MIN
 HELD_MIN = 8
+SCALE_CHASE = 128   # training chase drives the scale run uses (densest first); extra exports are a reserve
+PHOTO_CAP = 128     # photo-aligned trajectories, 1:1 with chase as in the pilot (16:16)
 STALE_SECONDS = 20 * 60   # one item takes about 2 minutes; an older claim belongs to a dead job
 
 

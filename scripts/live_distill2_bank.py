@@ -32,10 +32,12 @@ def heldout_controls(scene):
 def work_items(rows, photo):
     held = sorted(p.stem for p in C2.HELD_CHASE.glob("scene-*.npz") if not p.name.endswith(".partial.npz"))
     items = [("heldout", scene, C2.HELD_BANK / f"chase-{scene}.pt") for scene in held]
-    items += [("chase", row["scene"], C2.BANK / f"chase-{row['scene']}.pt") for row in rows
-              if (C2.CHASE / f"{row['scene']}.npz").is_file()]
-    items += [("photo", scene, C2.BANK / f"photo-{scene}.pt") for scene in photo]
-    return items
+    chase = [("chase", row["scene"], C2.BANK / f"chase-{row['scene']}.pt") for row in rows
+             if (C2.CHASE / f"{row['scene']}.npz").is_file()]
+    # The scale run's 128 chase drives and 128 photo drives first; the reserve chase drives last.
+    items += chase[:C2.SCALE_CHASE]
+    items += [("photo", scene, C2.BANK / f"photo-{scene}.pt") for scene in photo[:C2.PHOTO_CAP]]
+    return items + chase[C2.SCALE_CHASE:]
 
 
 def preview(vae, scene, domain, rgb, z, out):

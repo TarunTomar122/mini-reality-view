@@ -31,7 +31,8 @@ def load_drives(sprite, E):
             raise ValueError(f"{path} is not a held-out drive")
         drives[meta["scene"]] = dict(order=meta["order"], selected=np.ones(len(rgb), bool), source=meta,
                                      variants={False: (rgb, cov), True: E.ego_control(rgb, cov, sprite)})
-    ordered = dict(sorted(drives.items(), key=lambda item: item[1]["order"]))
+    # Parallel export workers can overshoot the target; evaluate the first HELD_TARGET in the fixed candidate order.
+    ordered = dict(sorted(drives.items(), key=lambda item: item[1]["order"])[:C2.HELD_TARGET])
     if len(ordered) < C2.HELD_MIN:
         raise RuntimeError(f"only {len(ordered)} held-out drives exported")
     return ordered

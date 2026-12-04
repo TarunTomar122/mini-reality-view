@@ -90,7 +90,8 @@ case "${1:-}" in
         printf '%s\t%s\t%s\n' "$name" "${id%%;*}" "$*" >> "$root/jobs.tsv"
         ;;
     audit)
-        exec "$py" -u "$code/live_distill2_audit.py"
+        shift
+        exec "$py" -u "$code/live_distill2_audit.py" "$@"
         ;;
     chase)
         shift

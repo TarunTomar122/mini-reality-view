@@ -82,14 +82,16 @@ def candidates():
             offsets = [start + P.FRAMES * i for i in range((TICKS + P.FRAMES - 1) // P.FRAMES)]
             if not all(i in starts for i in offsets):
                 continue
-            path = [starts[i]["clip"] for i in offsets]
-            metas = [metadata(clip) for clip in path]
-            for off, meta in zip(offsets, metas):
-                row = starts[off]
-                names = ("clip", "scene", "cam", "start", "targets", "rigs", "delta_us", "dense_count")
-                if any(meta[key] != row[key] for key in names) or len(meta["frames"]) != P.FRAMES:
-                    raise ValueError(f"pair metadata differs from pairs2 manifest: {row['clip']}")
-            yield {"scene": scene, "clips": path, "dense": sum(m["dense_count"] for m in metas) / len(metas)}, continuous(metas)
+            yield [starts[i] for i in offsets]
+
+
+def checked_metadata(rows):
+    names = ("clip", "scene", "cam", "start", "targets", "rigs", "delta_us", "dense_count")
+    metas = [metadata(row["clip"]) for row in rows]
+    for row, meta in zip(rows, metas, strict=True):
+        if any(meta[key] != row[key] for key in names) or len(meta["frames"]) != P.FRAMES:
+            raise ValueError(f"pair metadata differs from pairs2 manifest: {row['clip']}")
+    return metas
 
 
 def trusted_pixels(alpha, moving, trust, seen):
@@ -138,30 +140,39 @@ def good_controls(rgb, cover):
 
 
 def audit():
-    traversals = list(candidates())
-    possible = [seq for seq, continuous_ok in traversals if continuous_ok]
+    possible = list(candidates())
     random.Random(0).shuffle(possible)
     # Audit twenty distinct training drives before any trajectory reaches the GPU.
     inspected, accepted, sampled, counts = [], [], set(), Counter()
-    for row in possible:
-        if row["scene"] in sampled:
+    print(f"AUDIT manifest has {len(possible)} candidates", flush=True)
+    for clips in possible:
+        scene = clips[0]["scene"]
+        if scene in sampled:
             continue
-        sampled.add(row["scene"])
+        counts["timeline_checked"] += 1
+        if not continuous(checked_metadata(clips)):
+            counts["timeline_jump"] += 1
+            continue
+        row = {"scene": scene, "clips": [c["clip"] for c in clips],
+               "dense": sum(c["dense_count"] for c in clips) / len(clips)}
         rgb, cover, _, trust = source_arrays(row["clips"], include_photo=False)
         if not good_controls(rgb, cover):
             counts["control_jump"] += 1
             continue
+        sampled.add(scene)
         fractions = [float(trusted_cells(trust[CF.chunk_ticks(k)]).mean()) for k in range(PLANES)]
         audited = row | {"fraction_by_plane": fractions}
         inspected.append(audited)
         if np.mean(fractions[21:]) >= MIN_LATE_TRUST:
             accepted.append(audited)
+        print(f"AUDIT scene={scene} checked={counts['timeline_checked']} accepted={len(inspected)} "
+              f"late_trust={np.mean(fractions[21:]):.4%}", flush=True)
         if len(inspected) == 20:
             break
     means = np.mean([r["fraction_by_plane"] for r in inspected], axis=0).tolist() if inspected else []
     passed = len(inspected) == 20 and len(accepted) >= 10 and np.mean(means[21:]) >= MIN_LATE_TRUST
-    report = dict(status="pass" if passed else "insufficient_photo_support", candidate_runs=len(traversals),
-                  continuous_runs=len(possible), rejected=counts, inspected=inspected,
+    report = dict(status="pass" if passed else "insufficient_photo_support", candidate_runs=len(possible),
+                  continuity=counts, inspected=inspected,
                   mean_photo_fraction_by_plane=means, training_sequences=accepted,
                   min_late_trust=MIN_LATE_TRUST)
     L.atomic_json(report, ROOT / "data_audit.json")

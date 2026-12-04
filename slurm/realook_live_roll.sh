@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$HOME/mini-reality-view}"
 root="$PWD/runs/realook/live_roll/832x480"
-code="$PWD/scripts_roll"
+code="${MRV_ROLL_CODE:-$PWD/scripts_roll}"
 export HF_HOME="$PWD/hf" TORCH_HOME="$PWD/hf/torch" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
 export PYTHONPATH="$code:$PWD/scripts_drift:$PWD/scripts_cft2:$PWD/scripts_realook:$PWD/scripts:$PWD"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUBLAS_WORKSPACE_CONFIG=:4096:8
@@ -40,7 +40,7 @@ case "${1:-}" in
         stage="${2:?audit or pilot}"
         name="mrv-live-roll-$stage"
         case "$stage" in
-            audit) alloc=(--time=00:25:00) ;;
+            audit) alloc=(--time=00:30:00 --exclude=saxa) ;;
             pilot)
                 [[ -s "$root/data_audit.json" ]]
                 alloc=(--gres=gpu:nvidia_rtx_a6000:1 --time=03:00:00 --requeue)
@@ -54,7 +54,8 @@ case "${1:-}" in
         queue=$(squeue -r -h -u "$USER" -o '%i %j')
         awk -v n="$name" '$2 ~ /^mrv-/ {count++} $2 == n {found=1} END {exit (count>=16 || found)}' <<< "$queue"
         touch "$root/jobs.tsv"
-        id=$(sbatch --parsable --job-name="$name" "${alloc[@]}" "$code/realook_live_roll.sh" "$stage")
+        id=$(sbatch --parsable --export="ALL,MRV_ROLL_CODE=$code" --job-name="$name" \
+            "${alloc[@]}" "$code/realook_live_roll.sh" "$stage")
         echo "SUBMITTED $name ${id%%;*}"
         printf '%s\t%s\n' "$name" "${id%%;*}" >> "$root/jobs.tsv"
         ;;

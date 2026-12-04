@@ -1,5 +1,13 @@
 [
  {
+  "when": "4 Dec, 16:56",
+  "text": "No-training fix for the frame-by-frame model: every 0.8 s we push the trusted parts of the splat input back into its memory. Late in the drive the street comes back (yellow lines, traffic, buildings; columns left to right: input, offline model, live model before, live model with the fix), and the error drops almost to the offline model's level. But it visibly snaps every 0.8 s and parked cars look rough, so it is not good enough to ship. The training fix (copy the offline model) is being prepared.",
+  "img": "figs/report_live_anchor_0234.jpg",
+  "tags": [
+   "image"
+  ]
+ },
+ {
   "when": "4 Dec, 16:44",
   "text": "Streaming our offline model with a short delay keeps the full look (left offline, right streaming). On one A6000 it is 3× too slow (2.6 s per 8 frames, live needs 0.8 s), so we are now splitting its 3 drawing passes over 3 GPUs like a conveyor belt.",
   "img": "figs/report_live_stream_0043.jpg",

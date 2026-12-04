@@ -320,6 +320,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
+  <li><time>4 Dec, 16:56 UTC</time>No-training fix for the frame-by-frame model: every 0.8 s we push the trusted parts of the splat input back into its memory. Late in the drive the street comes back (yellow lines, traffic, buildings; columns left to right: input, offline model, live model before, live model with the fix), and the error drops almost to the offline model&#x27;s level. But it visibly snaps every 0.8 s and parked cars look rough, so it is not good enough to ship. The training fix (copy the offline model) is being prepared. <span class="m">(<a href="figs/report_live_anchor_0234.jpg">picture</a>)</span></li>
   <li><time>4 Dec, 16:44 UTC</time>Streaming our offline model with a short delay keeps the full look (left offline, right streaming). On one A6000 it is 3× too slow (2.6 s per 8 frames, live needs 0.8 s), so we are now splitting its 3 drawing passes over 3 GPUs like a conveyor belt. <span class="m">(<a href="figs/report_live_stream_0043.jpg">picture</a> · <a href="videos/live_stream_0043.mp4">video</a>)</span></li>
   <li><time>4 Dec, 16:44 UTC</time>Speed: the frame-by-frame model at 832×480 is now 2× faster on one A6000 (1.33 → 0.62 s per 4 frames, 6.5 frames a second) with the same picture (left today, right fast). <span class="m">(<a href="figs/report_live_fast_0234.jpg">picture</a> · <a href="videos/live_fast_0234.mp4">video</a>)</span></li>
   <li><time>4 Dec, 16:40 UTC</time>Live model test: given good past frames it draws the right street, but when we swap its input to another drive it ignores the swap and keeps the old street. So it mostly copies its past and barely listens to the input. Next: teach it to copy our offline model (which follows the input), with practice runs where its past is deliberately wrong. <span class="m">(<a href="figs/report_live_oracle_swap.jpg">picture</a>)</span></li>
@@ -329,7 +330,6 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <li><time>4 Dec, 11:53 UTC</time>The offline renderer is done (real-looking cars, steady video), so from now on everything goes into making it live. New today: work on speeding up the frame-by-frame model at full 832×480 size (fast decoder and encoder, compiled model). Live needs 0.4 s per 4 frames; today it takes 1.3 s.</li>
   <li><time>4 Dec, 05:41 UTC</time>Overnight summary: our best renderer is the fast CausVid model at 832x480 with our car in its input: photographic, no made-up cars, no jumps, checked on four drives. The car-lesson training finished but does not fix car colours (a white trailer still comes out rusty), so it is not used. The 3D-picture step is now 6x faster (0.09 s per frame). The bigger 8,800-clip dataset is done. The live frame-by-frame model is training now. <span class="m">(<a href="figs/live3_more_0396.jpg">picture</a> · <a href="videos/live3_more_0396.mp4">video</a>)</span></li>
   <li><time>4 Dec, 03:41 UTC</time>Started training the frame-by-frame (live) model: our trained part is being taught to work frame by frame on top of the fast causal model, so it keeps the scene instead of drifting. A short 500-step test at 832, with checks at steps 250 and 500.</li>
-  <li><time>4 Dec, 01:51 UTC</time>First frame-by-frame (live-style) version: it provably never peeks at future frames, but without retraining it loses the scene, drifting into a dark empty road (right column) while our offline renderer (middle) stays sharp and correct. It also runs at about 3 frames a second, not 10. Next: train our part for frame-by-frame use and speed up the encode/decode steps. <span class="m">(<a href="figs/livecf_scene-0043_late_t0091.jpg">picture</a>)</span></li>
   </ul>
 </section>
 
@@ -339,7 +339,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 4 Dec 2026, 16:47 UTC.</p>
+  <p>Page last built 4 Dec 2026, 16:56 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

@@ -364,13 +364,13 @@ def train():
 
 
 @torch.no_grad()
-def evaluate(step):
-    path = ROOT / f"checkpoint-{step:05d}.pt"
-    root = ROOT / "eval" / f"{step:05d}"
+def evaluate(step, *, output_root=ROOT, after_render=None):
+    path = output_root / f"checkpoint-{step:05d}.pt"
+    root = output_root / "eval" / f"{step:05d}"
     root.mkdir(parents=True, exist_ok=True)
     live = D.build_live(root)
     saved = torch.load(path, map_location="cpu", weights_only=True)
-    if saved["step"] != step or saved["identity"] != json.loads((ROOT / "training_identity.json").read_text()):
+    if saved["step"] != step or saved["identity"] != json.loads((output_root / "training_identity.json").read_text()):
         raise ValueError(f"{path}: checkpoint identity differs")
     CFT.restore_lora(live.model, saved["lora"])
     del saved
@@ -408,9 +408,10 @@ def evaluate(step):
         print("EVAL", step, scene, [r["cf"]["late_covered_mae"] for r in result[scene].values()], flush=True)
     gates = {"scene-0234": 40.7, "scene-0043": 39.6}
     means = {s: float(np.mean([r["cf"]["late_covered_mae"] for r in rows.values()])) for s, rows in result.items()}
+    extra = {} if after_render is None else after_render(live, drives, ego, root)
     L.atomic_json(dict(step=step, checkpoint_sha256=L.sha256_file(path), drives=result, numeric_gate=gates,
                        two_seed_means=means, numeric_pass=all(means[s] <= gates[s] for s in gates),
-                       causality_pass=causal["pass"]), root / "report.json")
+                       causality_pass=causal["pass"], **extra), root / "report.json")
 
 
 def self_test():

@@ -2915,3 +2915,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-04 17:13 UTC on-track check: VPN/Kerberos fine. Distillation prep running (chase export 3773926 on a 2080 Ti, teacher bank 3773936 on 1g). Pipeline builder in local self-test before submitting. Round-2 encode shards 10-14 at 1.5 h. All GPU types allowed.
 
 - 2026-12-04 17:53 UTC on-track check: 5-A6000 pipeline job 3774003 running on landonia11 (31 min). Distillation: chase export 3773926 COMPLETED, teacher bank 3773936 running (1g), A6000 pilot 3774019 queued (Resources; the pipeline holds 5 A6000s on that node). Round-2 cache DONE: encode shards 10-14 + finish 3773798 COMPLETED.
+
+- 2026-12-04 18:02 UTC Distillation pilot 3774019 RUNNING on landonia11 A6000 since 18:00 (teacher bank 3773936: 16 chase + 16 matched-photo trajectories, 97 frames / 25 planes). Code 56286f2 (scripts/live_distill.py, live_distill_chase.py, slurm/realook_live_distill.sh, eval in live_roll.py). Astra reviewing it in parallel.

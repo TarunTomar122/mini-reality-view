@@ -1,5 +1,13 @@
 [
  {
+  "when": "4 Dec, 01:51",
+  "text": "First frame-by-frame (live-style) version: it provably never peeks at future frames, but without retraining it loses the scene, drifting into a dark empty road (right column) while our offline renderer (middle) stays sharp and correct. It also runs at about 3 frames a second, not 10. Next: train our part for frame-by-frame use and speed up the encode/decode steps.",
+  "img": "figs/livecf_scene-0043_late_t0091.jpg",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "3 Dec, 22:44",
   "text": "The bigger training set is being made: about 8,800 clips instead of 951, including about 1,000 night and 1,800 rain clips, from both the front and back cameras. Ready around 6am. The night and rain 3D pictures are rough (picture), so we're checking how much the model should learn from them.",
   "img": "figs/pairs2_sample_front.jpg",

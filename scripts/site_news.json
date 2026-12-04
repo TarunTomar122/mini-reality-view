@@ -1,5 +1,23 @@
 [
  {
+  "when": "4 Dec, 16:44",
+  "text": "Streaming our offline model with a short delay keeps the full look (left offline, right streaming). On one A6000 it is 3× too slow (2.6 s per 8 frames, live needs 0.8 s), so we are now splitting its 3 drawing passes over 3 GPUs like a conveyor belt.",
+  "img": "figs/report_live_stream_0043.jpg",
+  "video": "videos/live_stream_0043.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
+  "when": "4 Dec, 16:44",
+  "text": "Speed: the frame-by-frame model at 832×480 is now 2× faster on one A6000 (1.33 → 0.62 s per 4 frames, 6.5 frames a second) with the same picture (left today, right fast).",
+  "img": "figs/report_live_fast_0234.jpg",
+  "video": "videos/live_fast_0234.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "4 Dec, 16:40",
   "text": "Live model test: given good past frames it draws the right street, but when we swap its input to another drive it ignores the swap and keeps the old street. So it mostly copies its past and barely listens to the input. Next: teach it to copy our offline model (which follows the input), with practice runs where its past is deliberately wrong.",
   "img": "figs/report_live_oracle_swap.jpg",

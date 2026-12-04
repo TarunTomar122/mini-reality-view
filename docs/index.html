@@ -307,9 +307,9 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <p><b>Route 2: stream the offline model.</b> It draws 17 frames at a time and moves on 8 frames at a time, keeping what is already on screen fixed. It is just as real-looking as the offline video and shows the same street (picture: barriers, road arrows, traffic all kept); small details come out differently (for example yellow road paint drawn bolder), and road markings shimmer a little every 0.8 s. But one A6000 needs 2.6 s per 8 frames and live needs 0.8 s. The fix we are building now: run its 3 drawing passes on separate GPUs like a conveyor belt (our reviewer checked this gives exactly the same picture); with 5 A6000 GPUs the estimate is about 0.57 s per 8 frames. <a href="figs/report_live_stream_0043.jpg">Picture</a> · <a href="videos/live_stream_0043.mp4">video</a> · <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-stream.md">write-up</a>.</p>
   <figure><img src="figs/report_live_cft2_0043.jpg" alt="" loading="lazy" data-zoom><figcaption>Singapore drive. <b>Left:</b> splat input with our car. <b>Middle:</b> frame-by-frame model before training. <b>Right:</b> after 300 training steps: sharp, but it still drifts away from the input after a few seconds. <a href="videos/live_cft2_300_0043.mp4">Video</a> (2nd column: our offline model, which does follow the input).</figcaption></figure>
   </div>
-  <div class="now-item"><h3>A much bigger training set <span class="status work">clips built, preparing to train</span></h3>
+  <div class="now-item"><h3>A much bigger training set <span class="status work">ready to train</span></h3>
   <div class="facts"><div class="fact"><div class="big">8,778</div><div class="what">training clips, up from 951</div></div><div class="fact"><div class="big">1,047</div><div class="what">night clips</div></div><div class="fact"><div class="big">1,807</div><div class="what">rain clips</div></div></div>
-  <p>We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; they are prepared, and the last step that packs them for training is running.</p>
+  <p>We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; they are prepared and packed, ready for training.</p>
   <p><b>Moving cars get graded too.</b> We move a car's splats along with that car's real motion, so they land where the photo shows it, and the model can finally learn from moving traffic.</p>
   <p><b>Lidar trust.</b> The test car's laser scanner tells us which splat pixels are in the right place, and training trusts those pixels more. Lidar is only used for training, never while driving.</p>
   <p>Night and rain splat pictures are rough (dark and warped), so we are checking how much the model should learn from them. Plan: <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/DATA-more-training.md">DATA-more-training.md</a>.</p>
@@ -339,7 +339,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 4 Dec 2026, 16:56 UTC.</p>
+  <p>Page last built 4 Dec 2026, 17:53 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

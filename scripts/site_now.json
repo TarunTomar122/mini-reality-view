@@ -40,7 +40,7 @@
   {
    "title": "A much bigger training set",
    "status": "work",
-   "status_text": "clips built, preparing to train",
+   "status_text": "ready to train",
    "facts": [
     [
      "8,778",
@@ -56,7 +56,7 @@
     ]
    ],
    "paras": [
-    "We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; they are prepared, and the last step that packs them for training is running.",
+    "We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; they are prepared and packed, ready for training.",
     "<b>Moving cars get graded too.</b> We move a car's splats along with that car's real motion, so they land where the photo shows it, and the model can finally learn from moving traffic.",
     "<b>Lidar trust.</b> The test car's laser scanner tells us which splat pixels are in the right place, and training trusts those pixels more. Lidar is only used for training, never while driving.",
     "Night and rain splat pictures are rough (dark and warped), so we are checking how much the model should learn from them. Plan: <a href=\"https://github.com/TarunTomar122/mini-reality-view/blob/main/council/DATA-more-training.md\">DATA-more-training.md</a>."

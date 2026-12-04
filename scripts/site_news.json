@@ -1,5 +1,12 @@
 [
  {
+  "when": "4 Dec, 15:15",
+  "text": "Why the live model drifts: our reviewer confirmed the last training only practised the first moment of each clip. Started two tracks: quick no-training tests plus a training run that practises the later seconds, and a backup that streams our offline model with a ~1.6 s delay.",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "4 Dec, 15:09",
   "text": "Live model, blur-fix test (300 steps): the blur is fixed (as sharp as before training), but the drift is not. After a few seconds the frame-by-frame model still ignores the splat input and draws a generic street. Likely cause: training only covered the first moment of each clip. Next: our reviewer picks the fix.",
   "img": "figs/report_live_cft2_0043.jpg",

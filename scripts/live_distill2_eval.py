@@ -119,8 +119,8 @@ def evaluate(step, ckpt_root, out_root):
             ticks = np.linspace(0, len(rgb) - 1, 7, dtype=int)
             D.grid(root / f"{scene}.png", [("Control", seen), ("CausVid teacher", causvid[scene]),
                                            (f"Update {step}", frames)], ticks, f"held-out {scene} | seed {SEED}")
-            print("HELDOUT_DRIVE", step, scene, json.dumps({k: v["late_covered_mae"]
-                                                            for k, v in report["drives"][scene].items()}), flush=True)
+            print("HELDOUT_DRIVE", step, scene, json.dumps({k: report["drives"][scene][k]["late_covered_mae"]
+                                                            for k in ("student", "causvid")} | report["drives"][scene]["shadow_contrast"]), flush=True)
             L.atomic_json(report, root / "partial.json")
             marker.touch()   # keep the claim fresh during a long eval
         # One crop sheet of the area under our car: a late tick per drive, CausVid next to the student.

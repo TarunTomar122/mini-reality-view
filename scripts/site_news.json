@@ -1,5 +1,14 @@
 [
  {
+  "when": "4 Dec, 20:34",
+  "text": "Breakthrough for the one-frame-at-a-time model: after 150 steps of learning to copy our offline model, it follows the input through the whole drive (columns: input, offline model, before training, after 150 steps). It passes all three tests: input-swap, late-drive error (29 and 28, better than the 40 target) and the look check. Still softer than the offline model.",
+  "img": "figs/report_live_distill150_0234.jpg",
+  "video": "videos/live_distill150_0234.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "4 Dec, 18:33",
   "text": "Started the first full live run: six real car cameras in at 10 frames a second, the 3D splat step live on its own GPU, then the 5-GPU conveyor belt, then the screen. It measures the true camera-to-screen delay.",
   "tags": [

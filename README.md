@@ -66,7 +66,7 @@ bash slurm/realook_live3.sh submit more scene-0396,scene-0285
 |---|---|
 | Real-looking cars | ✅ Done: photographic, no invented cars, checked on 4 drives |
 | Steady video | ✅ Done: no jumps between clips |
-| Live at 10 fps | 🔧 3D step now 90 ms/frame ([write-up](council/fast-frontend.md)). A frame-by-frame version is being trained; today it runs about 1 s/frame offline |
+| Live at 10 fps (the only goal now) | 🔧 3D step now 90 ms/frame ([write-up](council/fast-frontend.md)). Frame-by-frame model: a fix for its blur is in test, and speed-up work at 832 has started (1.3 s per 4 frames today, live needs 0.4 s) |
 
 Left to fix: neighbouring parked cars sometimes merge, painted lettering turns to scribbles, people get lost now and
 then. Next training data: 8,778 clips from nuScenes (front and back cameras, night and rain), plan in

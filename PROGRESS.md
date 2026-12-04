@@ -2881,3 +2881,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - **04 Dec 10:19 UTC** Check: cft2 pilot 3773035 waiting for an A6000 (estimated start 13:12); round-2 prep 6 shards still running. README and site now spell out training (front-camera-view splats vs the real frame) vs final use (chase-view splats), with the docs/figs/train_vs_use.jpg figure.
 
 - 2026-12-04 11:30 UTC on-track check: live-training fix test (cft2 pilot 3773035) still waiting for an A6000, estimated start 13:12. Round-2 prep: 9/15 shards done, 6 running at about 375-430 of ~585 clips each, so roughly 1 h left; the encode job starts automatically after that.
+
+- 2026-12-04 11:53 UTC on-track check: no builders were running. The offline renderer is closed (owner); live is the only goal. Started Opus 5.5 high builder "live speed at 832" (fast decoder/encoder, merged LoRA, compile, cheaper KV commit; target 400 ms per 4-frame chunk on an A6000, from 1323 ms). cft2 pilot 3773035 still pending (estimated start 13:12); round-2 prep 6 shards about 2/3 done.

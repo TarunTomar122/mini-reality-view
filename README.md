@@ -64,7 +64,7 @@ bash slurm/realook_live3.sh submit more scene-0396,scene-0285
 |---|---|
 | Real-looking cars | ✅ Done: photographic, no invented cars, checked on 4 drives |
 | Steady video | ✅ Done: no jumps between clips |
-| Live at 10 fps | ✅ Works on 5 A6000 GPUs: 0.57 s per 8 new frames (10 fps needs 0.8 s), 3.2 s camera to screen, same look as offline ([write-up](council/live-stream.md), `scripts/live_stream.py`). Next: fewer GPUs, less delay; the one-frame-at-a-time model now follows its input after 150 training steps (copying the offline model), still softer ([speed](council/live-speed-832.md), [drift](council/live-drift.md)) |
+| Live at 10 fps | ✅ Works end to end on 6 A6000 GPUs: six camera images in at 10 Hz → live 3D splats (0.09 s) → our model on a 5-GPU conveyor belt; 3.4 s camera to screen, same look as offline ([write-up](council/live-e2e.md), [pipeline](council/live-stream.md)). Next: fewer GPUs, less delay; the one-frame-at-a-time model follows its input after training and is being scaled up ([drift](council/live-drift.md)) |
 
 Left to fix: neighbouring parked cars sometimes merge, painted lettering turns to scribbles, people get lost now and
 then. Next training data: 8,778 clips from nuScenes (front and back cameras, night and rain), plan in

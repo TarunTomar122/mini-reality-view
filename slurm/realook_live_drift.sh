@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$HOME/mini-reality-view}"
 root="$PWD/runs/realook/live_drift"
-code="$PWD/scripts_drift"
+code="${MRV_DRIFT_CODE:-$PWD/scripts_drift}"
 export HF_HOME="$PWD/hf" TORCH_HOME="$PWD/hf/torch" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
 export PYTHONPATH="$code:$PWD/scripts_cft2:$PWD/scripts_realook:$PWD/scripts:$PWD"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUBLAS_WORKSPACE_CONFIG=:4096:8
@@ -31,7 +31,8 @@ if [[ ${1:-} == submit ]]; then
     queue=$(squeue -r -h -u "$USER" -o '%i %j')
     awk -v n="$name" '$2 ~ /^mrv-/ {count++} $2 == n {found=1} END {exit (count>=16 || found)}' <<< "$queue"
     touch "$root/jobs.tsv"
-    id=$(sbatch --parsable --job-name="$name" --gres=gpu:h200_1g.18gb:1 --time=02:00:00 \
+    id=$(sbatch --parsable --export="ALL,MRV_DRIFT_CODE=$code" --job-name="$name" \
+        --gres=gpu:h200_1g.18gb:1 --time=02:00:00 \
         "$code/realook_live_drift.sh" "$@")
     echo "SUBMITTED $name ${id%%;*}"
     printf '%s\t%s\n' "$name" "${id%%;*}" >> "$root/jobs.tsv"

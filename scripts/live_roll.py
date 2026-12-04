@@ -230,8 +230,9 @@ def train():
     warm = torch.load(path0, map_location="cpu", weights_only=True)
     if warm["step"] != 0 or any(warm["identity"].get(k) != v for k, v in expected.items()):
         raise ValueError("cft2 update-0 checkpoint identity differs")
-    CFT.restore_lora(teacher.model, warm["lora"])
-    CFT.restore_lora(student.model, warm["lora"])
+    warm_weights = warm["lora"]
+    CFT.restore_lora(teacher.model, warm_weights)
+    CFT.restore_lora(student.model, warm_weights)
     del warm
     student.model.train()
     student.model.enable_gradient_checkpointing()
@@ -277,13 +278,14 @@ def train():
             raise SystemExit(75)
         if result["reserved_gib"] >= torch.cuda.get_device_properties(0).total_memory / 2**30 - 1:
             raise RuntimeError(f"memory probe lacks 1 GiB of headroom: {result['reserved_gib']:.2f} GiB reserved")
-        CFT.restore_lora(student.model, {k: p for k, p in teacher.model.named_parameters() if ".lora_" in k})
+        CFT.restore_lora(student.model, warm_weights)
         del probe_optim
         L.atomic_json(result | {"status": "pass", "identity": identity}, memory)
         print("MEMORY_PROBE", json.dumps(result), flush=True)
     gate = json.loads(memory.read_text())
     if gate["status"] != "pass" or gate["identity"] != identity or gate["gpu"] != L.gpu_label(CFT.DEVICE):
         raise RuntimeError("memory probe identity differs from the requested run")
+    del warm_weights
 
     def save(path, step):
         save_checkpoint(path, params, optimizer, step, identity, rng, generator)
@@ -397,7 +399,16 @@ def self_test():
     assert good_controls(rgb, mask)
     rgb[P.FRAMES:] = 255
     assert not good_controls(rgb, mask)
-    print("SELFTEST PASS temporal trust and join rejection", flush=True)
+    eye = np.eye(4).tolist()
+    frames = [dict(t_us=2_000_000 + k * 83_333, s_us=k * 83_333, origin_to_world=eye, cam_to_ego=eye)
+              for k in range(6 * P.FRAMES)]
+    rigs = [{cam: f"{cam}-{k}" for cam in P.CAMS} for k in range(len(frames))]
+    metas = [dict(frames=frames[i:i + P.FRAMES], rigs=rigs[i:i + P.FRAMES])
+             for i in range(0, len(frames), P.FRAMES)]
+    assert continuous(metas)
+    frames[P.FRAMES]["s_us"] = frames[P.FRAMES - 1]["s_us"]
+    assert not continuous(metas)
+    print("SELFTEST PASS temporal trust, source timestamps and join rejection", flush=True)
 
 
 def main():

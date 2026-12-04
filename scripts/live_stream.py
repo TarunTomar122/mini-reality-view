@@ -221,18 +221,28 @@ class Forward:
                 b._compiled_call_impl = None
 
     @torch.no_grad()
-    def set_merge(s):
-        if not s.merged:
-            from peft.tuners.tuners_utils import BaseTunerLayer
-            for m in s.model.modules():
-                if isinstance(m, BaseTunerLayer):
-                    m.merge()
-            s.merged = True
+    def set_merge(s, on=True):
+        """merge the LoRA into the base weights, or undo it EXACTLY (the base weights saved on the CPU are restored:
+        peft's unmerge is not bit-exact in bf16), so a merged arm never leaks into a later unmerged one"""
+        if on == s.merged:
+            return
+        from peft.tuners.tuners_utils import BaseTunerLayer
+        layers = [m for m in s.model.modules() if isinstance(m, BaseTunerLayer)]
+        if on:
+            s.saved_base = [m.get_base_layer().weight.detach().to("cpu", copy=True) for m in layers]
+            for m in layers:
+                m.merge()
+        else:
+            for m in layers:
+                m.unmerge()
+            for m, w in zip(layers, s.saved_base):
+                m.get_base_layer().weight.copy_(w)
+            s.saved_base = None
+        s.merged = on
 
     def configure(s, spec):
         s.set_compile(spec["cdit"])
-        if spec["merge"]:
-            s.set_merge()
+        s.set_merge(spec["merge"])
         key = (spec["cdit"], s.merged)
         for k in list(s.graphs):
             if k != key:
@@ -435,6 +445,17 @@ def drive(scene, sprite):
     return dict(n=n, selected=d["selected"], windows=E.joined_inputs(rgb, coverage), ticks=d["raw"]["ticks"].tolist())
 
 
+def control_digest(dv):
+    """the control frames + coverage the windows hold (so a re-rendered control never reuses old timings)"""
+    import hashlib
+
+    h = hashlib.sha256(json.dumps(dv["ticks"]).encode())
+    for rgb, cov in dv["windows"]:
+        h.update(rgb.tobytes())
+        h.update(np.packbits(cov).tobytes())
+    return h.hexdigest()
+
+
 def identity(scene, variant, m):
     return {"scene": scene, "variant": variant, "arm": ARM, "noise_sha256": m["noise_sha"],
             "checkpoint_sha256": m["checkpoint_sha"], "causvid_sha256": L.CAUSVID_SHA256, "dtype": str(m["dtype"]),
@@ -558,8 +579,11 @@ def bench(a):
     compiled_vae = {}
     for name in a.arms:
         spec = LEVERS[name]
-        if name in arms and "error" not in arms[name] and name != "exact":
-            print(f"REUSED {name}", flush=True)
+        key = {"spec": spec, "variant": a.variant, "scene": BENCH_SCENE, "advances": a.advances, "gpu": gpu,
+               "code": L.sha256_file(Path(__file__)), "egoctl_code": L.sha256_file(Path(E.__file__)),
+               "control": control_digest(dv)}
+        if name in arms and arms[name].get("key") == key and "error" not in arms[name]:
+            print(f"REUSED {name}", flush=True)   # only when every setting, the code, GPU and variant match
             continue
         try:
             torch.backends.cudnn.benchmark = spec["bench"]
@@ -577,9 +601,9 @@ def bench(a):
             decoder = tae_dec if spec["dec"] == "tae" else wan_dec
             torch.cuda.reset_peak_memory_stats(device)
             t0 = perf_counter()
-            stream_drive(fwd, encoder, decoder, windows, m["noise"], 0, "renoise", limit=WARM_ADVANCES)
+            stream_drive(fwd, encoder, decoder, windows, m["noise"], 0, a.variant, limit=WARM_ADVANCES)
             warm = perf_counter() - t0
-            shown, rows, _ = stream_drive(fwd, encoder, decoder, windows, m["noise"], 0, "renoise", limit=a.advances)
+            shown, rows, _ = stream_drive(fwd, encoder, decoder, windows, m["noise"], 0, a.variant, limit=a.advances)
             if L.STOP:
                 break
             frames = np.stack(shown)
@@ -595,7 +619,8 @@ def bench(a):
                 mse = float((diff ** 2).mean())
                 vs = {"identical": bool(mse == 0), "mae": float(np.abs(diff).mean()),
                       "psnr_db": float(10 * np.log10(255 ** 2 / mse)) if mse else None}
-            arms[name] = {"spec": spec, "what": describe(spec), "warmup_s": warm, "rows": rows,
+            arms[name] = {"spec": spec, "key": key, "variant": a.variant, "what": describe(spec), "warmup_s": warm,
+                          "rows": rows,
                           "vs_exact": vs, "peak_gib": torch.cuda.max_memory_allocated(device) / 2**30,
                           "graph_check_max_abs": dict(fwd.graph_check)} | timing_block(rows)
             t = arms[name]
@@ -615,12 +640,15 @@ def bench(a):
 
 # ------------------------------------------------------------------------------------------------------------ report
 def frame_change(frames, selected):
-    """mean |frame i+1 - frame i| over consecutive accepted ticks, by phase i % 8"""
-    out = {}
-    for i in range(len(frames) - 1):
-        if selected[i] and selected[i + 1]:
-            out.setdefault(i % STRIDE, []).append(float(np.abs(frames[i + 1].astype(np.float32) - frames[i]).mean()))
-    return {p: float(np.mean(v)) for p, v in sorted(out.items())}
+    """[(i, mean |frame i+1 - frame i|)] over consecutive accepted ticks"""
+    return [(i, float(np.abs(frames[i + 1].astype(np.float32) - frames[i]).mean()))
+            for i in range(len(frames) - 1) if selected[i] and selected[i + 1]]
+
+
+def is_seam(i):
+    """transition i -> i+1 crosses a real advance boundary: frame 8k+8 (last frozen) -> 8k+9 (first new), k >= 1. The
+    transitions 0->1 and 8->9 sit inside the startup window and are not seams."""
+    return i >= FRAMES - 1 and (i - (FRAMES - 1)) % STRIDE == 0
 
 
 def sharpness(frames, selected):
@@ -630,10 +658,16 @@ def sharpness(frames, selected):
 
 
 def video_metrics(frames, selected, ref=None):
-    by_phase = frame_change(frames, selected)
-    other = [v for p, v in by_phase.items() if p != 0]
-    out = {"flicker": float(np.mean(list(by_phase.values()))), "change_by_phase": by_phase,
-           "seam_change": by_phase.get(0), "seam_over_median_other": by_phase.get(0, 0) / max(np.median(other), 1e-9),
+    rows = frame_change(frames, selected)
+    seam = [c for i, c in rows if is_seam(i)]
+    other = [c for i, c in rows if not is_seam(i)]
+    by_phase = {}
+    for i, c in rows:
+        by_phase.setdefault(i % STRIDE, []).append(c)
+    out = {"flicker": float(np.mean([c for _, c in rows])),
+           "change_by_phase": {p: float(np.mean(v)) for p, v in sorted(by_phase.items())},
+           "seam_change": float(np.mean(seam)) if seam else None, "other_change": float(np.mean(other)),
+           "seams": len(seam), "seam_over_other": float(np.mean(seam) / max(np.mean(other), 1e-9)) if seam else None,
            "sharpness": sharpness(frames, selected)}
     if ref is not None:
         d = frames[selected].astype(np.float32) - ref[selected].astype(np.float32)
@@ -699,7 +733,7 @@ def report(a):
             q = metrics[f"{variant}_{scene}"]
             print(f"QUALITY {variant} {scene}: vs offline MAE {q['mae_vs_offline']:.2f} PSNR {q['psnr_vs_offline_db']:.1f}; "
                   f"flicker {q['flicker']:.2f} (offline {metrics[f'offline_{scene}']['flicker']:.2f}); seam/other "
-                  f"{q['seam_over_median_other']:.2f} (offline {metrics[f'offline_{scene}']['seam_over_median_other']:.2f});"
+                  f"{q['seam_over_other']:.2f} (offline {metrics[f'offline_{scene}']['seam_over_other']:.2f});"
                   f" sharpness {q['sharpness']:.2f} (offline {metrics[f'offline_{scene}']['sharpness']:.2f})", flush=True)
             name = f"{scene}_offline_vs_streaming_{variant}"
             rl = "Streaming" if variant == a.variants[0] else f"Streaming ({variant})"
@@ -762,7 +796,7 @@ def write_summary(root, timing):
                   "|---|---|---|---|---|---|"]
         for name, q in timing["quality"].items():
             lines.append(f"| {name} | {q.get('mae_vs_offline', 0):.2f} | {q.get('psnr_vs_offline_db', 0):.1f} | "
-                         f"{q['flicker']:.2f} | {q['seam_over_median_other']:.2f} | {q['sharpness']:.2f} |")
+                         f"{q['flicker']:.2f} | {q['seam_over_other']:.2f} | {q['sharpness']:.2f} |")
     (root / "summary.md").write_text("\n".join(lines) + "\n")
 
 
@@ -885,6 +919,7 @@ def main():
     parser.add_argument("--variants", type=csv(VARIANTS), default=list(VARIANTS))
     parser.add_argument("--arms", type=csv(LEVERS), default=list(LEVERS))
     parser.add_argument("--advances", type=int, default=None, help="bench: advances per arm (default: whole drive)")
+    parser.add_argument("--variant", choices=VARIANTS, default="replay", help="bench: the streaming variant timed")
     a = parser.parse_args()
     if a.stage == "self-test":
         L.DEVICE = "cpu"

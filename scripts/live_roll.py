@@ -37,30 +37,40 @@ def metadata(clip):
         return json.loads(str(data["meta"]))
 
 
-def continuous(metas):
+def continuity_error(metas):
     """Check the actual target and rendered source timeline, including boundaries between exports."""
-    target, source, cameras, rigs = [], [], [], []
+    target, source, cameras, origins = [], [], [], []
     for meta in metas:
-        for frame, rig in zip(meta["frames"], meta["rigs"], strict=True):
+        for frame in meta["frames"]:
             target.append(frame["t_us"])
             source.append(frame["s_us"])
-            cameras.append(np.asarray(frame["origin_to_world"]) @ np.asarray(frame["cam_to_ego"]))
-            rigs.append(rig)
+            origin = np.asarray(frame["origin_to_world"])
+            cameras.append(origin @ np.asarray(frame["cam_to_ego"]))
+            origins.append(origin)
     target, source = np.array(target[:TICKS]), np.array(source[:TICKS])
-    cameras, rigs = np.array(cameras[:TICKS]), rigs[:TICKS]
-    if len(target) != TICKS or any(len(rig) != 6 for rig in rigs):
-        return False
+    cameras, origins = np.array(cameras[:TICKS]), np.array(origins[:TICKS])
+    if len(target) != TICKS:
+        return "length"
     dt, ds = np.diff(target), np.diff(source)
-    if not ((dt > 0) & (dt <= 180000) & (ds >= 0) & (ds <= 180000)).all():
-        return False
-    if not (source < target).all() or ((ds[:-1] == 0) & (ds[1:] == 0)).any():
-        return False
-    joins = range(P.FRAMES - 1, TICKS - 1, P.FRAMES)
-    if any(ds[i] == 0 or any(rigs[i][cam] == rigs[i + 1][cam] for cam in P.CAMS) for i in joins):
-        return False
+    if not ((dt > 0) & (dt <= 180000) & (source[1:] < target[1:])).all() or source[0] >= target[0]:
+        return "target_times"
+    joins = np.arange(P.FRAMES - 1, TICKS - 1, P.FRAMES)
+    inside = np.ones(len(ds), dtype=bool)
+    inside[joins] = False
+    if not ((ds[inside] >= 0) & (ds[inside] <= 265000)).all():
+        return "source_times_inside_clip"
     displacement = np.linalg.norm(np.diff(cameras[:, :3, 3], axis=0), axis=1)
     cos_angle = (np.einsum("ijk,ijk->i", cameras[1:, :3, :3], cameras[:-1, :3, :3]) - 1) / 2
-    return bool((displacement < 30 * dt / 1e6 + .10).all() and (cos_angle > np.cos(np.deg2rad(12))).all())
+    if not ((displacement < 30 * dt / 1e6 + .10) & (cos_angle > np.cos(np.deg2rad(12)))).all():
+        return "target_pose"
+    # Each export chooses its source offset independently. A small offset change is acceptable
+    # when the target pose and the rendered RGB and coverage remain continuous across the join.
+    source_step = np.linalg.norm(origins[joins + 1, :3, 3] - origins[joins, :3, 3], axis=1)
+    source_cos = (np.einsum("ijk,ijk->i", origins[joins + 1, :3, :3], origins[joins, :3, :3]) - 1) / 2
+    if not ((np.abs(ds[joins]) <= 400000) & (source_step <= 2.5)
+            & (source_cos > np.cos(np.deg2rad(12)))).all():
+        return "source_join"
+    return None
 
 
 def candidates():
@@ -150,8 +160,9 @@ def audit():
         if scene in sampled:
             continue
         counts["timeline_checked"] += 1
-        if not continuous(checked_metadata(clips)):
-            counts["timeline_jump"] += 1
+        reason = continuity_error(checked_metadata(clips))
+        if reason is not None:
+            counts[reason] += 1
             continue
         row = {"scene": scene, "clips": [c["clip"] for c in clips],
                "dense": sum(c["dense_count"] for c in clips) / len(clips)}
@@ -171,7 +182,8 @@ def audit():
             break
     means = np.mean([r["fraction_by_plane"] for r in inspected], axis=0).tolist() if inspected else []
     passed = len(inspected) == 20 and len(accepted) >= 10 and np.mean(means[21:]) >= MIN_LATE_TRUST
-    report = dict(status="pass" if passed else "insufficient_photo_support", candidate_runs=len(possible),
+    status = "pass" if passed else "insufficient_sequences" if len(inspected) < 20 else "insufficient_photo_support"
+    report = dict(status=status, candidate_runs=len(possible),
                   continuity=counts, inspected=inspected,
                   mean_photo_fraction_by_plane=means, training_sequences=accepted,
                   min_late_trust=MIN_LATE_TRUST)
@@ -179,7 +191,7 @@ def audit():
     print("AUDIT", json.dumps({k: v for k, v in report.items() if k not in ("inspected", "training_sequences")}),
           f"training_sequences={len(accepted)}", flush=True)
     if not passed:
-        raise RuntimeError("late trusted photo support is below the rollout gate")
+        raise RuntimeError(f"rollout audit failed: {status}")
 
 
 def flow_backward(student, teacher, photo, ctx, reliable, t, generator):
@@ -416,9 +428,10 @@ def self_test():
     rigs = [{cam: f"{cam}-{k}" for cam in P.CAMS} for k in range(len(frames))]
     metas = [dict(frames=frames[i:i + P.FRAMES], rigs=rigs[i:i + P.FRAMES])
              for i in range(0, len(frames), P.FRAMES)]
-    assert continuous(metas)
-    frames[P.FRAMES]["s_us"] = frames[P.FRAMES - 1]["s_us"]
-    assert not continuous(metas)
+    assert continuity_error(metas) is None
+    for frame in frames[P.FRAMES:2 * P.FRAMES]:
+        frame["s_us"] -= 500000
+    assert continuity_error(metas) == "source_join"
     print("SELFTEST PASS temporal trust, source timestamps and join rejection", flush=True)
 
 

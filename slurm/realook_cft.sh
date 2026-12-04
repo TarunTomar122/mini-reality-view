@@ -2,6 +2,7 @@
 # Run from ~/mini-reality-view. Deploy this file and the CFT Python files into scripts_cft.
 # bash scripts_cft/realook_cft.sh submit probe 1g [832x480|512x288]
 # bash scripts_cft/realook_cft.sh submit pilot 1g [832x480|512x288]
+# If only one Slurm slot is free, use submit train and run watch TRAIN_ID TARGET WH on the login host.
 # For an OOM or over-budget 1g probe, run the same commands with a6000.
 #SBATCH --partition=Teaching
 #SBATCH --output=logs/%x-%j.out
@@ -124,16 +125,20 @@ case "$mode" in
                 id=$(submit probe run "$prefix-probe-$target" 00:40:00)
                 echo "PROBE $id"
                 ;;
-            pilot)
+            pilot|train)
                 if [[ ! -s "$probe/memory.json" ]] || ! "$python" -I -c \
                     'import json,sys; sys.exit(json.load(open(sys.argv[1]))["status"] != "pass")' "$probe/memory.json"; then
                     echo "No passing memory check at $probe/memory.json" >&2
                     exit 4
                 fi
-                id=$(submit train run "$prefix-train" 04:00:00 2)
+                slots=1
+                if [[ "$2" == pilot ]]; then slots=2; fi
+                id=$(submit train run "$prefix-train" 04:00:00 "$slots")
                 echo "TRAIN $id"
-                wid=$(submit watch "$id" "$prefix-watch" 12:00:00)
-                echo "WATCH $wid"
+                if [[ "$2" == pilot ]]; then
+                    wid=$(submit watch "$id" "$prefix-watch" 12:00:00)
+                    echo "WATCH $wid"
+                fi
                 ;;
             *) exit 2 ;;
         esac

@@ -1,23 +1,23 @@
 {
- "updated": "4 Dec, 16:44 UTC",
- "intro": "The offline renderer is finished. All work now goes into making it live, on two routes at once: teach the frame-by-frame model to follow its input, and stream the offline model itself with a short delay.",
+ "updated": "4 Dec, 18:05 UTC",
+ "intro": "It runs live: 10 frames a second at full 832×480 size, with the same real look as our offline video, about 3 seconds behind the cameras, on 5 GPUs. Next: fewer GPUs and less delay.",
  "items": [
   {
-   "title": "Making it live, 10 frames a second",
-   "status": "work",
-   "status_text": "in progress",
+   "title": "Live at 10 frames a second: working (on 5 GPUs)",
+   "status": "done",
+   "status_text": "works, 3 s delay",
    "facts": [
     [
-     "552 → 90 ms",
-     "the 3D step, per frame, on one A6000 GPU (6× faster)"
+     "0.57 s",
+     "per 8 new frames (needs 0.8 s for 10 fps), 30% to spare"
     ],
     [
-     "≈1 s",
-     "per frame for our offline renderer today"
+     "3.2 s",
+     "from camera to screen"
     ],
     [
-     "100 ms",
-     "per frame is the live target (10 fps)"
+     "5 GPUs",
+     "A6000s: 1 reads the input, 3 draw, 1 turns it into pixels"
     ]
    ],
    "paras": [
@@ -32,7 +32,7 @@
     "<b>The blur fix works, but the drift is still there.</b> The 300-step test finished. The picture no longer turns to blur: it is as sharp as before training. But after a few seconds the frame-by-frame model still stops following the splat input and draws its own generic street (picture below: barriers, road arrows and buildings are in the input but not in its output), while our offline model follows the input. Our reviewer checked the code and confirmed why: all 300 training steps only practised the very first moment of a clip, so the model never practised the later seconds, where its own earlier frames start to disagree with the input. <b>Next, two tracks at once:</b> (1) quick tests without training (remember less of the past, trust its own frames less), then a training run that rolls the model forward 10 seconds on its own and corrects it at several points along the way; (2) a backup: stream our offline model, which already looks right, with a short delay (about 1.6 s) and check that it keeps up at 10 frames a second.",
     "<b>A key test: does the live model actually look at its input?</b> We gave it good past frames (from our offline model) and it drew the right street again. Then we swapped its current input to a completely different drive, and it kept drawing the old street. So it mostly copies its own past and barely listens to the input. Training it on more of its own past would not fix that, so we are now teaching it to copy our offline model, which does follow the input, including practice runs where its past is deliberately wrong so the input is the only thing that helps. <a href=\"figs/report_live_oracle_swap.jpg\">Picture of the test</a>.",
     "<b>Speed at full size (832×480), frame-by-frame model:</b> 1.33 s → 0.62 s per 4 frames on one A6000 (3.0 → 6.5 frames a second) with the same picture: pre-recorded GPU work, compiled model, our add-on built into the weights, a small fast decoder. Live needs 0.4 s. Write-up: <a href=\"https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-speed-832.md\">live-speed-832.md</a>.",
-    "<b>Route 2: stream the offline model.</b> It draws 17 frames at a time and moves on 8 frames at a time, keeping what is already on screen fixed. It is just as real-looking as the offline video and shows the same street (picture: barriers, road arrows, traffic all kept); small details come out differently (for example yellow road paint drawn bolder), and road markings shimmer a little every 0.8 s. But one A6000 needs 2.6 s per 8 frames and live needs 0.8 s. The fix we are building now: run its 3 drawing passes on separate GPUs like a conveyor belt (our reviewer checked this gives exactly the same picture); with 5 A6000 GPUs the estimate is about 0.57 s per 8 frames. <a href=\"figs/report_live_stream_0043.jpg\">Picture</a> · <a href=\"videos/live_stream_0043.mp4\">video</a> · <a href=\"https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-stream.md\">write-up</a>."
+    "<b>How we made it live: stream the offline model on a conveyor belt.</b> The model draws 17 frames at a time and moves on 8 at a time, keeping what is already on screen fixed. Its 3 drawing passes run on 3 different GPUs like a conveyor belt, with one more GPU reading the input and one turning the result into pixels. Each GPU needs about 0.5 s per 8 frames, so together they keep up with the cameras with 30% to spare. The output is exactly the same, pixel for pixel, as running everything on one GPU. Remaining flaws: road markings shimmer a little every 0.8 s, and one short faint streak on the Singapore drive. <a href=\"figs/report_live_pipeline_0234.jpg\">Picture</a> · videos: <a href=\"videos/live_pipeline_0234.mp4\">Boston</a>, <a href=\"videos/live_pipeline_0043.mp4\">Singapore</a> · <a href=\"https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-stream.md\">write-up</a>."
    ],
    "img2": "figs/report_live_cft2_0043.jpg",
    "caption2": "Singapore drive. <b>Left:</b> splat input with our car. <b>Middle:</b> frame-by-frame model before training. <b>Right:</b> after 300 training steps: sharp, but it still drifts away from the input after a few seconds. <a href=\"videos/live_cft2_300_0043.mp4\">Video</a> (2nd column: our offline model, which does follow the input)."

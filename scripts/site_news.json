@@ -1,5 +1,12 @@
 [
  {
+  "when": "4 Dec, 22:36",
+  "text": "One-frame-at-a-time model after 300 training steps: about the same as at 150. It still follows the input through the whole drive and passes the tests, but the error went slightly up (32 and 31 vs 29 and 28 at step 150) and our car still floats (no shadow). The bigger run with 128 practice drives and a shadow fix is being prepared.",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "4 Dec, 20:40",
   "text": "Preparing the next, bigger training run for the one-frame-at-a-time model: 128 practice drives instead of 16, 8 new test drives it has never seen, and fixes for the 'floating car' (no shadow under our car) and small details getting lost.",
   "tags": [

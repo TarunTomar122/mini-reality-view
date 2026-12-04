@@ -321,6 +321,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
+  <li><time>4 Dec, 22:36 UTC</time>One-frame-at-a-time model after 300 training steps: about the same as at 150. It still follows the input through the whole drive and passes the tests, but the error went slightly up (32 and 31 vs 29 and 28 at step 150) and our car still floats (no shadow). The bigger run with 128 practice drives and a shadow fix is being prepared.</li>
   <li><time>4 Dec, 20:40 UTC</time>Preparing the next, bigger training run for the one-frame-at-a-time model: 128 practice drives instead of 16, 8 new test drives it has never seen, and fixes for the &#x27;floating car&#x27; (no shadow under our car) and small details getting lost.</li>
   <li><time>4 Dec, 20:34 UTC</time>Breakthrough for the one-frame-at-a-time model: after 150 steps of learning to copy our offline model, it follows the input through the whole drive (columns: input, offline model, before training, after 150 steps). It passes all three tests: input-swap, late-drive error (29 and 28, better than the 40 target) and the look check. Still softer than the offline model. <span class="m">(<a href="figs/report_live_distill150_0234.jpg">picture</a> · <a href="videos/live_distill150_0234.mp4">video</a>)</span></li>
   <li><time>4 Dec, 18:33 UTC</time>Started the first full live run: six real car cameras in at 10 frames a second, the 3D splat step live on its own GPU, then the 5-GPU conveyor belt, then the screen. It measures the true camera-to-screen delay.</li>
@@ -330,7 +331,6 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <li><time>4 Dec, 16:44 UTC</time>Streaming our offline model with a short delay keeps the full look (left offline, right streaming). On one A6000 it is 3× too slow (2.6 s per 8 frames, live needs 0.8 s), so we are now splitting its 3 drawing passes over 3 GPUs like a conveyor belt. <span class="m">(<a href="figs/report_live_stream_0043.jpg">picture</a> · <a href="videos/live_stream_0043.mp4">video</a>)</span></li>
   <li><time>4 Dec, 16:44 UTC</time>Speed: the frame-by-frame model at 832×480 is now 2× faster on one A6000 (1.33 → 0.62 s per 4 frames, 6.5 frames a second) with the same picture (left today, right fast). <span class="m">(<a href="figs/report_live_fast_0234.jpg">picture</a> · <a href="videos/live_fast_0234.mp4">video</a>)</span></li>
   <li><time>4 Dec, 16:40 UTC</time>Live model test: given good past frames it draws the right street, but when we swap its input to another drive it ignores the swap and keeps the old street. So it mostly copies its past and barely listens to the input. Next: teach it to copy our offline model (which follows the input), with practice runs where its past is deliberately wrong. <span class="m">(<a href="figs/report_live_oracle_swap.jpg">picture</a>)</span></li>
-  <li><time>4 Dec, 15:15 UTC</time>Why the live model drifts: our reviewer confirmed the last training only practised the first moment of each clip. Started two tracks: quick no-training tests plus a training run that practises the later seconds, and a backup that streams our offline model with a ~1.6 s delay.</li>
   </ul>
 </section>
 
@@ -340,7 +340,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 4 Dec 2026, 20:40 UTC.</p>
+  <p>Page last built 4 Dec 2026, 22:36 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

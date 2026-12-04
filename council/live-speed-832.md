@@ -1,7 +1,7 @@
 # Live video model speed at 832x480
 
 4 Dec 2026. Code: `scripts/live_fast.py` (+ `scripts/taehv.py`, `slurm/realook_livefast.sh`), deployed on the cluster in
-`scripts_livefast/`. Results: `runs/realook/live_fast/{a6000,1g,1g_levers}/` (pulled to `pulled/realook/live_fast/`).
+`scripts_livefast/`. Results: `runs/realook/live_fast/{a6000,1g,1g_levers,1g_diag}/` (pulled to `pulled/realook/live_fast/`).
 
 ## What was measured
 
@@ -22,8 +22,8 @@ Target: 400 ms per chunk = 10 fps on one A6000. Start: 1328 ms = 3.0 fps.
 ## Result in one line
 
 **On an A6000: 1328 -> 620 ms per chunk, 3.0 -> 6.5 fps at 832x480, with no visible loss in quality** (stack
-`safe2_merge_ovl2`). 10 fps is not reached. On an h200_1g slice the same quality-safe stack runs at 2048 ms (2.0 fps); the
-slice is memory-starved at 832 (see below).
+`safe2_merge_ovl2`). 10 fps is not reached. **On an h200_1g slice: 5178 -> 1128 ms, 0.8 -> 3.5 fps** (stack `safe1g`:
+the same levers but today's eager Wan encoder, because compiled it does not fit the slice's 16 GB well).
 
 ## A6000 table (RTX A6000, 48 GB)
 
@@ -84,26 +84,40 @@ What each lever is worth on its own, on the A6000:
 
 ## h200_1g.18gb slice (16 GB usable)
 
-| arm | what | control | denoise | decode | commit | chunk ms | fps | peak GB | vs today (slice) |
-|---|---|---|---|---|---|---|---|---|---|
-| slice_today | today's exact frames (graphs + low-memory cache; bit-identical) | 1540 | 798 | 2385 | 426 | 5178 | 0.8 | 15.0 | identical |
-| lm_tae | + taew2_1 decoder | 1540 | 797 | 31 | 426 | 2793 | 1.4 | 12.7 | 5.6 / 27.8 dB |
-| lm_tae_compile | + compiled blocks | 1540 | 412 | 31 | 233 | 2215 | 1.8 | 12.8 | 6.3 / 26.6 dB |
-| lm_tae_encwanc | + compiled Wan encoder | 1372 | 798 | 31 | 426 | 2630 | 1.5 | 14.9 | 6.9 / 25.5 dB |
-| lm_tae_merge | + merged LoRA | 1540 | 770 | 31 | 412 | 2752 | 1.5 | 12.8 | 7.6 / 24.7 dB |
-| lm_tae_sage | + SageAttention int8 | 1540 | 1017 | 31 | 536 | 3122 | 1.3 | 12.8 | 7.9 / 24.6 dB |
-| lm_tae_cevict / rot32 / ovl1 / ovl2 | each alone | | | | | 2792-2806 | 1.4 | 12.8 | no gain |
-| **safe2_merge_lowmem_ovl2** | the A6000 safe stack + low-memory cache | - | 397 | - | 226 | **2048** | **2.0** | 14.9 | 5.9 / 25.3 dB |
-| stack_fast_compile | tiny encoder + tiny decoder + merge + compile (OUTPUT-CHANGING encoder) | 35 | 366 | 31 | 225 | 656 | 6.1 | 12.7 | 14.7 / 19.7 dB |
+"vs today" on the slice: against today's frames on the slice (`slice_today` rows) or, in the diagnostic job, against
+today's model output shown through the taew2_1 decoder (`slice_taedec`), because today's full Wan decode only fits the
+slice with the new low-memory cache.
 
-On the slice the transformer is ~1.3x slower than on the A6000 (denoise 397 vs 297 ms compiled), but **the full Wan VAE
-is very slow there: the encoder takes ~1.4-1.5 s per chunk and the decoder 2.4 s** (vs 0.13-0.2 s and 0.35 s on the
-A6000). Today's eager path does not fit the slice at all (the Wan decode runs out of memory); with the new low-memory
-cache (same frames, 2.2 GB less) it fits but sits at 15 of 16 GB. The safe stacks with the full encoder only ran with
-the low-memory cache; without it they ran out of memory. So **the 1g slice is not a sensible 832 live GPU for the full
-VAE**; with a tiny encoder it reaches 6.1 fps, but that encoder visibly changes the output (see below). An earlier eager
-slice run measured the Wan encoder at 476 ms, so part of the 1.5 s may be an allocator effect near the memory limit; a
-diagnostic job (`runs/realook/live_fast/1g_diag/`, job 3773799) measures both in one job.
+| arm | what | control | denoise | decode | commit | chunk ms | fps | peak GB | vs today | allocator retries |
+|---|---|---|---|---|---|---|---|---|---|---|
+| slice_today | today's exact frames (graphs + low-memory cache; bit-identical) | 1540* | 798 | 2385 | 426 | 5178 | 0.8 | 15.0 | identical | |
+| slice_taedec | today's eager path + taew2_1 decoder | 475 | 692 | 30 | 319 | 1515 | 2.6 | 13.1 | (reference) | 0 |
+| lm_tae | + graphs + low-memory cache | 475 | 798 | 31 | 426 | 1730 | 2.3 | 13.1 | **identical** | 0 |
+| lm_tae_compile | + compiled blocks | 1540* | 412 | 31 | 233 | 2215* | 1.8 | 12.8 | 6.3 / 26.6 dB | |
+| lm_tae_merge | + merged LoRA | 1540* | 770 | 31 | 412 | 2752* | 1.5 | 12.8 | 7.6 / 24.7 dB | |
+| lm_tae_encwanc | + compiled Wan encoder | **1373** | 798 | 31 | 426 | 2626 | 1.5 | 15.4 | 5.3 / 25.9 dB | **93** |
+| lm_tae_sage | + SageAttention int8 | 1540* | 1017 | 31 | 536 | 3122* | 1.3 | 12.8 | 7.9 / 24.6 dB | |
+| lm_tae_cevict / rot32 / ovl1 / ovl2 | each alone | | | | | no gain | | 12.8 | | |
+| safe2_merge_lowmem_ovl2 | the A6000 safe stack + low-memory cache | - | 397 | - | 226 | 2047 | 2.0 | 14.9 | 5.9 / 25.3 dB | **206** |
+| **safe1g** | **graphs + low-memory cache + compile + merged LoRA + taew2_1, eager Wan encoder** | 475 | 397 | 31 | 226 | **1128** | **3.5** | 13.1 | 6.8 / 24.4 dB | 0 |
+| safe1g_ovl2 | safe1g + overlap | - | 397 | - | 226 | 1141 | 3.5 | 13.1 | 6.8 / 24.4 dB | 0 |
+| stack_fast_compile | tiny encoder + tiny decoder + merge + compile (OUTPUT-CHANGING encoder) | 35 | 366 | 31 | 225 | 656 | 6.1 | 12.7 | 14.7 / 19.7 dB | |
+
+\* In the `1g_levers` job the eager Wan encoder took 1540 ms instead of 475 ms because that job ran today's full Wan
+decode first (memory left near the 16 GB limit); the diagnostic job (`1g_diag`, 3773799/3773897) measured it cleanly
+at 475 ms. Read the denoise/commit columns of those rows, not their chunk totals.
+
+What the slice shows:
+- The transformer is ~1.3x slower than on the A6000 (compiled denoise 397 vs 297 ms, commit 226 vs 176 ms).
+- The full Wan VAE is the problem at 832 on 16 GB: today's eager path runs out of memory in the decode; the new
+  **low-memory cache** (rotated keys are not stored but rotated on the fly with the same arithmetic: bit-identical on
+  the slice and in the CPU self-test, 2.2 GB less) makes it fit, at 15 of 16 GB.
+- **The compiled Wan encoder is 3x slower on the slice** (1373 vs 475 ms): it needs more memory, so the allocator keeps
+  freeing and re-reserving (93-206 retries). On the slice the eager encoder is the right choice; on the A6000 the
+  compiled one is (129 vs 206 ms).
+- Compiled eviction, fp32 rotary and overlap give nothing on the slice; SageAttention makes it slower.
+- **Best quality-safe on the slice: `safe1g`, 1128 ms per chunk = 3.5 fps** (from 5178 ms today). The slice is not a
+  10 fps GPU at 832 with the full Wan encoder (475 ms on its own).
 
 ## Quality check (the fastest safe stack vs today)
 
@@ -165,5 +179,5 @@ trained 1-pass model.
 ## Jobs
 
 A6000: 3773337 (first run), 3773590 (round 3, finished 15:33 UTC). 1g: 3773343, 3773441, 3773528 (no-op, launcher
-comma bug, fixed), 3773591, 3773639 (levers), 3773799 (diagnostic). Launcher fix: sbatch `--export` splits on commas, so
+comma bug, fixed), 3773591, 3773639 (levers), 3773799 + 3773897 (diagnostic + safe1g). Launcher fix: sbatch `--export` splits on commas, so
 arm lists travel as `a+b+c` and are restored inside the job.

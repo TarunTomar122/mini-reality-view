@@ -1007,6 +1007,10 @@ def run(a):
                           ("encwanc", dict(enc="wanc")), ("ovl1", dict(ovl=1)), ("ovl2", dict(ovl=2)),
                           ("merge", dict(merge=True)), ("sage", dict(sage=True))):
             table[f"lm_tae_{lever}"] = arm(**lm, dec=best_dec, **kw)
+        # the slice's safe stack keeps today's EAGER Wan encoder (compiled it is 3x slower on the slice: 1373 vs 475 ms)
+        sl = dict(**lm, compile=True, cevict=True, rot32=True, dec=best_dec, merge=True)
+        table["safe1g"] = arm(**sl)
+        table["safe1g_ovl2"] = arm(**sl, ovl=2)
         fast.configure(table["slice_taedec"])
         base_np = fast.run(rgb, cov, n, noise)[0].cpu().numpy()
     if a.arms:

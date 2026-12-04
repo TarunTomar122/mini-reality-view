@@ -18,10 +18,21 @@ D, CF, CFT, CFT2, L = R.D, R.CF, R.CFT, R.CFT2, R.L
 E = D.E
 ROOT = CF.RUN / "live_distill/832x480"
 BANK = ROOT / "bank"
+CHASE = ROOT / "chase"
 AUDIT = R.ROOT / "data_audit.json"
 POOL = 4
 MISMATCH_FRACTION = .25
 PHOTO_FRACTION = .20
+# Next-run options (all off = the pilot's exact recipe). Set from the command line in main().
+DEFAULTS = dict(shadow_weight=0.0, shadow_px=16, fine_pool=0, fine_weight=0.0, fine_edge_gain=0.0, onpolicy=False,
+                max_chase=0, min_chase=4, min_photo=2)
+OPTS = dict(DEFAULTS)
+SHADOW_THRESHOLD = .02
+
+
+def active_options():
+    """Options that differ from the pilot; recorded in the training identity only when non-empty."""
+    return {k: v for k, v in OPTS.items() if v != DEFAULTS[k]}
 
 
 def audited():
@@ -35,7 +46,7 @@ def controls(domain, row, photos=False):
     if domain == "photo":
         rgb, cov, photo, trust = R.source_arrays(row["clips"], include_photo=photos)
         return rgb, cov, photo, trust
-    path = ROOT / "chase" / f"{row['scene']}.npz"
+    path = CHASE / f"{row['scene']}.npz"
     with np.load(path, allow_pickle=False) as clip:
         meta = json.loads(str(clip["meta"]))
         if meta["scene"] != row["scene"] or meta["row"] != row["clips"] or meta["wh"] != list(CF.WH):
@@ -111,7 +122,94 @@ def pooled_layout_loss(x0, teacher, covered):
     return (residual.square() * counts).sum() / (counts.sum().clamp_min(1e-6) * errors.shape[1])
 
 
-def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator):
+def weighted_layout_loss(x0, teacher, covered, pool, edge_gain=0.0):
+    """pooled_layout_loss at a finer pool, optionally weighting cells by the teacher latent's edge strength.
+
+    pool=1 is a per-latent-cell error, so small objects and displaced edges can no longer cancel inside a 4x4 pool."""
+    wt = covered[:, :, 0].float()
+    target = teacher.float()[:, :, 0]
+    if edge_gain:
+        gx = (target[..., :, 1:] - target[..., :, :-1]).abs().mean(1, keepdim=True)
+        gy = (target[..., 1:, :] - target[..., :-1, :]).abs().mean(1, keepdim=True)
+        edge = F.pad(gx, (0, 1)) + F.pad(gy, (0, 0, 0, 1))
+        edge = edge / edge.mean().clamp_min(1e-6)
+        wt = wt * (1 + edge_gain * edge.clamp(max=4))
+    errors = x0[:, :, 0] - target
+    counts = F.avg_pool2d(wt, pool, stride=pool)
+    residual = F.avg_pool2d(errors * wt, pool, stride=pool) / counts.clamp_min(1e-6)
+    return (residual.square() * counts).sum() / (counts.sum().clamp_min(1e-6) * errors.shape[1])
+
+
+def band_loss(x0, teacher, band):
+    """Per-latent-cell match to the teacher inside the ego-shadow band (holes included: CausVid draws the shadow)."""
+    wt = band[:, :, 0].float()
+    err = (x0[:, :, 0] - teacher.float()[:, :, 0]).square().mean(1, keepdim=True)
+    return (err * wt).sum() / wt.sum().clamp_min(1e-6)
+
+
+def shadow_band(sprite, px):
+    """Latent-cell weights [h/8, w/8] in [0, 1]: the sprite's ground shadow plus a px-wide ring around the KEEP car,
+    excluding KEEP pixels (those are pasted, not generated)."""
+    keep = E.sprite_keep(sprite)
+    grown = F.max_pool2d(torch.from_numpy(keep).float()[None, None], 2 * px + 1, stride=1, padding=px)[0, 0].numpy() > 0
+    band = ((sprite["shadow"] > SHADOW_THRESHOLD) | grown) & ~keep
+    h, w = band.shape
+    return band.reshape(h // 8, 8, w // 8, 8).mean(axis=(1, 3)).astype(np.float32)
+
+
+@torch.no_grad()
+def sample_plane_trace(live, k, ctx, seed):
+    """live_drift.sample_plane, also returning the input of every denoising step (the deployed noisy latents)."""
+    shape = (1, 16, 1, ctx.shape[-2], ctx.shape[-1])
+    x = D.noise(shape, CF.noise_seed(seed, k), live)
+    schedule = live.first if k == 0 else live.later
+    inputs = []
+    for i, t in enumerate(schedule):
+        inputs.append(x)
+        v = live._forward(x, t, ctx)
+        clean = (x.double() - CF.sigma_of(t) * v.double()).to(v.dtype)
+        if i + 1 < len(schedule):
+            sigma = CF.sigma_of(schedule[i + 1])
+            eps = D.noise(shape, CF.renoise_seed(seed, k, i), live)
+            x = ((1 - sigma) * clean.float() + sigma * eps.float()).to(v.dtype)
+    return clean, inputs
+
+
+def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, band=None, deployed=None):
+    if band is None and deployed is None and not OPTS["fine_weight"]:
+        return pilot_backward(student, clean, ctx, teacher, covered, photo_mask, t, generator)
+    epsilon = torch.randn(teacher.shape, generator=generator).to(student.device)   # keeps the noise stream aligned
+    sigma = CF.sigma_of(t)
+    if deployed is None:
+        noisy = torch.lerp(clean.float(), epsilon, sigma).to(student.dtype)
+    else:
+        # On-policy: the exact latent deployment feeds this step (the student's own re-noised first estimate).
+        noisy = deployed.to(student.device, student.dtype)
+    with student.cv.differentiable_step(**student.forward_kwargs(noisy, t, ctx)) as pred:
+        x0 = noisy.float() - sigma * pred.float()
+        visible = covered * ~photo_mask
+        layout = pooled_layout_loss(x0, teacher, visible)
+        fraction = photo_mask.float().mean().item()
+        photo = None
+        if fraction:
+            # The velocity that lands this step on the trusted photo; equals epsilon - clean off-policy.
+            target = epsilon - clean.float() if deployed is None else (noisy.float() - clean.float()) / sigma
+            photo = (pred.float() - target).square().masked_select(photo_mask.expand_as(pred)).mean()
+        loss = layout if photo is None else layout + .20 * photo
+        fine = shadow = None
+        if OPTS["fine_weight"]:
+            fine = weighted_layout_loss(x0, teacher, visible, OPTS["fine_pool"], OPTS["fine_edge_gain"])
+            loss = loss + OPTS["fine_weight"] * fine
+        if band is not None:
+            shadow = band_loss(x0, teacher, band)
+            loss = loss + OPTS["shadow_weight"] * shadow
+        (loss / len(R.BANDS)).backward()
+    return dict(layout=layout.detach().item(), photo_flow=None if photo is None else photo.detach().item(),
+                photo_fraction=fraction, fine=None if fine is None else fine.detach().item(),
+                shadow=None if shadow is None else shadow.detach().item(), onpolicy=deployed is not None)
+
+
+def pilot_backward(student, clean, ctx, teacher, covered, photo_mask, t, generator):
     epsilon = torch.randn(teacher.shape, generator=generator).to(student.device)
     sigma = CF.sigma_of(t)
     noisy = torch.lerp(clean.float(), epsilon, sigma).to(student.dtype)
@@ -136,7 +234,7 @@ def case_data(path, audit_rows, expected_bank):
     return data["z"], controls(domain, row, photos=domain == "photo")
 
 
-def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, generator):
+def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, generator, band=None):
     student.reset()
     logs = []
     for k in range(R.PLANES):
@@ -146,7 +244,10 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
         ticks = CF.chunk_ticks(k)
         with torch.no_grad():
             ctx = student.packer.pack(k, rgb[ticks], cov[ticks])
-            generated = D.sample_plane(student, k, ctx, rollout_seed)
+            if OPTS["onpolicy"]:
+                generated, step_inputs = sample_plane_trace(student, k, ctx, rollout_seed)
+            else:
+                generated = D.sample_plane(student, k, ctx, rollout_seed)
             photo_z = None
             if photo is not None:
                 target_photo = D.encode_pixels(student, "photo_target", case[1][2][ticks])
@@ -164,7 +265,13 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
             mask = torch.from_numpy(mask)[None, None, None].to(student.device)
             clean = z if photo_z is None else torch.where(mask, photo_z, z)
             t = rng.choice(student.later)
-            logs.append(backward(student, clean, ctx, z, cov_cells, mask, t, generator) | {"plane": k, "t": t})
+            extra = {}
+            if band is not None and photo is None:   # chase controls carry the ego sprite; photo controls do not
+                extra["band"] = band
+            index = student.later.index(t) if k else 0
+            if OPTS["onpolicy"] and index > 0:
+                extra["deployed"] = step_inputs[index]
+            logs.append(backward(student, clean, ctx, z, cov_cells, mask, t, generator, **extra) | {"plane": k, "t": t})
         with torch.no_grad():
             student._forward(generated, 0, ctx, commit=True)
     assert len(logs) == len(R.BANDS) and student.cv.state.next_pos == R.PLANES
@@ -172,15 +279,22 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
 
 
 def bank_paths():
-    return {domain: sorted(BANK.glob(f"{domain}-scene-*.pt")) for domain in ("chase", "photo")}
+    paths = {domain: sorted(BANK.glob(f"{domain}-scene-*.pt")) for domain in ("chase", "photo")}
+    if OPTS["max_chase"]:
+        # The first max_chase chase drives in the audit's priority order (densest first), fixed once the bank is full.
+        rows, _ = audited()
+        order = {scene: i for i, scene in enumerate(sorted(rows, key=lambda s: (-rows[s]["dense"], s)))}
+        ranked = sorted(paths["chase"], key=lambda p: order[p.stem.removeprefix("chase-")])
+        paths["chase"] = sorted(ranked[:OPTS["max_chase"]])
+    return paths
 
 
 def train(until):
     from train_vace_sim import save_checkpoint
 
     paths = bank_paths()
-    if len(paths["chase"]) < 4 or len(paths["photo"]) < 2:
-        raise RuntimeError("need at least four chase and two photo-bank latents to start")
+    if len(paths["chase"]) < OPTS["min_chase"] or len(paths["photo"]) < OPTS["min_photo"]:
+        raise RuntimeError(f"need at least {OPTS['min_chase']} chase and {OPTS['min_photo']} photo-bank latents to start")
     rows, _ = audited()
     reference = torch.load(paths["chase"][0], map_location="cpu", weights_only=True)["identity"]
     if reference["audit"] != L.sha256_file(AUDIT):
@@ -207,7 +321,10 @@ def train(until):
         "sampler": L.sha256_file(Path(D.__file__)), "bands": [list(b) for b in R.BANDS],
         "pool": POOL, "mismatch_fraction": MISMATCH_FRACTION, "photo_fraction": PHOTO_FRACTION,
         "timesteps": student.later, "lr": CFT.LR, "warmup": CFT.WARMUP,
-    }}
+    } | ({"next": active_options()} if active_options() else {})}
+    band = None
+    if OPTS["shadow_weight"]:
+        band = torch.from_numpy(shadow_band(E.load_sprite(), OPTS["shadow_px"]))[None, None, None].to(student.device)
     L.atomic_json(ident, ROOT / "training_identity.json")
     rng, generator = random.Random(0), torch.Generator().manual_seed(0)
 
@@ -216,7 +333,7 @@ def train(until):
         optimizer.zero_grad(set_to_none=True)
         target = case_data(path, rows, reference)
         prefix = None if donor is None else case_data(donor, rows, reference)
-        losses = trajectory(student, target, prefix, switch, scoring, rollout_seed, rng, generator)
+        losses = trajectory(student, target, prefix, switch, scoring, rollout_seed, rng, generator, band=band)
         if losses is None:
             return None
         norm = torch.nn.utils.clip_grad_norm_(params.values(), 1.0, error_if_nonfinite=True).item()
@@ -357,13 +474,189 @@ def self_test():
     z[:, :, :, :4] = 100
     assert pooled_layout_loss(z, torch.zeros_like(z), wt) == 0
     print("SELFTEST PASS low-pass layout preserves visible weighting and ignores uncoupled high frequencies", flush=True)
+    next_run_test()
+
+
+class _TinyCV:
+    def __init__(self, net):
+        self.net = net
+
+    @__import__("contextlib").contextmanager
+    def differentiable_step(self, hidden_states, timestep, ctx):
+        yield self.net(torch.cat((hidden_states, ctx), 1)) * (1 + timestep / 1000)
+
+
+class _TinyStudent:
+    """A 1x1x1 conv 'VACE' with the student's interface, on CPU in float32."""
+
+    def __init__(self):
+        torch.manual_seed(0)
+        self.net = torch.nn.Conv3d(32, 16, 1)
+        self.cv = _TinyCV(self.net)
+        self.device, self.dtype = torch.device("cpu"), torch.float32
+        self.first, self.later = CF.warp(CF.FIRST_STEPS), CF.warp(CF.STEPS)
+
+    def forward_kwargs(self, x, t, ctx):
+        return dict(hidden_states=x, timestep=float(t), ctx=ctx)
+
+    @torch.no_grad()
+    def _forward(self, x, t, ctx, commit=False):
+        return self.net(torch.cat((x, ctx), 1)) * (1 + float(t) / 1000)
+
+
+def next_run_test():
+    """CPU checks of the next-run options on a tiny model (no GPU, no checkpoints)."""
+    global BANK
+    saved = dict(OPTS)
+    h, w = 8, 12
+    student = _TinyStudent()
+    ctx = torch.randn(1, 16, 1, h, w, generator=torch.Generator().manual_seed(1))
+    teacher = .8 * ctx + .2 * torch.randn(1, 16, 1, h, w, generator=torch.Generator().manual_seed(2))
+    covered = torch.ones(1, 1, 1, h, w)
+    covered[..., :, :3] = .25
+    photo_mask = torch.zeros(1, 1, 1, h, w, dtype=torch.bool)
+    photo_mask[..., 2:4, 4:8] = True
+    clean = torch.where(photo_mask, torch.randn(teacher.shape, generator=torch.Generator().manual_seed(3)), teacher)
+    t = student.later[1]
+
+    def grads(**kw):
+        student.net.zero_grad(set_to_none=True)
+        out = backward(student, clean, ctx, teacher, covered, photo_mask, t, torch.Generator().manual_seed(4), **kw)
+        return out, [p.grad.clone() for p in student.net.parameters()]
+
+    # 1. Flags off: exactly the pilot function.
+    OPTS.update(DEFAULTS)
+    off, g_off = grads()
+    student.net.zero_grad(set_to_none=True)
+    ref = pilot_backward(student, clean, ctx, teacher, covered, photo_mask, t, torch.Generator().manual_seed(4))
+    assert off == ref and all(torch.equal(a, p.grad) for a, p in zip(g_off, student.net.parameters()))
+    # 2. On-policy plumbing: feeding the off-policy noisy latent as the 'deployed' input reproduces the pilot step.
+    eps = torch.randn(teacher.shape, generator=torch.Generator().manual_seed(4))
+    same_input = torch.lerp(clean.float(), eps, CF.sigma_of(t))
+    on, g_on = grads(deployed=same_input)
+    assert abs(on["layout"] - off["layout"]) < 1e-6 and abs(on["photo_flow"] - off["photo_flow"]) < 1e-4, (on, off)
+    assert all(torch.allclose(a, b, rtol=1e-4, atol=1e-6) for a, b in zip(g_on, g_off)) and on["onpolicy"]
+    # 3. sample_plane_trace equals live_drift.sample_plane and exposes the re-noised first estimate.
+    for k in (0, 5):
+        trace, inputs = sample_plane_trace(student, k, ctx, 7)
+        assert torch.equal(trace, D.sample_plane(student, k, ctx, 7))
+        assert len(inputs) == len(student.first if k == 0 else student.later)
+    trace, inputs = sample_plane_trace(student, 5, ctx, 7)
+    v = student._forward(inputs[0], student.later[0], ctx)
+    first = (inputs[0].double() - CF.sigma_of(student.later[0]) * v.double()).to(v.dtype)
+    sigma = CF.sigma_of(student.later[1])
+    renoise = D.noise(first.shape, CF.renoise_seed(7, 5, 0), student)
+    assert torch.equal(inputs[1], ((1 - sigma) * first.float() + sigma * renoise.float()).to(v.dtype))
+    on, _ = grads(deployed=inputs[1])
+    assert on["onpolicy"] and on["layout"] != off["layout"]
+    # 4. Finer layout: a 2x2 checkerboard error cancels in the 4x4 pool but not at pool 1 or 2; pool 4 equals the pilot term.
+    z = torch.zeros(1, 16, 1, h, w)
+    checker = ((torch.arange(h)[:, None] + torch.arange(w)[None]) % 2 * 2 - 1).float().expand_as(z)
+    full = torch.ones(1, 1, 1, h, w)
+    assert pooled_layout_loss(checker, z, full) == 0 and weighted_layout_loss(checker, z, full, 4) == 0
+    assert weighted_layout_loss(checker, z, full, 1) == 1 and weighted_layout_loss(checker, z, full, 2) == 0
+    narrow = z.clone()
+    narrow[..., 1, :] = 1       # a one-cell-wide marking displaced by one row cancels at 4x4 but not per cell
+    narrow[..., 2, :] = -1
+    assert pooled_layout_loss(narrow, z, full) < 1e-12 < weighted_layout_loss(narrow, z, full, 1)
+    torch.manual_seed(5)
+    x0 = torch.randn(1, 16, 1, h, w)
+    assert torch.allclose(weighted_layout_loss(x0, teacher, covered, 4), pooled_layout_loss(x0, teacher, covered))
+    edge_teacher = z.clone()
+    edge_teacher[..., :, 6:] = 2   # a vertical edge between columns 5 and 6
+    at_edge = edge_teacher.clone()
+    at_edge[..., :, 5:7] += .5
+    away = edge_teacher.clone()
+    away[..., :, 0:2] += .5
+    gain0 = [weighted_layout_loss(x, edge_teacher, full, 1) for x in (at_edge, away)]
+    gain2 = [weighted_layout_loss(x, edge_teacher, full, 1, edge_gain=2) for x in (at_edge, away)]
+    assert torch.isclose(gain0[0], gain0[1]) and gain2[0] > gain0[0] and gain2[1] < gain0[1]
+    # 5. Shadow band: built from the sprite's shadow and a ring around KEEP, never inside KEEP; graded per cell.
+    H, W = 8 * h, 8 * w
+    alpha = np.zeros((H, W), np.float32)
+    alpha[16:40, 32:64] = 1
+    shadow = np.zeros((H, W), np.float32)
+    shadow[36:52, 28:68] = .4
+    cells = shadow_band(dict(alpha=alpha, shadow=shadow, rgb=np.zeros((H, W, 3), np.float32)), 4)
+    assert cells.shape == (h, w) and cells[3:4, 4:8].max() == 0          # inside KEEP
+    assert cells[5, 4:8].min() > .9 and cells[1, 4:8].min() >= .5      # shadow below, ring above
+    assert cells[:, 10:].max() == 0 and cells[7:].max() == 0             # far away
+    band = torch.from_numpy(cells)[None, None, None]
+    off_band = teacher.clone()
+    off_band[..., band[0, 0, 0] == 0] += 3
+    assert band_loss(off_band, teacher, band) == 0 < band_loss(teacher + 1, teacher, band)
+    OPTS.update(shadow_weight=.5)
+    with_band, g_band = grads(band=band)
+    assert with_band["shadow"] > 0 and not all(torch.equal(a, b) for a, b in zip(g_band, g_off))
+    # 6. All options together train: 60 Adam steps on one plane lower every term.
+    OPTS.update(shadow_weight=.5, fine_pool=2, fine_weight=.5, fine_edge_gain=1.0, onpolicy=True)
+    optimizer = torch.optim.Adam(student.net.parameters(), lr=1e-2)
+    history = []
+    for i in range(60):
+        optimizer.zero_grad(set_to_none=True)
+        _, inputs = sample_plane_trace(student, 5, ctx, 7)
+        history.append(backward(student, clean, ctx, teacher, covered, photo_mask, t, torch.Generator().manual_seed(4),
+                                band=band, deployed=inputs[1]))
+        optimizer.step()
+    for key in ("layout", "fine", "shadow"):
+        assert history[-1][key] < .7 * history[0][key], (key, history[0][key], history[-1][key])
+    # 7. max_chase keeps the first drives in the audit's density order, independent of file names.
+    import tempfile
+    audited_real, bank_real = globals()["audited"], BANK
+    with tempfile.TemporaryDirectory() as tmp:
+        BANK = Path(tmp)
+        for scene in ("scene-0001", "scene-0002", "scene-0003"):
+            (BANK / f"chase-{scene}.pt").touch()
+        (BANK / "photo-scene-0002.pt").touch()
+        dense = {"scene-0001": 1.0, "scene-0002": 9.0, "scene-0003": 5.0}
+        globals()["audited"] = lambda: ({s: {"dense": d} for s, d in dense.items()}, set(dense))
+        try:
+            OPTS.update(max_chase=2)
+            assert [p.stem for p in bank_paths()["chase"]] == ["chase-scene-0002", "chase-scene-0003"]
+            OPTS.update(max_chase=0)
+            assert len(bank_paths()["chase"]) == 3 and len(bank_paths()["photo"]) == 1
+        finally:
+            globals()["audited"], BANK = audited_real, bank_real
+    OPTS.clear()
+    OPTS.update(saved)
+    print("SELFTEST PASS next-run options: pilot path unchanged, on-policy input equals deployment, fine/edge layout "
+          "sees cancelled detail, shadow band outside KEEP, all terms train, max_chase order", flush=True)
 
 
 def main():
+    global ROOT, BANK, AUDIT, CHASE
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("bank", "train", "eval", "self-test"))
     p.add_argument("--step", type=int, choices=R.MILESTONES)
+    p.add_argument("--root", type=Path, help="run folder (default: the pilot's)")
+    p.add_argument("--audit", type=Path, help="data audit (default: the pilot's live_roll audit)")
+    p.add_argument("--data-root", type=Path, help="folder holding chase/ and bank/ (default: --root)")
+    p.add_argument("--shadow-weight", type=float, default=DEFAULTS["shadow_weight"],
+                   help="weight of the per-cell teacher match in the ego-shadow band (0 = off)")
+    p.add_argument("--shadow-px", type=int, default=DEFAULTS["shadow_px"], help="ring width around KEEP, pixels")
+    p.add_argument("--fine-pool", type=int, choices=(1, 2), default=None, help="finer layout pool (latent cells)")
+    p.add_argument("--fine-weight", type=float, default=DEFAULTS["fine_weight"], help="weight of the finer layout term")
+    p.add_argument("--fine-edge-gain", type=float, default=DEFAULTS["fine_edge_gain"],
+                   help="extra fine-term weight on teacher-latent edges (0 = uniform)")
+    p.add_argument("--onpolicy", action="store_true",
+                   help="grade the second step on the student's own re-noised first estimate, as deployed")
+    p.add_argument("--max-chase", type=int, default=DEFAULTS["max_chase"], help="use the first N chase drives (0 = all)")
+    p.add_argument("--min-chase", type=int, default=DEFAULTS["min_chase"])
+    p.add_argument("--min-photo", type=int, default=DEFAULTS["min_photo"])
     a = p.parse_args()
+    if a.fine_weight and a.fine_pool is None:
+        p.error("--fine-weight needs --fine-pool")
+    OPTS.update(shadow_weight=a.shadow_weight, shadow_px=a.shadow_px, fine_pool=a.fine_pool or 0,
+                fine_weight=a.fine_weight, fine_edge_gain=a.fine_edge_gain, onpolicy=a.onpolicy,
+                max_chase=a.max_chase, min_chase=a.min_chase, min_photo=a.min_photo)
+    if not a.shadow_weight:
+        OPTS["shadow_px"] = DEFAULTS["shadow_px"]
+    if a.root is not None:
+        ROOT, BANK, CHASE = a.root, a.root / "bank", a.root / "chase"
+    if a.data_root is not None:
+        BANK, CHASE = a.data_root / "bank", a.data_root / "chase"
+    if a.audit is not None:
+        AUDIT = a.audit
     ROOT.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGUSR1, L.request_stop)
     if a.action in ("train", "eval") and a.step is None:

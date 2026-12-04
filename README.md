@@ -23,9 +23,21 @@ Videos: [Boston junction](docs/videos/live3_egoctl_scene-0234.mp4) ·
 | 3. Our car | Our car is placed into that picture and marked "keep" | `scripts/live_egoctl.py` |
 | 4. Video model | CausVid (3-step Wan 2.1) + our trained VACE branch fills holes and makes it photo-real; overlapping clips are denoised together, so no jumps | `scripts/live_egoctl.py` |
 
-Why it works: our VACE branch, trained on real photos, keeps the model on the real scene. The CausVid backbone draws
-crisp, confident detail in only 3 steps. Putting our own car into the input removes the empty slot where the model
-used to invent one.
+## How it is trained (and why that works)
+
+![Training: splats from the front camera's spot vs the real frame. Final use: splats from behind the car to our output](docs/figs/train_vs_use.jpg)
+
+The model has one job: rough splat picture in, clean real-looking picture out, **from the same viewpoint**.
+
+- **Training:** splats are built at one moment, then seen from where the **front camera** was ~1.7 s later. The answer
+  is the real front-camera frame from that moment: nuScenes is a recording, so it is just a later frame of the same
+  drive. Moving cars are left out of the score (red).
+- **Final use:** the same splats are seen from the **chase camera** (7.5 m behind, 2.4 m up). No real photo exists
+  there, so nothing is checked; we use the output.
+
+The model never sees a chase view in training. It learns the clean-up skill on front-camera views and reuses it
+behind the car. We train only a small add-on (LoRA on the VACE branch, 951 clips, 3,000 steps) and plug it into
+CausVid, which draws crisp detail in 3 steps. Putting our own car into the input stops the model inventing one.
 
 ## Run it
 

@@ -5,12 +5,10 @@
 A home-made version of Tesla's "Reality View": six ordinary car cameras in, a photo-real chase view of our car out,
 seen from a camera floating behind it. Camera-only: no LiDAR, no HD map at run time.
 
-![3D Gaussian splats vs our model](docs/figs/live3_more_0396.jpg)
+[![3D Gaussian splats (left) vs our AI model (right). Click to watch the 17 s video](docs/figs/hero_splat_vs_model_0234.jpg)](docs/videos/x/splat_vs_model_0234.mp4)
 
-*Top-left: the real front camera. Top-right: the 3D splat input with our car. Bottom: our output (two noise seeds).
-Videos: [Boston junction](docs/videos/live3_egoctl_scene-0234.mp4) ·
-[brick street](docs/videos/live3_more_0396.mp4) · [construction zone](docs/videos/live3_more_0285.mp4) ·
-[splats vs ours, 17 s](docs/videos/x/splat_vs_model_0234.mp4)*
+***▶ [Watch the video (17 s)](docs/videos/x/splat_vs_model_0234.mp4)**: a real Boston junction. Left: what the 3D step
+alone builds from the car's cameras. Right: the same moment after our model.*
 
 ## How it works
 

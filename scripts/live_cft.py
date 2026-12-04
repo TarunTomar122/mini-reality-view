@@ -458,13 +458,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=("self-test", "probe", "train", "eval"))
     p.add_argument("--wh", choices=("832x480", "512x288"), default="832x480")
-    p.add_argument("--out", type=Path, default=CF.RUN / "live_cft" / "832x480")
+    p.add_argument("--out", type=Path)
     p.add_argument("--pairs", type=Path, default=CF.RUN / "pairs")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--target", choices=("1g", "a6000"), default="1g")
     p.add_argument("--gate", type=Path)
     p.add_argument("--step", type=int, choices=STEPS)
     a = p.parse_args()
+    a.out = a.out or CF.RUN / "live_cft" / a.wh
     a.wh = tuple(map(int, a.wh.split("x")))
     if a.mode == "self-test":
         self_test()

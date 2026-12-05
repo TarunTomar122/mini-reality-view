@@ -2953,3 +2953,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 01:54 UTC on-track check: watchdog auto-reconnected the VPN at 01:17 and 01:39. Scale arms pending (Priority): main 3774732 est. 05:59, control 3774734 est. 07:59. Asked the builder to try shorter backfill slices and to keep monitoring through update 150.
 
 - 2026-12-05 02:34 UTC on-track check: shorter slices worked: scale MAIN arm 3774732 RUNNING on landonia11 since about 01:59; control arm 3774734 est. start 02:54. Main update 150 + evals expected about 03:30-04:15. VPN/Kerberos fine (watchdog restarted 02:00).
+
+- 2026-12-05 03:14 UTC on-track check: both scale arms RUNNING on landonia11: main at update 100, control at 23 (requeued slices). Main 150 + evals about 03:45-04:30. Watchdog reconnected the VPN at 03:05. Kerberos to 12:34.

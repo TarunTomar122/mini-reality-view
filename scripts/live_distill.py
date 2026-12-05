@@ -1015,11 +1015,14 @@ def texture_test(tae, student, clean, ctx, teacher, covered, photo_mask, band):
     assert c_group[0, :, 0].all() and c_group[0, 0, 1] and not c_group[0, :, 2].any() and h_group[0, :, 2].all()
     h, w = 8 * teacher.shape[-2], 8 * teacher.shape[-1]
     OPTS.update(texture_weight=.1)
-    student.net.zero_grad(set_to_none=True)
-    on_t = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
-                    band=band, final=True, ego=torch.zeros(1, 1, h, w),
-                    decoder=(({}, {}), False, torch.ones(4, h, w)))
-    assert on_t["texture"] > 0
+    no_photo = torch.zeros_like(photo_mask)
+    for mask, expect_zero in ((no_photo, False), (photo_mask, True)):   # this photo mask touches both 64 px tiles
+        student.net.zero_grad(set_to_none=True)
+        on_t = backward(student, clean, ctx, teacher, covered, mask, student.later[1], torch.Generator().manual_seed(4),
+                        band=band, final=True, ego=torch.zeros(1, 1, h, w),
+                        decoder=(({}, {}), False, torch.ones(4, h, w)))
+        kept = on_t["texture_tiles"]["covered_tiles"] + on_t["texture_tiles"]["hole_tiles"]
+        assert (on_t["texture"] == 0 and kept == 0) if expect_zero else (on_t["texture"] > 0 and kept == 8), on_t
     OPTS.update(texture_weight=0.0)
 
 

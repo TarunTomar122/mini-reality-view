@@ -1,5 +1,13 @@
 [
  {
+  "when": "5 Dec, 01:44",
+  "text": "The one-frame-at-a-time model also works on 10 drives it never trained on (one shown: input, offline model, step 150). The error late in the drive drops on all 10, and swapping the input between drives works in all 40 tests. Still: greyer and softer than the offline model, and our car floats. The bigger runs with the shadow fix have started.",
+  "img": "figs/report_live_heldout_0016.jpg",
+  "tags": [
+   "image"
+  ]
+ },
+ {
   "when": "4 Dec, 23:54",
   "text": "First fully live run, end to end: six real camera images in at 10 frames a second, 3D splats built live on one GPU, our model on five more, 3.4 s from camera to screen. Left: real front camera. Middle: live 3D splats. Right: our live output.",
   "img": "figs/report_live_e2e_0234.jpg",

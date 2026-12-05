@@ -1,7 +1,7 @@
 [
  {
   "when": "5 Dec, 21:16",
-  "text": "Less grainy: the best one-frame-at-a-time live model so far (left offline model, right our live model, Boston). Parked cars get their plates, tail lights and wheels back and the dotted grain is much weaker, though a faint weave remains in the background trees. It passes every check (input swaps, shadow, no drift).",
+  "text": "Correction after a fairer check: this live version (left offline model, right our live model, Boston) has crisper parked cars with plates, tail lights and wheels, and more natural colour, and it passes every check. But on 10 other drives the dotted grain in the gaps (areas the cameras did not see) got worse on 9 of 10, so the grain is NOT fixed. The Boston drive alone looked better than the rest.",
   "img": "figs/report_live_tex01_0234.jpg",
   "video": "videos/x/offline_vs_live_tex01_0234.mp4",
   "tags": [

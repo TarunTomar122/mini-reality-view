@@ -241,3 +241,26 @@ Expected time per arm: about 300 × 35 s ≈ 2.9 h of training, plus about 1 h o
 **Blockers.**
 - The teacher bank throughput. It needs h200_1g.18gb slices, which are mostly taken by HALO's priority jobs. A 2080 Ti worker ran out of memory: the joined-CausVid window needs a 7.7 GiB attention buffer on an 11 GiB card. At 22:45 the bank had 36 of 128 chase drives and 0 of 64 photo drives, with one slice running and 4 workers queued. One slice makes about 44 trajectories an hour, so the 156 missing trajectories take about 3.5 h on one slice and about 1 h on four.
 - If the owner allows it, one bank worker on a free A6000 would finish sooner. It is not done here because the brief kept A6000s for training.
+
+## Pilot on the 10 held-out drives (3774532)
+
+`live_distill2_eval.py` was run on the pilot's checkpoints 0/150/300. The drives are scene-0014, 0099, 0016, 0108, 0102, 0107, 0103, 0101, 0105 and 0104, none of which has been in training, with seed 0 and late third of 97 ticks. Reports are in `runs/realook/live_distill2/832x480/heldout_eval/pilot/`, with local copies of the key sheets in `pulled/realook/live_distill2/heldout_eval/pilot/`.
+
+| | Update 0 | Update 150 | Update 300 | CausVid |
+|---|---:|---:|---:|---:|
+| Late covered MAE, mean of 10 | 46.79 | **26.79** | 29.34 | 31.40 |
+| Drives better than update 0 | – | 10/10 | 10/10 | – |
+| Swap cases passing (5 pairs × 2 directions × planes 14/23 × free/oracle) | 0/40 | **40/40** | 40/40 | – |
+| Mean extra drop vs update 0 / preference margin | – | 20.4 / 15.2 | 19.5 / 15.7 | – |
+| Contact-shadow contrast, mean (gate 15; strict ≥ half of CausVid) | 9.4 | −4.0 | −0.5 | 65.5 |
+
+The pilot generalises to fresh drives. Late MAE falls on every drive, and every swap in both directions follows the new drive. Update 150 is better than 300 here too, as on 0234/0043. It fails the shadow gate on every drive at both checkpoints.
+
+What I saw in the pictures:
+- `00150/scene-0016.png`: the street layout follows the control (yellow lines, arrows, kerbs, buildings). The picture is greyer and softer than CausVid, the trees are grainy, and the parked white car at t096 is a ghost.
+- `00150/shadow-crops.png`: CausVid has a dark contact shadow and tyres on all 10 drives. Update 150 has none; the car floats, with the exhaust tips below it.
+- `00150/swap-scene-0099-to-scene-0014.png`: after the swap the picture becomes 0014's road (orange bus, curved kerb, grass) with both histories. A faint dark ghost of 0099's lorry remains in the free-history swap.
+
+These numbers are the held-out baseline for the scale arms.
+
+**Scale run submitted** (05 Dec ~01:20 UTC, on the parent's go-ahead, with the commands above): main arm 3774732 and control arm 3774734 (A6000, 2 h slices). Both are pending at submission.

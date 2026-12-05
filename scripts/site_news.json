@@ -1,5 +1,22 @@
 [
  {
+  "when": "5 Dec, 04:36",
+  "text": "Bigger training run (128 practice drives + shadow fix), step 150: our car has its shadow again (left offline model, right our live model, on 10 drives it never trained on). Shadow strength 51 vs the offline model's 66 (the previous run: none). It follows the input on all 10 new drives and in all 40 swap tests, with late-drive error 25.7 (previous run 26.8). Still softer than the offline model.",
+  "img": "figs/report_live_scale150_shadow.jpg",
+  "tags": [
+   "image"
+  ]
+ },
+ {
+  "when": "5 Dec, 04:36",
+  "text": "Bigger run at step 150 on the Boston test drive (columns: input, offline model, before training, step 150): street, truck, crossing and traffic kept through the whole drive, and a shadow under our car.",
+  "img": "figs/report_live_scale150_0234.jpg",
+  "video": "videos/live_scale150_0234.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "5 Dec, 02:34",
   "text": "The bigger training run for the one-frame-at-a-time model has started: 128 practice drives with the fixes for the floating car and lost small details. A comparison run (old recipe, same 128 drives) starts next. First test pictures in about 1.5 hours.",
   "tags": [

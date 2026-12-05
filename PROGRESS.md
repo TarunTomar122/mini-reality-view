@@ -2955,3 +2955,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 02:34 UTC on-track check: shorter slices worked: scale MAIN arm 3774732 RUNNING on landonia11 since about 01:59; control arm 3774734 est. start 02:54. Main update 150 + evals expected about 03:30-04:15. VPN/Kerberos fine (watchdog restarted 02:00).
 
 - 2026-12-05 03:14 UTC on-track check: both scale arms RUNNING on landonia11: main at update 100, control at 23 (requeued slices). Main 150 + evals about 03:45-04:30. Watchdog reconnected the VPN at 03:05. Kerberos to 12:34.
+
+- 2026-12-05 03:54 UTC on-track check: scale MAIN reached update 150 but job 3774732 TIMEOUT at 03:49 during the 150 standard eval, no requeue: builder told to resubmit + fix the requeue. Held-out eval of main@150 (3774864) running: first drives student late MAE 27.6/33.2/21.9 vs CausVid 34.3/39.1/26.8, contact-shadow 50.5/68.4/27.2 vs CausVid 50.2/82.8/44.4 (pilot was -4.0): shadow fix works. Control arm at update 81. Watchdog reconnected VPN at 03:47.

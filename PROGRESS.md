@@ -2995,3 +2995,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 13:55 UTC on-track check: combo and grain arms training (41 min into the 200 -> 300 slice); main@300 sharpness/grain scoring 3775656 queued as baseline. Sharpness code pushed (928d2d3). VPN fine.
 
 - 2026-12-05 14:35 UTC on-track check: main@300 sharpness/grain baseline scored (3775656 COMPLETED). combo back RUNNING after its slice requeue; grain requeued (pending). Both resume from their last checkpoint toward update 300.
+
+- 2026-12-05 15:15 UTC on-track check: combo reached update 300, scoring running; grain at 273, running again (last 27 updates + scoring).

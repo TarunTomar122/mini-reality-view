@@ -2977,3 +2977,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 08:34 UTC on-track check: sharp-full (unpooled t=833 detail arm) RUNNING 40 min; sharp-cont back in queue for its scoring; sharp-chroma, main 300 held-out and showcase render pending (we get about one A6000 at a time this morning). Control held. Watchdog reconnected VPN 08:32.
 
 - 2026-12-05 09:15 UTC on-track check: sharp-full and sharp-cont both trained to update 200 (scoring pending); sharp-chroma RUNNING. On held-out 0104, cont already keeps more edge contrast than main@150 (0.61 vs 0.55 covered), so full must beat cont. HELD main arm 3774874 (only its 300 held-out eval left) so the showcase render and sharp scoring go first; release later with scontrol release 3774874 3774875.
+
+- 2026-12-05 09:54 UTC on-track check: showcase render RUNNING (A6000 3775254 + 1g 3775367). All three sharp arms trained to 200; scoring slow (one A6000 at a time). First same-drive read (held-out 0104, share of CausVid edge contrast kept, covered/gaps): full 0.632/0.316 vs cont 0.612/0.307: small gain, no verdict yet. Main and control arms held.

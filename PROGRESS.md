@@ -3013,3 +3013,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 19:16 UTC on-track check: tex01 (scoring stage after its training slice) and tex03 (training) both RUNNING on landonia11. Watchdog reconnected VPN 18:48.
 
 - 2026-12-05 19:43 UTC Owner switched the orchestrator from Opus 5.5 to Sonnet 5.5 and asked that ALL plans and code be reviewed by Astra from now on. Rule saved; sharpness builder told to send commit + 5-line plan before submitting anything new (running tex01/tex03 continue).
+
+- 2026-12-05 19:56 UTC on-track check: tex01@200 (decoded texture loss weight 0.1, 50 updates from main@150) cuts the scene-0234 grid score 16.2 (cont@200) -> 12.2 (CausVid 3.9), crisper cars, no coarser lattice; its gate checks (3775920) and tex03 scoring still running. Code is commit 900c58d: sent to Astra for the first review under the new rule (also asked for the next-arm recommendation).

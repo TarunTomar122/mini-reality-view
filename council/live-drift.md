@@ -287,3 +287,24 @@ Main arm: 128 chase drives, with the shadow band, the finer 2×2 layout term and
 - Unchanged from the pilot: the picture is softer and greyer than CausVid, and the trees have splat grain. The nearest edge cars are still smeared ghosts: 0234 t121 left, 0043 t090-t108 left, held-out 0016 t096 white car. In the held-out free-history swap there is still a faint ghost of the old drive's lorry. The finer 2×2 term did not visibly fix the edge smear at 150.
 
 **Verdict (main arm, 150): passes every gate**: late MAE on both drives, paired swap, causality, and the new contact-shadow gate (strict). It is slightly better than the pilot on held-out MAE and swaps. It fixes the floating car and is otherwise the same picture as the pilot. The remaining look problems are the edge-car smear, tree grain and low colour. The control arm (same 128 drives, pilot recipe) will separate the effect of more drives from the effect of the fixes.
+
+## Scale run, control arm at update 150, and the comparison
+
+Control arm: the same 128 chase + 64 photo drives with the pilot recipe and no new flags; 3774734 then 3774875. Run folder `runs/realook/live_distill2/832x480/arm-control/`, local copies in `pulled/realook/live_distill2/arm-control/150/`. The requeue fix worked here: its 05:13 slice ended in the update-0 eval and the job went back to PENDING instead of TIMEOUT.
+
+| Update 150 | Pilot (16 drives) | Control (128 drives) | Main (128 drives + fixes) | CausVid |
+|---|---:|---:|---:|---:|
+| Late MAE 0234 / 0043 | 29.39 / 27.87 | 29.20 / 27.57 | 29.48 / 27.28 | 36.07 / 32.78 |
+| Paired swap 0043→0234, extra drop | 4/4, 23-26 | 4/4, 24-27 | 4/4, 23-29 | – |
+| Shadow 0234 s0/s1, 0043 s0/s1 | none | 13.5, 33.6, −0.7, −0.1 (**fail**) | 77.3, 78.1, 54.1, 50.1 (**pass**, strict) | 90.8, 98.1, 88.4, 68.2 |
+| Held-out late MAE (10 drives) | 26.79 | 26.52 | **25.68** | 31.40 |
+| Held-out swaps / extra drop / margin | 40/40, 20.4, 15.2 | 40/40, 20.8, 17.5 | 40/40, 21.3, 17.5 | – |
+| Held-out shadow mean (strict) | −4.0 (fail) | −5.0 (fail) | **50.8 (pass)** | 65.5 |
+| Late saturation 0234 / 0043 | 0.15-0.16 | 0.17 / 0.17 | 0.17 / 0.15 | 0.19-0.21 |
+
+**Control look** (`eval/00150/scene-0043-seed0.png`, `shadow-scene-0234-seed0.png`, `heldout_eval/00150/shadow-crops.png`, `scene-0016.png`): the layout is the same as the pilot and main arm (0043 barrier line, arrows, road text, overpass; held-out streets and swaps follow the control). **The car floats.** Black exhaust tips hang under the bumper, and on 0234 t143 a faint shadow sits detached below the car. On the held-out sheet the car floats on all 10 drives. The edge-car smear (0043 t090-t108 left) and the tree grain are the same as in the other two.
+
+**Verdict at 150.**
+- **Control passes** late MAE, paired swap and causality, but **fails the contact-shadow gate** (as the pilot does). Going from 16 to 128 drives on its own changes little at 150: held-out MAE 26.5 vs 26.8, and the swap margin rises from 15 to 17.5.
+- **Main passes everything, including the shadow gate.** The contact shadow comes from the shadow band (main vs control at the same data). Main is also best on held-out MAE (25.7). The finer layout term and the on-policy step cost nothing measurable on MAE or swaps. Neither visibly reduced the edge-car smear at 150.
+- Recommendation: carry the main arm's recipe forward. The remaining look problems (edge-car smear, tree grain, low colour) are not fixed by more drives or by the 2×2 term. They need a different lever, for example a per-object or edge term on the nearest cars, or a stronger teacher match in holes next to covered objects. Both arms continue to 300 on their own (standard eval at 300, then held-out 0/150/300 in-job; held-out 150 already exists and is skipped).

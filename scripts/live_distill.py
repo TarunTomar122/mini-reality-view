@@ -228,7 +228,7 @@ def tae_step(tae, z, memory, first):
         if isinstance(block, (taehv.MemBlock, taehv.SuperMemBlock)):
             prev = memory.get(i)
             past = torch.cat([torch.zeros_like(x[:1]) if prev is None else prev.to(x), x[:-1]], 0)
-            new[i] = x[-1:].detach()
+            new[i] = x[-1:].detach().clone()      # a clone: a view would keep the whole plane's activations alive
             x = block(x, past)
         else:
             x = block(x)
@@ -394,7 +394,8 @@ def texture_loss(tae, x0, teacher, memory, first, excluded, covered):
     for group in groups:
         if group.any():
             total = total + err[group].mean()
-    return total if torch.is_tensor(total) else err.sum() * 0
+    stats = dict(covered_tiles=int(groups[0].sum()), hole_tiles=int(groups[1].sum()), all_tiles=int(err.numel()))
+    return (total if torch.is_tensor(total) else err.sum() * 0), stats
 
 
 def shadow_band(sprite, px, down=0):
@@ -478,9 +479,9 @@ def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, ba
             excluded = F.interpolate(photo_mask[:, :, 0].float(), scale_factor=8, mode="nearest")[0].expand_as(cov_pix)
             if ego is not None:
                 excluded = torch.maximum(excluded, ego[0].expand_as(cov_pix))
-            texture = texture_loss(SHARP["tae"], x0, teacher, memory, first, excluded, cov_pix)
+            texture, tiles = texture_loss(SHARP["tae"], x0, teacher, memory, first, excluded, cov_pix)
             loss = loss + OPTS["texture_weight"] * texture
-            extra["texture"] = texture.detach().item()
+            extra |= {"texture": texture.detach().item(), "texture_tiles": tiles}
         if final and OPTS["chroma_weight"]:
             chroma, parts = chroma_loss(SHARP["tae"], x0, teacher, covered, photo_mask, ego)
             loss = loss + OPTS["chroma_weight"] * chroma
@@ -588,6 +589,21 @@ def bank_paths():
     return paths
 
 
+def setup_sharp(device):
+    """The tiny decoder (chroma / texture terms) and our car's pixel mask (all final-step terms) on `device`."""
+    if OPTS["chroma_weight"] or OPTS["texture_weight"]:
+        import taehv
+        if L.sha256_file(Path(TAE[0])) != TAE[2]:
+            raise ValueError(f"{TAE[0]}: sha256 mismatch")
+        SHARP["tae"] = taehv.TAEHV(checkpoint_path=TAE[0], arch_name=TAE[1]).to(device, torch.bfloat16).eval()
+        SHARP["tae"].requires_grad_(False)
+    if OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"] or OPTS["spec_weight"] \
+            or OPTS["texture_weight"]:
+        sprite = E.load_sprite()
+        grown = F.max_pool2d(torch.from_numpy((sprite["alpha"] > 0).astype(np.float32))[None, None], 9, stride=1, padding=4)
+        SHARP["ego"] = grown.to(device)   # [1, 1, H, W]: our car (all sprite pixels) + 4 px
+
+
 def train(until):
     from train_vace_sim import save_checkpoint
 
@@ -627,17 +643,7 @@ def train(until):
     if OPTS["shadow_weight"]:
         cells = shadow_band(E.load_sprite(), OPTS["shadow_px"], OPTS["shadow_down"])
         band = torch.from_numpy(cells)[None, None, None].to(student.device)
-    if OPTS["chroma_weight"] or OPTS["texture_weight"]:
-        import taehv
-        if L.sha256_file(Path(TAE[0])) != TAE[2]:
-            raise ValueError(f"{TAE[0]}: sha256 mismatch")
-        SHARP["tae"] = taehv.TAEHV(checkpoint_path=TAE[0], arch_name=TAE[1]).to(student.device, torch.bfloat16).eval()
-        SHARP["tae"].requires_grad_(False)
-    if OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"] or OPTS["spec_weight"] \
-            or OPTS["texture_weight"]:
-        sprite = E.load_sprite()
-        grown = F.max_pool2d(torch.from_numpy((sprite["alpha"] > 0).astype(np.float32))[None, None], 9, stride=1, padding=4)
-        SHARP["ego"] = grown.to(student.device)   # [1, 1, H, W]: our car (all sprite pixels) + 4 px
+    setup_sharp(student.device)
     L.atomic_json(ident, ROOT / "training_identity.json")
     rng, generator = random.Random(0), torch.Generator().manual_seed(0)
 
@@ -976,8 +982,10 @@ def texture_test(tae, student, clean, ctx, teacher, covered, photo_mask, band):
     cov = torch.ones(4, 64, 64)
     none = torch.zeros(4, 64, 64)
     hist = (mem2, {k: v.clone() for k, v in mem2.items()})
-    loss = texture_loss(tae32, zc, (zc + .3 * torch.randn(zc.shape, generator=torch.Generator().manual_seed(14))).detach(),
-                        hist, False, none, cov)
+    loss, tiles = texture_loss(tae32, zc, (zc + .3 * torch.randn(zc.shape, generator=torch.Generator().manual_seed(14))).detach(),
+                               hist, False, none, cov)
+    assert tiles == dict(covered_tiles=4, hole_tiles=0, all_tiles=4), tiles
+    assert all(m._base is None for m in mem2.values())   # stored memories are clones, not views of the plane
     loss.backward()
     assert loss.item() > 0 and zc.grad.abs().sum() > 0 and zp.grad is None
     # (c) tiling covers all 480 rows; features: 4 px and 10 px diagonals and broadband noise cost, a shift barely.

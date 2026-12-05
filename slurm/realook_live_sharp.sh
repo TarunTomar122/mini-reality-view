@@ -74,6 +74,7 @@ case "${1:-}" in
             steps) submit "mrv-sharp-steps-${1:?name}" 00:55:00 steps "$@" ;;
             weave) submit "mrv-sharp-weave" 00:55:00 weave "$@" ;;
             weavetae) submit "mrv-sharp-weavetae" 00:55:00 weavetae "$@" ;;
+            texprobe) submit "mrv-sharp-texprobe" 00:55:00 texprobe "$@" ;;
             selftest)
                 id=$(sbatch --parsable --export="ALL,MRV_SHARP_CODE=$code" --job-name=mrv-sharp-selftest \
                     --cpus-per-task=4 --mem=16G --time=00:20:00 "$code/realook_live_sharp.sh" selftest)
@@ -110,6 +111,10 @@ case "${1:-}" in
             run "$code/live_distill2_eval.py" --ckpt-root "$arm" --out "$arm/heldout_eval" --step "$until"
         "$py" "$code/live_distill2_eval.py" --verdict --out "$arm/heldout_eval" > "$arm/heldout_eval/verdict.json"
         [[ -s "$arm/eval/$stamp/report.json" ]] || run "${trainer[@]}" eval --step "$until" "$@"
+        ;;
+    texprobe)   # memory / tile probe of the corrected texture term: texprobe OUT CKPT
+        shift
+        run "$code/live_texture_probe.py" "$@"
         ;;
     weavetae)   # does the tiny decoder show the weave: weavetae OUT CKPT_ROOT STEP
         shift

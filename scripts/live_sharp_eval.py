@@ -154,40 +154,65 @@ def weave_scores(frames, rows=(160, 416), width=256):
     return out | {"max": float(max(vals)), "mean": float(np.mean(vals))}
 
 
-def peak_search(frames, tile=128, periods=(3, 32), top=3):
-    """Whole-frame search for any regular repeat: luminance tiles (tile px, covering the frame, every second frame)
-    are Hann-windowed and their power spectra averaged; every bin with a period of 3-32 px in any direction is
-    compared with its surroundings (wrapped 7x7 minus the 3x3 centre). Returns the strongest peaks with ratio,
-    period (px), direction (deg) and absolute power (log10, per pixel), plus the absolute power of the 3-8 px band."""
+def spectrum_peaks(power, periods=(3, 32), top=3):
+    """Peaks of an averaged tile power spectrum [tile, tile] (per pixel): every bin with a period of 3-32 px in any
+    direction against its surroundings (wrapped 7x7 minus the 3x3 centre) -> top peaks (ratio, period, direction,
+    log10 absolute power) and the absolute power of the 3-8 px band."""
     from scipy.ndimage import uniform_filter
 
-    y = frames[::2].astype(np.float32) @ LUMA
-    h, w = y.shape[1:]
-    rows = list(range(0, h - tile + 1, tile)) + ([h - tile] if h % tile else [])
-    cols = list(range(0, w - tile + 1, tile)) + ([w - tile] if w % tile else [])
-    win = np.hanning(tile)[:, None] * np.hanning(tile)[None]
-    power = 0
-    for r in rows:
-        for c in cols:
-            t = y[:, r:r + tile, c:c + tile]
-            t = t - t.mean((1, 2), keepdims=True)
-            power = power + (np.abs(np.fft.fft2(t * win)) ** 2).mean(0)
-    power = power / (len(rows) * len(cols) * tile ** 2)
+    tile = power.shape[0]
     around = (uniform_filter(power, 7, mode="wrap") * 49 - uniform_filter(power, 3, mode="wrap") * 9) / 40
     ratio = (power + 1e-9) / (around + 1e-9)
     f = np.fft.fftfreq(tile)
     fy, fx = np.meshgrid(f, f, indexing="ij")
     radius = np.hypot(fy, fx)
-    with np.errstate(divide="ignore"):
-        period = np.where(radius > 0, 1 / np.maximum(radius, 1e-9), np.inf)
+    period = 1 / np.maximum(radius, 1e-9)
     half = (fy > 0) | ((fy == 0) & (fx > 0))
-    valid = half & (period >= periods[0]) & (period <= periods[1])
+    valid = half & (radius > 0) & (period >= periods[0]) & (period <= periods[1])
     order = np.argsort(np.where(valid, ratio, -1).ravel())[::-1][:top]
     peaks = [dict(ratio=float(ratio.flat[i]), period_px=float(period.flat[i]),
                   direction_deg=float(np.degrees(np.arctan2(fy.flat[i], fx.flat[i]))),
                   log10_power=float(np.log10(power.flat[i] + 1e-9))) for i in order]
     band = valid & (period <= 8)
     return dict(peaks=peaks, max_ratio=peaks[0]["ratio"], log10_power_3_8px=float(np.log10(power[band].mean() + 1e-9)))
+
+
+def tile_origins(size, tile):
+    starts = list(range(0, size - tile + 1, tile))
+    return starts if starts[-1] + tile == size else starts + [size - tile]
+
+
+def tile_power(y, tile):
+    """Hann-windowed, DC-free power spectra of all tiles covering [F, H, W] -> ([F, ty, tx, tile, tile], rows, cols)."""
+    rows, cols = tile_origins(y.shape[1], tile), tile_origins(y.shape[2], tile)
+    win = np.hanning(tile)[:, None] * np.hanning(tile)[None]
+    t = np.stack([np.stack([y[:, r:r + tile, c:c + tile] for c in cols], 1) for r in rows], 1)
+    t = t - t.mean((-2, -1), keepdims=True)
+    return np.abs(np.fft.fft2(t * win)) ** 2 / tile ** 2, rows, cols
+
+
+def peak_search(frames, tile=128, periods=(3, 32), top=3):
+    """Whole-frame diagnostic: tiles covering the frame (every second frame), spectra averaged, spectrum_peaks."""
+    y = frames[::2].astype(np.float32) @ LUMA
+    power, _, _ = tile_power(y, tile)
+    return spectrum_peaks(power.mean((0, 1, 2)), periods, top)
+
+
+def region_peaks(frames, cover, ego, tile=128, periods=(3, 32), top=3):
+    """The weave search with the region rule (the same rule as the texture loss): tiles touching our car (`ego`
+    [H, W]) are not eligible; the others are split per frame into covered (covered fraction >= 0.5) and hole tiles,
+    and each group's spectra are averaged and searched (spectrum_peaks). Every second frame. Returns per group the
+    peaks and the eligible tile count."""
+    y = frames[::2].astype(np.float32) @ LUMA
+    c = cover[::2]
+    power, rows, cols = tile_power(y, tile)
+    ok = np.array([[not ego[r:r + tile, q:q + tile].any() for q in cols] for r in rows])
+    frac = np.stack([np.stack([c[:, r:r + tile, q:q + tile].mean((1, 2)) for q in cols], 1) for r in rows], 1)
+    out = {}
+    for name, group in (("covered", ok[None] & (frac >= .5)), ("hole", ok[None] & (frac < .5))):
+        n = int(group.sum())
+        out[name] = (spectrum_peaks(power[group].mean(0), periods, top) | {"tiles": n}) if n else {"tiles": 0}
+    return out
 
 
 def grid_score(frames):
@@ -219,7 +244,8 @@ def measure(frames, teacher, cover, ego, ticks):
     out["colour_flicker"] = dict(student=colour_flicker(f, allm), teacher=colour_flicker(t, allm))
     out["grid"] = dict(student=grid_score(f), teacher=grid_score(t))
     out["weave"] = dict(student=weave_scores(f), teacher=weave_scores(t))
-    out["peaks"] = dict(student=peak_search(f), teacher=peak_search(t))
+    out["peaks"] = dict(student=peak_search(f), teacher=peak_search(t))              # whole frame: diagnostic only
+    out["region_peaks"] = dict(student=region_peaks(f, c, ego), teacher=region_peaks(t, c, ego))
     return out
 
 
@@ -241,6 +267,15 @@ def summarise(cases):
             if vals:
                 stats[key] = float(np.mean(vals))
         out[region] = stats
+    for region in ("covered", "hole"):
+        rows = [c["region_peaks"] for c in cases if "region_peaks" in c
+                and c["region_peaks"]["student"][region].get("tiles") and c["region_peaks"]["teacher"][region].get("tiles")]
+        if rows:
+            out[f"region_peaks_{region}"] = {
+                who: dict(max_ratio=float(np.mean([r[who][region]["max_ratio"] for r in rows])),
+                          log10_power_3_8px=float(np.mean([r[who][region]["log10_power_3_8px"] for r in rows])),
+                          tiles=int(sum(r[who][region]["tiles"] for r in rows)))
+                for who in ("student", "teacher")} | {"drives": len(rows)}
     for key in ("weave", "peaks"):
         rows = [c[key] for c in cases if key in c]
         if rows and key == "weave":
@@ -408,6 +443,24 @@ def self_test():
     p10, pp = peak_search(diag10), peak_search(plain)
     assert p10["max_ratio"] > 20 and abs(p10["peaks"][0]["period_px"] - 10 / np.sqrt(2)) < 1 and pp["max_ratio"] < 4, \
         (p10["peaks"][0], pp["peaks"][0])
+    # Region rule: a strong repeat confined to tiles touching our car must not win the covered or hole search.
+    ego_mask = np.zeros((480, 832), bool)
+    ego_mask[380:480, 300:520] = True
+    confined = plain.astype(np.float32).copy()
+    region = np.zeros((480, 832), bool)
+    region[352:480, 256:640] = True                      # exactly the tiles that touch ego_mask
+    confined[:, region] += (40 * np.cos(2 * np.pi * (yy + xx) / 10))[region][None, :, None]
+    confined = np.clip(confined, 0, 255).astype(np.uint8)
+    cover_all = np.ones((2, 480, 832), bool)
+    rp = region_peaks(confined, cover_all, ego_mask)
+    assert rp["covered"]["max_ratio"] < 4 and rp["hole"] == {"tiles": 0}, rp["covered"]["peaks"][0]
+    assert peak_search(confined)["max_ratio"] > 4                       # the whole-frame diagnostic sees it
+    rp10 = region_peaks(diag10, cover_all, ego_mask)
+    assert rp10["covered"]["max_ratio"] > 20 and rp10["covered"]["tiles"] == len(diag10[::2]) * (4 * 7 - 6)
+    half_cover = cover_all.copy()
+    half_cover[:, :, 416:] = False
+    rp_h = region_peaks(diag10, half_cover, ego_mask)
+    assert rp_h["covered"]["tiles"] + rp_h["hole"]["tiles"] == rp10["covered"]["tiles"] and rp_h["hole"]["tiles"] > 0
     flat = np.full((2, 480, 832, 3), 90, np.uint8)
     assert np.isfinite(weave_scores(flat)["max"]) and np.isfinite(peak_search(flat)["max_ratio"])
     print("SELFTEST PASS edges (contrast, width, sign), hf, colour, regions", flush=True)

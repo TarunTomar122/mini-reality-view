@@ -1,5 +1,14 @@
 [
  {
+  "when": "5 Dec, 10:00",
+  "text": "Clean video of the one-frame-at-a-time live model (1 GPU, no delay), Boston drive: left the raw 3D splats, right our live model. It keeps the street, crossing, traffic and our car's shadow; it is still smudgier than the offline model (cars at the edge, trees), which is what we are fixing now.",
+  "img": "figs/posters/live_model_0234.jpg",
+  "video": "videos/x/live_model_0234.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "5 Dec, 05:56",
   "text": "Comparison settles it: the shadow comes from the fix, not the extra drives. On 10 new drives at step 150, the run with the shadow fix draws a shadow on 10 of 10 (strength 51); the same 128 drives without the fix draw none (0 of 10). Both follow the input in all 40 swap tests.",
   "tags": [

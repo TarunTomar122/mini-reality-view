@@ -1,0 +1,99 @@
+# Making the live model sharp
+
+Goal: the one-frame-at-a-time live model (832×480, one A6000, no lookahead) should look as sharp and colourful as the
+offline CausVid renderer, without losing what already works: it follows the splat input, it does not drift, and it
+draws the shadow under our car.
+
+Starting point: the scale run's main arm at update 150 ("main@150"). Every arm below continues it exactly (same
+weights, optimizer state and random draws), so arms trained to the same update saw the same training drives in the
+same order. The plain continuation ("cont") is the control for the 50-update arms; main@300 is the control for the
+100-update arms. Code: `scripts/live_distill.py` (training terms), `scripts/live_sharp_eval.py` (sharpness, colour and
+weave scores), `scripts/live_weave.py` (inference-only tests), `slurm/realook_live_sharp.sh`. Cluster copies in
+`scripts_sharp/`; runs in `runs/realook/live_sharp/832x480/`; local copies in `pulled/realook/live_sharp/`.
+
+## What was wrong
+
+Measured on the 10 held-out drives (late third of each drive), main@150 against the offline model:
+
+- **Colour.** Saturation 0.71× the offline model's on splat-covered areas and 0.53× in the gaps.
+- **Edges.** Only 0.48 of the offline model's edge contrast survives at its strongest edges on covered areas, and 0.12
+  in the gaps. Total fine detail is about the same as the offline model's, but it sits in the wrong places.
+- **The weave.** This is what the owner called "grainy and noisy". It is a regular stipple over the parked cars and
+  trees, clean on the road and our car. In a frequency spectrum it is a set of sharp peaks at 4, 8 and 16 px: the
+  model's latent grid. Worst peak on scene-0234: 20.8 for main@150 against 3.9 for the offline model.
+
+Tests run without training, to find where the weave comes from:
+
+| Test | Result | Verdict |
+|---|---|---|
+| Same latents decoded by the streaming and the full Wan decoder | identical (0.16/255) | not the decoder |
+| Copy of the splat input's grain? | the grain lines up with the control at only 0.04 | not copying |
+| A third, lower-noise denoising step | grain energy up (7.8 → 8.3) | not leftover noise |
+| 4 denoising steps instead of 2 | worse (worst peak 20.9 → 28.3) | not the step count |
+| Final-step VACE hint 1.0 instead of 1.3 | small change; scale 0 destroys the picture | not mainly the hint |
+| Before vs after the first cache eviction | stronger before | not the eviction |
+| Update 0 (before any distillation) | already present | inherited from the warm start |
+
+So the weave is in the latents the model predicts. Every training loss averages over 2×2 or 4×4 latent cells, so
+nothing tells the model what each single cell should be.
+
+## Arms
+
+| Arm | From → to | What it adds | Verdict |
+|---|---|---|---|
+| cont | main@150 → 200 | nothing (control) | colour and edges a little better than main@150 |
+| full | main@150 → 200 | per-cell teacher match on covered cells, final step | small, consistent gain over cont; weave barely moves |
+| chroma | main@150 → 200 | decoded colour statistics vs teacher | small colour gain, no sharpness change |
+| combo | full@200 → 300 | full + chroma at weight 1 | better colour; weave unchanged; **fails** the strict shadow gate |
+| grain | full@200 → 300 | + latent roughness per block | removes the fine weave but makes a strong 16 px diagonal lattice: **rejected** |
+| tex01 | main@150 → 200 | decoded texture loss, weight 0.1 | weave down, cars crisper, colour up; **passes all gates** |
+| tex03 | main@150 → 200 | decoded texture loss, weight 0.3 | weave down more, cars crisper still; **fails** strict shadow on one drive (0101: 0.47 of the offline shadow, gate 0.50) |
+
+The texture loss decodes the model's final-step estimate and the teacher latent with a small differentiable decoder.
+Per image tile it then matches how much of the picture's fine detail sits at the 4, 8 and 16 px repeats, in every
+direction. It does not ask for pixel alignment, so it cannot win by blurring. Astra found a bug in the first version:
+that decoder ran without its memory of the previous frames, so it did not see exactly what the deployed decoder shows.
+tex01 and tex03 ran with that bug; the fix is commit f80aa4b, not yet run.
+
+## Numbers
+
+Held-out (10 drives), late third:
+
+| | main@150 | cont@200 | tex01@200 | tex03@200 |
+|---|---|---|---|---|
+| Edge contrast kept, covered / gaps | 0.48 / 0.12 | 0.53 / 0.16 | 0.63 / 0.20 | 0.66 / 0.21 |
+| Saturation vs offline, covered / gaps | 0.71 / 0.53 | 0.77 / 0.58 | 0.82 / 0.74 | 0.87 / 0.83 |
+| Swaps (40) | 40/40 | – | 40/40 | 40/40 |
+| Swap preference margin | 17.5 | – | 18.6 | 19.0 |
+| Contact shadow, mean (offline 65.5) | 50.8 | – | 59.1 | 59.6 |
+| Weakest drive's shadow vs offline (gate 0.50) | 0.61 | – | 0.60 | **0.47** |
+| Late covered MAE (offline 31.4) | 25.7 | – | 27.4 | 27.2 |
+
+tex01 on scene-0234 / 0043 (two seeds): covered MAE 31.1 / 29.8 (gates 40.7 / 39.6), causality and control swaps pass,
+contact shadow 94.0, 93.1 / 71.6, 65.7 (offline 90.8, 98.1 / 88.4, 68.2).
+
+scene-0234 weave, late third (offline: worst 3.9, mean 1.7):
+
+| | worst peak | mean | 16 px diagonals |
+|---|---|---|---|
+| main@150 | 20.8 | 6.5 | 6.3 / 8.1 |
+| cont@200 | 16.2 | 5.7 | 5.5 / 7.8 |
+| tex01@200 | 12.2 | 4.5 | 4.0 / 5.3 |
+| tex03@200 | 13.0 | 4.0 | 2.8 / 3.1 |
+
+Covered MAE rises a little as the picture moves toward the offline model, which itself scores 31.4 on this measure.
+
+## For the owner
+
+Side-by-side video (left "Offline model", right "Our live model", scene-0234 seed 0, the tex01 model):
+`pulled/realook/live_sharp/owner/offline_vs_live_tex01_0234.mp4`, with stills at ticks 90, 121 and 150 next to it
+(`offline_vs_live_tex01_0234_t090.jpg`, `_t121.jpg`, `_t150.jpg`).
+
+## Verdict so far
+
+The decoded texture loss is the first thing that visibly removes the grain without blurring: the parked cars get their
+plates, tail lights and wheels back. The weave is still visible in background trees. **Current best: tex01** (weight
+0.1), the only texture arm that passes every gate; weight 0.3 removes a little more weave but loses too much shadow on
+one drive. Next, once Astra has reviewed it:
+rerun the texture arm with the decoder-memory fix, rescore everything on the same held-out frames with the broader
+weave search, and extend the winner. Crop sheet: `pulled/realook/live_sharp/crops-0234-cont-tex01-tex03.jpg`.

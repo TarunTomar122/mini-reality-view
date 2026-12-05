@@ -2993,3 +2993,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 13:15 UTC on-track check: gate checks on 10 held-out drives PASS for full@200 and chroma@200: swaps 40/40 (margin 17.6 vs 17.5), contact shadow 57.7/57.5 vs main@150 50.8 (CausVid 65.5), strict shadow pass, late MAE 26.78/26.36 (main@150 25.68, CausVid 31.4). combo 3775512 and grain 3775536 now RUNNING on landonia11 (updates 200 -> 300). Kerberos to 22:33.
 
 - 2026-12-05 13:55 UTC on-track check: combo and grain arms training (41 min into the 200 -> 300 slice); main@300 sharpness/grain scoring 3775656 queued as baseline. Sharpness code pushed (928d2d3). VPN fine.
+
+- 2026-12-05 14:35 UTC on-track check: main@300 sharpness/grain baseline scored (3775656 COMPLETED). combo back RUNNING after its slice requeue; grain requeued (pending). Both resume from their last checkpoint toward update 300.

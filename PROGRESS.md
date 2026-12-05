@@ -2973,3 +2973,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 07:15 UTC on-track check: A6000 queue busy. Running: sharp-cont 3775243 (equal-update continuation control). Done: sharp metrics 3775242. Pending (Priority): sharp-full, sharp-chroma, main arm (300 held-out eval), control arm, showcase render 3775254 (first try failed in 1.4 min, builder fixed). Watchdog reconnected VPN 06:58.
 
 - 2026-12-05 07:54 UTC on-track check: sharp-cont (equal-update control) finished 50 updates (checkpoint 200), scoring next; sharp-full, sharp-chroma, main 300 held-out eval and showcase render still pending on Priority (A6000s busy). Showcase 2080 Ti attempt 3775279 FAILED (training/eval needs ~18 GB). HELD the control arm 3774875 (its key answer is in) so our A6000 jobs for the sharpness push go first; release with scontrol release 3774875.
+
+- 2026-12-05 08:34 UTC on-track check: sharp-full (unpooled t=833 detail arm) RUNNING 40 min; sharp-cont back in queue for its scoring; sharp-chroma, main 300 held-out and showcase render pending (we get about one A6000 at a time this morning). Control held. Watchdog reconnected VPN 08:32.

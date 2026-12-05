@@ -264,3 +264,26 @@ What I saw in the pictures:
 These numbers are the held-out baseline for the scale arms.
 
 **Scale run submitted** (05 Dec ~01:20 UTC, on the parent's go-ahead, with the commands above): main arm 3774732 and control arm 3774734 (A6000, 2 h slices). Both are pending at submission.
+
+## Scale run, main arm at update 150
+
+Main arm: 128 chase drives, with the shadow band, the finer 2×2 layout term and on-policy second step; 3774732 then 3774874, A6000. Run folder `runs/realook/live_distill2/832x480/arm-main/`, local copies in `pulled/realook/live_distill2/arm-main/150/`. Training ran at about 35 s/update with 17.5 GiB reserved, as in the pilot. In the first 10 updates the weighted shadow term was about 1.4× the layout term and the fine term about 0.6×. By update 150 they were layout 0.042, fine 0.061, shadow 0.10.
+
+**Slurm.** The arms were queued with an estimated start of 05:59. Lowering the pending jobs to 55-minute slices with 2 CPUs and 32 GB (the pilot's peak was 19 GB, about 0.9 CPU on average) let main start at 01:59 and control at 02:52. Main's second slice ended as TIMEOUT during the update-0 eval's model load. The eval only checks the stop flag inside rollouts, and Slurm never requeues a TIMEOUT. Fixed in b71bb79: the signal now comes 180 s ahead, and a forced `scontrol requeue` follows 90 s after it. Main was resubmitted (3774874), and control was moved onto the fixed script after saving (3774875).
+
+| Update 150 | Pilot (16 drives) | Main arm (128 drives + fixes) | CausVid |
+|---|---:|---:|---:|
+| Late MAE 0234 / 0043 (gate 40.7 / 39.6) | 29.39 / 27.87 | **29.48 / 27.28** | 36.07 / 32.78 |
+| Paired swap, 0043→0234 (planes 14/23 × oracle/free) | 4/4, extra drop 23-26 | **4/4, extra drop 23-29**, prefers 0234 by 17-19 | – |
+| Contact shadow 0234 / 0043, two seeds (strict ≥ ½ CausVid) | none (see update-300 crops) | **77.3, 78.1 / 54.1, 50.1**, min ratio 0.61, pass | 90.8, 98.1 / 88.4, 68.2 |
+| Held-out late MAE, mean of 10 fresh drives | 26.79 | **25.68** (10/10 better than update 0) | 31.40 |
+| Held-out swaps, both directions | 40/40, extra drop 20.4 | **40/40, extra drop 21.3**, margin 17.5 | – |
+| Held-out contact shadow, mean (strict gate) | −4.0 (fail) | **50.8** (pass, min ratio 0.61) | 65.5 |
+| Late saturation 0234 / 0043 | 0.15-0.16 | 0.17 / 0.15 | 0.19-0.21 |
+
+**Look** (`eval/00150/scene-0234-seed0.png`, `scene-0043-seed0.png`, `shadow-scene-*.png`, `heldout_eval/00150/shadow-crops.png`, `scene-0016.png`, `swap-scene-0099-to-scene-0014.png`):
+- Layout, as the pilot: 0234 keeps the truck and trailer, the zebra crossings, the yellow lines and the parked rows. 0043 keeps the barrier line, lane arrows, road text and overpass. On the held-out drives the street follows the control, and the swaps turn into the new drive.
+- **The car no longer floats.** A soft contact shadow and dark tyres sit under our car on every 0234/0043 frame and on all 10 held-out drives. It is lighter than CausVid's (about 60-85% of its contrast). The pilot's floating exhaust tips are gone, and there is no white slab under the car on 0234 t121 (the pilot's update-300 artefact).
+- Unchanged from the pilot: the picture is softer and greyer than CausVid, and the trees have splat grain. The nearest edge cars are still smeared ghosts: 0234 t121 left, 0043 t090-t108 left, held-out 0016 t096 white car. In the held-out free-history swap there is still a faint ghost of the old drive's lorry. The finer 2×2 term did not visibly fix the edge smear at 150.
+
+**Verdict (main arm, 150): passes every gate**: late MAE on both drives, paired swap, causality, and the new contact-shadow gate (strict). It is slightly better than the pilot on held-out MAE and swaps. It fixes the floating car and is otherwise the same picture as the pilot. The remaining look problems are the edge-car smear, tree grain and low colour. The control arm (same 128 drives, pilot recipe) will separate the effect of more drives from the effect of the fixes.

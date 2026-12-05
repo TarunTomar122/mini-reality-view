@@ -11,7 +11,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=64G
 #SBATCH --output=logs/%x-%A_%a.out
-#SBATCH --signal=B:USR1@120
+#SBATCH --signal=B:USR1@180
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$HOME/mini-reality-view}"
 root="$PWD/runs/realook/live_distill2/832x480"
@@ -30,7 +30,9 @@ run() {   # run a python entry point; USR1 asks it to save and exit 75, which re
     local child rc=0
     "$py" -u "$@" &
     child=$!
-    trap 'kill -USR1 "$child" 2>/dev/null || true' USR1
+    # Ask the child to save and exit 75. A model load or an eval cannot always stop in time, so also requeue the
+    # job 90 s later; otherwise Slurm ends it as TIMEOUT and never requeues it.
+    trap 'kill -USR1 "$child" 2>/dev/null || true; (sleep 90; scontrol requeue "${SLURM_JOB_ID:?}") &' USR1
     wait "$child" || rc=$?
     if (( rc == 138 )); then
         rc=0

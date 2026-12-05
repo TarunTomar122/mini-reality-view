@@ -323,6 +323,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
+  <li><time>5 Dec, 05:56 UTC</time>Comparison settles it: the shadow comes from the fix, not the extra drives. On 10 new drives at step 150, the run with the shadow fix draws a shadow on 10 of 10 (strength 51); the same 128 drives without the fix draw none (0 of 10). Both follow the input in all 40 swap tests.</li>
   <li><time>5 Dec, 04:36 UTC</time>Bigger training run (128 practice drives + shadow fix), step 150: our car has its shadow again (left offline model, right our live model, on 10 drives it never trained on). Shadow strength 51 vs the offline model&#x27;s 66 (the previous run: none). It follows the input on all 10 new drives and in all 40 swap tests, with late-drive error 25.7 (previous run 26.8). Still softer than the offline model. <span class="m">(<a href="figs/report_live_scale150_shadow.jpg">picture</a>)</span></li>
   <li><time>5 Dec, 04:36 UTC</time>Bigger run at step 150 on the Boston test drive (columns: input, offline model, before training, step 150): street, truck, crossing and traffic kept through the whole drive, and a shadow under our car. <span class="m">(<a href="figs/report_live_scale150_0234.jpg">picture</a> · <a href="videos/live_scale150_0234.mp4">video</a>)</span></li>
   <li><time>5 Dec, 02:34 UTC</time>The bigger training run for the one-frame-at-a-time model has started: 128 practice drives with the fixes for the floating car and lost small details. A comparison run (old recipe, same 128 drives) starts next. First test pictures in about 1.5 hours.</li>
@@ -332,7 +333,6 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <li><time>4 Dec, 22:36 UTC</time>One-frame-at-a-time model after 300 training steps: about the same as at 150. It still follows the input through the whole drive and passes the tests, but the error went slightly up (32 and 31 vs 29 and 28 at step 150) and our car still floats (no shadow). The bigger run with 128 practice drives and a shadow fix is being prepared.</li>
   <li><time>4 Dec, 20:40 UTC</time>Preparing the next, bigger training run for the one-frame-at-a-time model: 128 practice drives instead of 16, 8 new test drives it has never seen, and fixes for the &#x27;floating car&#x27; (no shadow under our car) and small details getting lost.</li>
   <li><time>4 Dec, 20:34 UTC</time>Breakthrough for the one-frame-at-a-time model: after 150 steps of learning to copy our offline model, it follows the input through the whole drive (columns: input, offline model, before training, after 150 steps). It passes all three tests: input-swap, late-drive error (29 and 28, better than the 40 target) and the look check. Still softer than the offline model. <span class="m">(<a href="figs/report_live_distill150_0234.jpg">picture</a> · <a href="videos/live_distill150_0234.mp4">video</a>)</span></li>
-  <li><time>4 Dec, 18:33 UTC</time>Started the first full live run: six real car cameras in at 10 frames a second, the 3D splat step live on its own GPU, then the 5-GPU conveyor belt, then the screen. It measures the true camera-to-screen delay.</li>
   </ul>
 </section>
 
@@ -342,7 +342,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 5 Dec 2026, 04:36 UTC.</p>
+  <p>Page last built 5 Dec 2026, 05:56 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

@@ -1,5 +1,12 @@
 [
  {
+  "when": "5 Dec, 05:56",
+  "text": "Comparison settles it: the shadow comes from the fix, not the extra drives. On 10 new drives at step 150, the run with the shadow fix draws a shadow on 10 of 10 (strength 51); the same 128 drives without the fix draw none (0 of 10). Both follow the input in all 40 swap tests.",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "5 Dec, 04:36",
   "text": "Bigger training run (128 practice drives + shadow fix), step 150: our car has its shadow again (left offline model, right our live model, on 10 drives it never trained on). Shadow strength 51 vs the offline model's 66 (the previous run: none). It follows the input on all 10 new drives and in all 40 swap tests, with late-drive error 25.7 (previous run 26.8). Still softer than the offline model.",
   "img": "figs/report_live_scale150_shadow.jpg",

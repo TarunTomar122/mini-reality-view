@@ -3011,3 +3011,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 18:35 UTC on-track check: tex01 RUNNING (22 min), tex03 est. start 19:08. Watchdog reconnected VPN 18:26. Kerberos to 22:33 (renew at a later check).
 
 - 2026-12-05 19:16 UTC on-track check: tex01 (scoring stage after its training slice) and tex03 (training) both RUNNING on landonia11. Watchdog reconnected VPN 18:48.
+
+- 2026-12-05 19:43 UTC Owner switched the orchestrator from Opus 5.5 to Sonnet 5.5 and asked that ALL plans and code be reviewed by Astra from now on. Rule saved; sharpness builder told to send commit + 5-line plan before submitting anything new (running tex01/tex03 continue).

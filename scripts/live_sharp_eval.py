@@ -126,22 +126,37 @@ def edge_stats(student, teacher, mask, seed=0):
                 edge_width_teacher=float(np.median(cat["width_teacher"])), edge_samples=int(len(cat["contrast"])))
 
 
-def grid_score(frames):
-    """Latent-grid dither: spectral power at the 8 px and 4 px grid frequencies (both axes) over the power 3 bins
-    around them, on the side regions (rows 160-416, left and right 256 px) where the parked cars and trees are.
-    About 1.5 for the offline CausVid render; the live model's stipple raises it."""
+WEAVE_PERIODS = (4, 8, 16)                      # px; 8 = one latent cell, 16 = two cells
+WEAVE_DIRS = {"H": (0, 1), "V": (1, 0), "D1": (1, 1), "D2": (1, -1)}
+
+
+def weave_scores(frames, rows=(160, 416), width=256):
+    """Regular weave / lattice in the luminance: spectral power at the 4, 8 and 16 px repeats, horizontal, vertical and
+    both diagonals, over the power 3 bins around each peak. Measured on the side regions (where parked cars and trees
+    are; left and right `width` px, rows `rows`). About 1-2 for the offline CausVid render. Returns per period and
+    direction, plus `max` (the worst peak) and `mean`."""
     y = frames.astype(np.float32) @ LUMA
-    win = np.hanning(256)[:, None] * np.hanning(256)[None]
+    n = rows[1] - rows[0]
+    win = np.hanning(n)[:, None] * np.hanning(width)[None]
     power = 0
-    for x0 in (0, y.shape[2] - 256):
-        c = y[:, 160:416, x0:x0 + 256]
+    for x0 in (0, y.shape[2] - width):
+        c = y[:, rows[0]:rows[1], x0:x0 + width]
         c = c - c.mean((1, 2), keepdims=True)
         power = power + (np.abs(np.fft.fft2(c * win)) ** 2).mean(0)
-    ratios = []
-    for a, b in ((32, 0), (0, 32), (64, 0), (0, 64)):
-        around = np.mean([power[(a + i) % 256, (b + j) % 256] for i in (-3, 3) for j in (-3, 3)])
-        ratios.append(power[a, b] / around)
-    return float(np.mean(ratios))
+    out = {}
+    for period in WEAVE_PERIODS:
+        fy, fx = n // period, width // period
+        for name, (dy, dx) in WEAVE_DIRS.items():
+            a, b = dy * fy, dx * fx
+            around = np.mean([power[(a + i) % n, (b + j) % width] for i in (-3, 3) for j in (-3, 3)])
+            out[f"{period}px_{name}"] = float(power[a % n, b % width] / around)
+    vals = list(out.values())
+    return out | {"max": float(max(vals)), "mean": float(np.mean(vals))}
+
+
+def grid_score(frames):
+    """Back-compatible single number: the worst weave peak (see weave_scores)."""
+    return weave_scores(frames)["max"]
 
 
 def colour_flicker(frames, mask):
@@ -167,6 +182,7 @@ def measure(frames, teacher, cover, ego, ticks):
     allm = regions(c, ego)["all"]
     out["colour_flicker"] = dict(student=colour_flicker(f, allm), teacher=colour_flicker(t, allm))
     out["grid"] = dict(student=grid_score(f), teacher=grid_score(t))
+    out["weave"] = dict(student=weave_scores(f), teacher=weave_scores(t))
     return out
 
 
@@ -335,6 +351,13 @@ def self_test():
     stripes[:, :, ::8] = 140
     assert grid_score(stripes) > 10 * max(grid_score(noisy.repeat(8, 1).repeat(9, 2)[:, :480, :832]), 1e-3) or \
         grid_score(stripes) > 50
+    yy, xx = np.mgrid[:480, :832]
+    rng2 = np.random.default_rng(1)
+    base = np.clip(100 + rng2.normal(0, 12, (2, 480, 832)), 0, 255)
+    diag = np.clip(base + 15 * np.cos(2 * np.pi * (yy + xx) / 16)[None], 0, 255).astype(np.uint8)[..., None].repeat(3, -1)
+    plain = base.astype(np.uint8)[..., None].repeat(3, -1)
+    w_d, w_p = weave_scores(diag), weave_scores(plain)
+    assert w_d["16px_D1"] > 20 and w_d["16px_D1"] == w_d["max"] and w_p["max"] < 5, (w_d, w_p)
     print("SELFTEST PASS edges (contrast, width, sign), hf, colour, regions", flush=True)
 
 

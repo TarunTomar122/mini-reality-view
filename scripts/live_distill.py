@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -25,7 +26,7 @@ MISMATCH_FRACTION = .25
 PHOTO_FRACTION = .20
 # Next-run options (all off = the pilot's exact recipe). Set from the command line in main().
 DEFAULTS = dict(shadow_weight=0.0, shadow_px=16, shadow_down=48, fine_pool=0, fine_weight=0.0, fine_edge_gain=0.0, onpolicy=False,
-                max_chase=0, min_chase=4, min_photo=2, init="", full_weight=0.0, chroma_weight=0.0, rough_weight=0.0)
+                max_chase=0, min_chase=4, min_photo=2, init="", full_weight=0.0, chroma_weight=0.0, rough_weight=0.0, spec_weight=0.0, texture_weight=0.0)
 OPTS = dict(DEFAULTS)
 # Sharpness arms (live-sharp): terms graded only on the deployed final denoising step. Filled in train().
 SHARP = dict(tae=None, ego=None)
@@ -273,6 +274,70 @@ def rough_loss(x0, teacher, wt, pool=4):
     return (err * mass).sum() / mass.sum().clamp_min(1e-6)
 
 
+def spec_loss(x0, teacher, wt, block=8, eps=.05):
+    """Latent texture spectrum: per block of 8x8 latent cells (64 px), the log magnitude of the block's 2-D spectrum
+    (DC removed, averaged over channels) vs the teacher's, at every frequency. Shift-tolerant inside a block (no
+    pixel alignment), and unlike a single roughness number it cannot be met with a regular lattice: a 16 px or 8 px
+    pattern raises one frequency far above the teacher's. wt [1, 1, 1, h, w] weights the cells."""
+    h, w = x0.shape[-2] // block * block, x0.shape[-1] // block * block
+
+    def spectrum(x):
+        x = x[:, :, 0, :h, :w].float()
+        x = x.reshape(x.shape[0], x.shape[1], h // block, block, w // block, block).permute(0, 1, 2, 4, 3, 5)
+        x = x - x.mean((-2, -1), keepdim=True)
+        return (torch.fft.rfft2(x).abs().mean(1) + eps).log()          # [1, by, bx, block, block // 2 + 1]
+    with torch.no_grad():
+        target = spectrum(teacher)
+    err = (spectrum(x0) - target).square().mean((-2, -1))     # squared: a few lattice peaks are not averaged away
+    mass = wt[:, 0, 0, :h, :w].float().reshape(-1, h // block, block, w // block, block).mean((2, 4))
+    return (err * mass).sum() / mass.sum().clamp_min(1e-6)
+
+
+TEXTURE_BLOCK = 64
+TEXTURE_PERIODS = (4, 8, 16)     # px: the repeats of the live model's weave (8 = one latent cell)
+
+
+def texture_bins(block=TEXTURE_BLOCK):
+    """rfft2 indices (row, col) of the 4/8/16 px repeats, horizontal / vertical / both diagonals, in a block."""
+    bins = []
+    for period in TEXTURE_PERIODS:
+        f = block // period
+        bins += [(0, f), (f, 0), (f, f), (block - f, f)]          # H, V, D1, D2 (conjugate-folded)
+    return bins
+
+
+def texture_energy(rgb, block=TEXTURE_BLOCK):
+    """Decoded texture: per 64 px block of each frame, the share of the block's (DC-free, Hann-windowed) luminance
+    power at the weave bins (3x3 bins around each), -> [F, by, bx, n_bins]."""
+    y = (.2126 * rgb[:, 0] + .7152 * rgb[:, 1] + .0722 * rgb[:, 2]) * 255
+    h, w = y.shape[-2] // block * block, y.shape[-1] // block * block
+    y = y[:, :h, :w].reshape(y.shape[0], h // block, block, w // block, block).permute(0, 1, 3, 2, 4)
+    y = y - y.mean((-2, -1), keepdim=True)
+    win = torch.hann_window(block, periodic=False, device=y.device)
+    power = torch.fft.rfft2(y * (win[:, None] * win[None])).abs().square()
+    total = power.sum((-2, -1)) - power[..., 0, 0] + 1e-3
+    out = []
+    for r, c in texture_bins(block):
+        rows = [(r + i) % block for i in (-1, 0, 1)]
+        cols = [min(max(c + j, 0), power.shape[-1] - 1) for j in (-1, 0, 1)]
+        out.append(power[..., rows, :][..., cols].sum((-2, -1)) / total)
+    return torch.stack(out, -1)
+
+
+def texture_loss(tae, x0, teacher, weight, eps=1e-4):
+    """Teacher-matched decoded texture: squared log error of texture_energy between the taew2_1 decodes of the
+    student and of the teacher latent, per block and weave bin, weighted by the block's share of `weight`
+    ([1, 1, H, W]: our car and trusted-photo cells excluded). Statistics per block, so no pixel alignment; too much
+    weave and too little texture both cost."""
+    with torch.no_grad():
+        target = texture_energy(tae_decode(tae, teacher.float()))
+    err = ((texture_energy(tae_decode(tae, x0)) + eps).log() - (target + eps).log()).square().mean(-1)
+    b = TEXTURE_BLOCK
+    h, w = weight.shape[-2] // b * b, weight.shape[-1] // b * b
+    mass = weight[:, 0, :h, :w].reshape(1, h // b, b, w // b, b).mean((2, 4))
+    return (err * mass).sum() / (mass.sum() * err.shape[0]).clamp_min(1e-6)
+
+
 def shadow_band(sprite, px, down=0):
     """Latent-cell weights [h/8, w/8] in [0, 1]: the sprite's ground shadow, a px-wide ring around the KEEP car and
     the ground up to `down` px below it (where joined CausVid draws the contact shadow), excluding KEEP pixels
@@ -345,6 +410,17 @@ def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, ba
             rough = rough_loss(x0, teacher, (~photo_mask).float())
             loss = loss + OPTS["rough_weight"] * rough
             extra["rough"] = rough.detach().item()
+        if final and OPTS["spec_weight"]:
+            spec = spec_loss(x0, teacher, (~photo_mask).float())
+            loss = loss + OPTS["spec_weight"] * spec
+            extra["spec"] = spec.detach().item()
+        if final and OPTS["texture_weight"]:
+            keep = 1 - F.interpolate(photo_mask[:, :, 0].float(), scale_factor=8, mode="nearest")
+            if ego is not None:
+                keep = keep * (1 - ego)
+            texture = texture_loss(SHARP["tae"], x0, teacher, keep)
+            loss = loss + OPTS["texture_weight"] * texture
+            extra["texture"] = texture.detach().item()
         if final and OPTS["chroma_weight"]:
             chroma, parts = chroma_loss(SHARP["tae"], x0, teacher, covered, photo_mask, ego)
             loss = loss + OPTS["chroma_weight"] * chroma
@@ -418,7 +494,8 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
             index = student.later.index(t) if k else 0
             if OPTS["onpolicy"] and index > 0:
                 extra["deployed"] = step_inputs[index]
-            if (OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"]) and k \
+            if (OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"] or OPTS["spec_weight"]
+                    or OPTS["texture_weight"]) and k \
                     and index == len(student.later) - 1:
                 extra["final"] = True   # the step whose estimate is shown (t=833 for later planes)
                 if photo is None and SHARP["ego"] is not None:
@@ -480,13 +557,14 @@ def train(until):
     if OPTS["shadow_weight"]:
         cells = shadow_band(E.load_sprite(), OPTS["shadow_px"], OPTS["shadow_down"])
         band = torch.from_numpy(cells)[None, None, None].to(student.device)
-    if OPTS["chroma_weight"]:
+    if OPTS["chroma_weight"] or OPTS["texture_weight"]:
         import taehv
         if L.sha256_file(Path(TAE[0])) != TAE[2]:
             raise ValueError(f"{TAE[0]}: sha256 mismatch")
         SHARP["tae"] = taehv.TAEHV(checkpoint_path=TAE[0], arch_name=TAE[1]).to(student.device, torch.bfloat16).eval()
         SHARP["tae"].requires_grad_(False)
-    if OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"]:
+    if OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"] or OPTS["spec_weight"] \
+            or OPTS["texture_weight"]:
         sprite = E.load_sprite()
         grown = F.max_pool2d(torch.from_numpy((sprite["alpha"] > 0).astype(np.float32))[None, None], 9, stride=1, padding=4)
         SHARP["ego"] = grown.to(student.device)   # [1, 1, H, W]: our car (all sprite pixels) + 4 px
@@ -858,11 +936,46 @@ def sharp_test(student, ctx, teacher, covered, photo_mask, clean, band):
     xr = noisy.clone().requires_grad_(True)
     rough_loss(xr, zt, ones).backward()
     assert xr.grad.abs().sum() > 0
-    OPTS.update(rough_weight=1.0)
+    # Spectrum term: zero at the teacher, small for a one-cell shift, large for a 2-cell lattice of the same roughness.
+    g = torch.Generator().manual_seed(11)
+    zz = torch.randn(1, 16, 32, 48, generator=g)
+    smooth_t = (F.avg_pool2d(F.avg_pool2d(zz, 5, stride=1, padding=2), 3, stride=1, padding=1) * 3
+                + .1 * F.avg_pool2d(zz.roll(3, -1), 3, stride=1, padding=1))[:, :, None]    # natural-ish latent
+    big = torch.ones(1, 1, 1, 32, 48)
+    lattice = smooth_t.clone()
+    lattice[..., ::2, :] += .15
+    lattice[..., :, ::2] += .15
+    shift = spec_loss(torch.roll(smooth_t, 1, -1), smooth_t, big)
+    assert spec_loss(smooth_t, smooth_t, big) < 1e-5
+    assert spec_loss(lattice, smooth_t, big) > 2 * shift
+    assert spec_loss(smooth_t + .2 * torch.randn(smooth_t.shape, generator=g), smooth_t, big) > 10 * shift
+    assert spec_loss(F.avg_pool2d(smooth_t[:, :, 0], 3, stride=1, padding=1)[:, :, None], smooth_t, big) > 1.5 * shift
+    xs = lattice.clone().requires_grad_(True)
+    spec_loss(xs, smooth_t, big).backward()
+    assert xs.grad.abs().sum() > 0
+    # Decoded texture: zero at the teacher, a 4 px diagonal weave raises its bin, tolerant to a shift, blur costs.
+    yy, xx = torch.meshgrid(torch.arange(128.), torch.arange(192.), indexing="ij")
+    g = torch.Generator().manual_seed(12)
+    scene = F.avg_pool2d(torch.rand(1, 3, 128, 192, generator=g), 5, stride=1, padding=2)[0]
+    scene = (scene + .15 * torch.rand(3, 128, 192, generator=g)).clamp(0, 1)[None].expand(2, -1, -1, -1)
+    weave = (scene + .03 * torch.cos(2 * math.pi * (yy + xx) / 4)).clamp(0, 1)
+    e0, ew = texture_energy(scene), texture_energy(weave)
+    d1_4px = 2                                                   # bin order: 4 px H, V, D1, D2, then 8 px, 16 px
+    assert (ew[..., d1_4px] > 3 * e0[..., d1_4px]).all()
+    shifted = texture_energy(torch.roll(scene, 3, -1))
+    blurred = texture_energy(F.avg_pool2d(scene, 3, stride=1, padding=1))
+    sq = lambda a: ((a + 1e-4).log() - (e0 + 1e-4).log()).square().mean().item()
+    assert sq(e0) == 0 and sq(ew) > 3 * sq(shifted) and sq(blurred) > 3 * sq(shifted), (sq(ew), sq(shifted), sq(blurred))
+    OPTS.update(texture_weight=.1)
+    student.net.zero_grad(set_to_none=True)
+    on_t = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
+                    band=band, final=True, ego=torch.zeros(1, 1, 8 * teacher.shape[-2], 8 * teacher.shape[-1]))
+    assert on_t["texture"] >= 0 and "texture" in on_t
+    OPTS.update(rough_weight=1.0, spec_weight=.25, texture_weight=0.0)
     student.net.zero_grad(set_to_none=True)
     on = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
                   band=band, final=True, ego=ego)
-    assert on["rough"] > 0
+    assert on["rough"] > 0 and on["spec"] > 0
     SHARP.update(tae=None, ego=None)
     print("SELFTEST PASS live-sharp terms: final step only, chroma statistics zero at the teacher, differentiable, "
           "shift-tolerant, masks respected; unpooled term sees edges the 2x2 pool cancels", flush=True)
@@ -895,6 +1008,10 @@ def main():
                    help="unpooled per-cell teacher term on covered non-photo cells, deployed last step only (0 = off)")
     p.add_argument("--rough-weight", type=float, default=0.0,
                    help="latent-grid grain: per-block cell-to-cell roughness vs the teacher, all cells, last step only")
+    p.add_argument("--spec-weight", type=float, default=0.0,
+                   help="latent texture spectrum per 8x8-cell block vs the teacher, all cells, last step only")
+    p.add_argument("--texture-weight", type=float, default=0.0,
+                   help="decoded (taew2_1) weave energy at 4/8/16 px H/V/diagonal per 64 px block vs the teacher")
     p.add_argument("--chroma-weight", type=float, default=0.0,
                    help="decoded block chroma statistics vs the teacher, covered and holes apart, last step only")
     a = p.parse_args()
@@ -903,7 +1020,8 @@ def main():
     OPTS.update(shadow_weight=a.shadow_weight, shadow_px=a.shadow_px, shadow_down=a.shadow_down, fine_pool=a.fine_pool or 0,
                 fine_weight=a.fine_weight, fine_edge_gain=a.fine_edge_gain, onpolicy=a.onpolicy,
                 max_chase=a.max_chase, min_chase=a.min_chase, min_photo=a.min_photo, init=a.init,
-                full_weight=a.full_weight, chroma_weight=a.chroma_weight, rough_weight=a.rough_weight)
+                full_weight=a.full_weight, chroma_weight=a.chroma_weight, rough_weight=a.rough_weight,
+                spec_weight=a.spec_weight, texture_weight=a.texture_weight)
     if not a.shadow_weight:
         OPTS["shadow_px"], OPTS["shadow_down"] = DEFAULTS["shadow_px"], DEFAULTS["shadow_down"]
     if a.root is not None:

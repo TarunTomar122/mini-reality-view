@@ -72,6 +72,12 @@ case "${1:-}" in
             arm) submit "mrv-sharp-${1:?arm name}" 00:55:00 arm "$@" ;;
             metrics) submit "mrv-sharp-metrics-$(basename "${3:?out}")" 00:55:00 metrics "$@" ;;
             steps) submit "mrv-sharp-steps-${1:?name}" 00:55:00 steps "$@" ;;
+            weave) submit "mrv-sharp-weave" 00:55:00 weave "$@" ;;
+            weavetae) submit "mrv-sharp-weavetae" 00:55:00 weavetae "$@" ;;
+            selftest)
+                id=$(sbatch --parsable --export="ALL,MRV_SHARP_CODE=$code" --job-name=mrv-sharp-selftest \
+                    --cpus-per-task=4 --mem=16G --time=00:20:00 "$code/realook_live_sharp.sh" selftest)
+                echo "SUBMITTED mrv-sharp-selftest $id" ;;
             *) exit 2 ;;
         esac
         ;;
@@ -104,6 +110,20 @@ case "${1:-}" in
             run "$code/live_distill2_eval.py" --ckpt-root "$arm" --out "$arm/heldout_eval" --step "$until"
         "$py" "$code/live_distill2_eval.py" --verdict --out "$arm/heldout_eval" > "$arm/heldout_eval/verdict.json"
         [[ -s "$arm/eval/$stamp/report.json" ]] || run "${trainer[@]}" eval --step "$until" "$@"
+        ;;
+    weavetae)   # does the tiny decoder show the weave: weavetae OUT CKPT_ROOT STEP
+        shift
+        run "$code/live_weave_tae.py" "$@"
+        ;;
+    selftest)   # CPU self-tests (never on the login node)
+        export CUDA_VISIBLE_DEVICES=""
+        "$py" -u "$code/live_distill.py" self-test --root "$TMPDIR/selftest"
+        "$py" -u "$code/live_sharp_eval.py" self-test
+        ;;
+    weave)   # inference-only weave tests: weave OUT [--ckpt LABEL=ROOT:STEP ...]
+        out="${2:?out}"
+        shift 2
+        run "$code/live_weave.py" "$out" "$@"
         ;;
     metrics)
         ckpt="${2:?checkpoint root}" step="${3:?step}" out="${4:?out}"

@@ -114,7 +114,7 @@ def evaluate(step, ckpt_root, out_root):
                                            causvid=D.summarize(causvid[scene], drive, ego),
                                            shadow_contrast=dict(student=LD.shadow_contrast(frames, sprite, late)[0],
                                                                 causvid=LD.shadow_contrast(causvid[scene], sprite, late)[0]))
-            crops.append((scene, frames[late[-8]], causvid[scene][late[-8]]))
+            crops.append((scene, frames[late[-8]], causvid[scene][late[-8]], int(late[-8])))
             seen = np.where(cov[..., None], rgb, 0)
             ticks = np.linspace(0, len(rgb) - 1, 7, dtype=int)
             D.grid(root / f"{scene}.png", [("Control", seen), ("CausVid teacher", causvid[scene]),
@@ -127,8 +127,8 @@ def evaluate(step, ckpt_root, out_root):
         # One crop sheet of the area under our car: a late tick per drive, CausVid next to the student.
         stack = lambda i: np.stack([c[i] for c in crops])
         LD.shadow_crops(root / "shadow-crops.png", sprite, [("CausVid", stack(2)), (f"Update {step}", stack(1))],
-                        list(range(len(crops))), f"held-out contact shadow, update {step} (rows: "
-                        + ", ".join(c[0].removeprefix("scene-") for c in crops) + ")")
+                        list(range(len(crops))), f"held-out contact shadow, update {step} (one late tick per drive)",
+                        names=[f"{c[0].removeprefix('scene-')} t{c[3]:03d}" for c in crops])
         for a, b in pairs(drives):
             da, db = drives[a], drives[b]
             n = len(da["selected"])
@@ -171,10 +171,8 @@ def evaluate(step, ckpt_root, out_root):
 
 def verdict(out_root):
     reports = {}
-    for step in (0, 150, 300):
-        path = out_root / f"{step:05d}" / "report.json"
-        if path.is_file():
-            reports[step] = json.loads(path.read_text())
+    for path in sorted(out_root.glob("[0-9]" * 5 + "/report.json")):
+        reports[int(path.parent.name)] = json.loads(path.read_text())
     if 0 not in reports:
         raise SystemExit("the held-out update-0 report is required for paired swaps")
     zero = reports[0]
@@ -226,7 +224,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ckpt-root", type=Path)
     p.add_argument("--out", type=Path)
-    p.add_argument("--step", type=int, choices=(0, 150, 300))
+    p.add_argument("--step", type=int)
     p.add_argument("--verdict", action="store_true")
     p.add_argument("--self-test", action="store_true")
     a = p.parse_args()

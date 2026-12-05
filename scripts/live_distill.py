@@ -25,8 +25,12 @@ MISMATCH_FRACTION = .25
 PHOTO_FRACTION = .20
 # Next-run options (all off = the pilot's exact recipe). Set from the command line in main().
 DEFAULTS = dict(shadow_weight=0.0, shadow_px=16, shadow_down=48, fine_pool=0, fine_weight=0.0, fine_edge_gain=0.0, onpolicy=False,
-                max_chase=0, min_chase=4, min_photo=2)
+                max_chase=0, min_chase=4, min_photo=2, init="", full_weight=0.0, chroma_weight=0.0, rough_weight=0.0)
 OPTS = dict(DEFAULTS)
+# Sharpness arms (live-sharp): terms graded only on the deployed final denoising step. Filled in train().
+SHARP = dict(tae=None, ego=None)
+TAE = ("hf/tae/taew2_1_github.pth", "taew2_1", "d26151e76cdc2c9424bef988de874b33d9a53f30ef3060cd556c429c469c797e")
+CHROMA_GRID = (6, 8)        # blocks per axis for the decoded chroma statistics (80 x 104 px at 832 x 480)
 SHADOW_THRESHOLD = .02
 SHADOW_GATE = 15.0          # the strip under our car must be this many levels darker than the road below it
 SHADOW_STRIP, SHADOW_ROAD = (0, 24), (40, 80)   # px below the sprite's lowest pixel (road clipped to the frame)
@@ -149,13 +153,15 @@ def shadow_contrast(frames, sprite, ticks=None):
     return float(values.mean()), values.tolist()
 
 
-def shadow_crops(path, sprite, panels, ticks, title):
-    """Crop sheet of the area around and under our car: one row per tick, one column per panel."""
+def shadow_crops(path, sprite, panels, ticks, title, names=None):
+    """Crop sheet of the area around and under our car: one row per tick, one column per panel. `names` labels the
+    rows (default: the tick)."""
     alpha = sprite["alpha"] > 0
     rows, cols = np.flatnonzero(alpha.any(1)), np.flatnonzero(alpha.any(0))
     h, w = alpha.shape
     y0, x0, x1 = max(rows[0] - 16, 0), max(cols[0] - 48, 0), min(cols[-1] + 49, w)
-    tiles = [L.tile(np.ascontiguousarray(frames[t, y0:, x0:x1]), f"t{t:03d} | {label}") for t in ticks
+    names = names or [f"t{t:03d}" for t in ticks]
+    tiles = [L.tile(np.ascontiguousarray(frames[t, y0:, x0:x1]), f"{name} | {label}") for t, name in zip(ticks, names)
              for label, frames in panels]
     L.grid(tiles, len(panels), title).save(path)
 
@@ -197,6 +203,76 @@ def band_loss(x0, teacher, band):
     return (err * wt).sum() / wt.sum().clamp_min(1e-6)
 
 
+def tae_decode(tae, z):
+    """Differentiable taew2_1 decode of one normalised Wan latent frame [1, 16, 1, h, w] -> RGB [4, 3, H, W] in [0, 1].
+    The decoder's frame memories start at zero (as at a stream start); student and teacher are decoded the same way."""
+    import taehv
+
+    x = z[0, :, 0][None].to(next(tae.parameters()).dtype)
+    for block in tae.decoder:
+        x = block(x, torch.zeros_like(x)) if isinstance(block, (taehv.MemBlock, taehv.SuperMemBlock)) else block(x)
+    return x.float().clamp(0, 1)
+
+
+def chroma_stats(rgb, weight, grid=CHROMA_GRID):
+    """Per block of a grid: weighted mean Cb, mean Cr and mean chroma magnitude of RGB [F, 3, H, W] in [0, 1];
+    weight [F or 1, 1, H, W]. Returns (stats [3, gh, gw], block weight [gh, gw])."""
+    r, g, b = rgb[:, 0:1], rgb[:, 1:2], rgb[:, 2:3]
+    y = .299 * r + .587 * g + .114 * b
+    cb, cr = (b - y) * .564, (r - y) * .713
+    mag = (cb.square() + cr.square() + 1e-6).sqrt()
+    h, w = rgb.shape[-2:]
+    kh, kw = h // grid[0], w // grid[1]
+    wt = weight.expand(rgb.shape[0], 1, h, w)
+    pool = lambda x: F.avg_pool2d(x, (kh, kw), stride=(kh, kw)).mean(0)[0]
+    mass = pool(wt)
+    stats = torch.stack([pool(x * wt) / mass.clamp_min(1e-6) for x in (cb, cr, mag)])
+    return stats, mass
+
+
+def chroma_loss(tae, x0, teacher, covered, photo_mask, ego):
+    """Weak colour term: block chroma statistics of the decoded student vs the decoded teacher, separately on covered
+    pixels and on holes (latent-cell coverage fraction upsampled), excluding our car and trusted-photo cells.
+    Statistics only, so no pixel alignment is asked for; neutral (grey) teacher blocks stay neutral."""
+    with torch.no_grad():
+        target = tae_decode(tae, teacher.float())
+    student = tae_decode(tae, x0)
+    up = lambda m: F.interpolate(m[:, :, 0].float(), scale_factor=8, mode="nearest")
+    keep = 1 - up(photo_mask)
+    if ego is not None:
+        keep = keep * (1 - ego)
+    cov = up(covered)
+    total, parts = 0, {}
+    for name, region in (("covered", cov * keep), ("hole", (1 - cov) * keep)):
+        s, mass = chroma_stats(student, region)
+        with torch.no_grad():
+            t, _ = chroma_stats(target, region)
+        valid = (mass > .05).float()
+        err = ((s - t).abs() * valid).sum() / (3 * valid.sum()).clamp_min(1)
+        parts[name] = err.detach().item()
+        total = total + err
+    return total, parts
+
+
+def rough_loss(x0, teacher, wt, pool=4):
+    """Latent-grid grain: per 4x4 block of latent cells, the RMS of cell-to-cell differences (both axes, all channels)
+    of the student vs the teacher. The decoder turns excess per-cell variation into a regular 8 px / 4 px dither; this
+    asks only for the teacher's roughness level per block (no pixel alignment, so no pull to the mean) and penalises
+    too little roughness as much as too much, so blur does not pay. wt [1, 1, 1, h, w] weights the cells."""
+    def energy(x):
+        x = x[:, :, 0].float()
+        dx = F.pad((x[..., :, 1:] - x[..., :, :-1]).square().mean(1, keepdim=True), (0, 1))
+        dy = F.pad((x[..., 1:, :] - x[..., :-1, :]).square().mean(1, keepdim=True), (0, 0, 0, 1))
+        return dx + dy
+    w = wt[:, :, 0].float()
+    mass = F.avg_pool2d(w, pool, stride=pool)
+    blk = lambda e: (F.avg_pool2d(e * w, pool, stride=pool) / mass.clamp_min(1e-6) + 1e-6).sqrt()
+    with torch.no_grad():
+        target = blk(energy(teacher))
+    err = (blk(energy(x0)) - target).abs()
+    return (err * mass).sum() / mass.sum().clamp_min(1e-6)
+
+
 def shadow_band(sprite, px, down=0):
     """Latent-cell weights [h/8, w/8] in [0, 1]: the sprite's ground shadow, a px-wide ring around the KEEP car and
     the ground up to `down` px below it (where joined CausVid draws the contact shadow), excluding KEEP pixels
@@ -229,8 +305,9 @@ def sample_plane_trace(live, k, ctx, seed):
     return clean, inputs
 
 
-def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, band=None, deployed=None):
-    if band is None and deployed is None and not OPTS["fine_weight"]:
+def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, band=None, deployed=None, final=False,
+             ego=None):
+    if band is None and deployed is None and not OPTS["fine_weight"] and not final:
         return pilot_backward(student, clean, ctx, teacher, covered, photo_mask, t, generator)
     epsilon = torch.randn(teacher.shape, generator=generator).to(student.device)   # keeps the noise stream aligned
     sigma = CF.sigma_of(t)
@@ -257,10 +334,26 @@ def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, ba
         if band is not None:
             shadow = band_loss(x0, teacher, band)
             loss = loss + OPTS["shadow_weight"] * shadow
+        extra = {}
+        if final and OPTS["full_weight"]:
+            # Unpooled per-latent-cell teacher match on covered non-photo cells, on the deployed last step only.
+            full = weighted_layout_loss(x0, teacher, visible, 1)
+            loss = loss + OPTS["full_weight"] * full
+            extra["full"] = full.detach().item()
+        if final and OPTS["rough_weight"]:
+            # Every cell outside trusted-photo cells, holes included: grain shows on trees and edge cars too.
+            rough = rough_loss(x0, teacher, (~photo_mask).float())
+            loss = loss + OPTS["rough_weight"] * rough
+            extra["rough"] = rough.detach().item()
+        if final and OPTS["chroma_weight"]:
+            chroma, parts = chroma_loss(SHARP["tae"], x0, teacher, covered, photo_mask, ego)
+            loss = loss + OPTS["chroma_weight"] * chroma
+            extra |= {"chroma": chroma.detach().item(), "chroma_parts": parts}
         (loss / len(R.BANDS)).backward()
     return dict(layout=layout.detach().item(), photo_flow=None if photo is None else photo.detach().item(),
                 photo_fraction=fraction, fine=None if fine is None else fine.detach().item(),
-                shadow=None if shadow is None else shadow.detach().item(), onpolicy=deployed is not None)
+                shadow=None if shadow is None else shadow.detach().item(), onpolicy=deployed is not None,
+                final=final, **extra)
 
 
 def pilot_backward(student, clean, ctx, teacher, covered, photo_mask, t, generator):
@@ -325,6 +418,11 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
             index = student.later.index(t) if k else 0
             if OPTS["onpolicy"] and index > 0:
                 extra["deployed"] = step_inputs[index]
+            if (OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"]) and k \
+                    and index == len(student.later) - 1:
+                extra["final"] = True   # the step whose estimate is shown (t=833 for later planes)
+                if photo is None and SHARP["ego"] is not None:
+                    extra["ego"] = SHARP["ego"]
             logs.append(backward(student, clean, ctx, z, cov_cells, mask, t, generator, **extra) | {"plane": k, "t": t})
         with torch.no_grad():
             student._forward(generated, 0, ctx, commit=True)
@@ -357,11 +455,13 @@ def train(until):
     build.mkdir(exist_ok=True)
     student, sha = CFT.build(build, CF.WH, trainable=True)
     expected = CFT.provenance(student, sha)
-    source = CFT2.PILOT / "checkpoint-00000.pt"
+    source = Path(OPTS["init"]) if OPTS["init"] else CFT2.PILOT / "checkpoint-00000.pt"
     warm = torch.load(source, map_location="cpu", weights_only=True)
-    if warm["step"] != 0 or any(warm["identity"].get(k) != v for k, v in expected.items()):
-        raise ValueError("update-0 provenance differs")
+    if (warm["step"] != 0 and not OPTS["init"]) or any(warm["identity"].get(k) != v for k, v in expected.items()):
+        raise ValueError(f"{source}: warm-start provenance differs")
     weights0 = warm["lora"]
+    # --init continues another run exactly: its LoRA, optimizer, random streams and update count (identical draws).
+    cont = {k: warm[k] for k in ("optimizer", "rng", "generator", "step")} if OPTS["init"] else None
     del warm
     CFT.restore_lora(student.model, weights0)
     student.model.train()
@@ -380,6 +480,16 @@ def train(until):
     if OPTS["shadow_weight"]:
         cells = shadow_band(E.load_sprite(), OPTS["shadow_px"], OPTS["shadow_down"])
         band = torch.from_numpy(cells)[None, None, None].to(student.device)
+    if OPTS["chroma_weight"]:
+        import taehv
+        if L.sha256_file(Path(TAE[0])) != TAE[2]:
+            raise ValueError(f"{TAE[0]}: sha256 mismatch")
+        SHARP["tae"] = taehv.TAEHV(checkpoint_path=TAE[0], arch_name=TAE[1]).to(student.device, torch.bfloat16).eval()
+        SHARP["tae"].requires_grad_(False)
+    if OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"]:
+        sprite = E.load_sprite()
+        grown = F.max_pool2d(torch.from_numpy((sprite["alpha"] > 0).astype(np.float32))[None, None], 9, stride=1, padding=4)
+        SHARP["ego"] = grown.to(student.device)   # [1, 1, H, W]: our car (all sprite pixels) + 4 px
     L.atomic_json(ident, ROOT / "training_identity.json")
     rng, generator = random.Random(0), torch.Generator().manual_seed(0)
 
@@ -423,7 +533,12 @@ def train(until):
     optimizer = torch.optim.AdamW(params.values(), lr=CFT.LR)
     latest, log = ROOT / "resume.pt", ROOT / "updates.json"
     history = json.loads(log.read_text()) if log.is_file() else []
-    complete = 0
+    complete = base = 0
+    if cont is not None:
+        optimizer.load_state_dict(cont["optimizer"])
+        rng.setstate(cont["rng"])
+        generator.set_state(cont["generator"])
+        complete = base = cont["step"]
 
     def save(step, path):
         save_checkpoint(path, params, optimizer, step, ident, rng, generator)
@@ -438,8 +553,8 @@ def train(until):
         generator.set_state(saved["generator"])
         complete = saved["step"]
         del saved
-    history = history[:complete]
-    if len(history) != complete:
+    history = history[:complete - base]
+    if len(history) != complete - base:
         raise ValueError("missing update logs before resume")
     if complete in R.MILESTONES and not (ROOT / f"checkpoint-{complete:05d}.pt").exists():
         save(complete, ROOT / f"checkpoint-{complete:05d}.pt")
@@ -464,7 +579,7 @@ def train(until):
         L.atomic_json(history, log)
         if step % 5 == 0 or L.STOP:
             save(step, latest)
-        if step in R.MILESTONES:
+        if step in R.MILESTONES or step == until:
             save(step, ROOT / f"checkpoint-{step:05d}.pt")
         if L.STOP:
             break
@@ -681,17 +796,83 @@ def next_run_test():
             assert len(bank_paths()["chase"]) == 3 and len(bank_paths()["photo"]) == 1
         finally:
             globals()["audited"], BANK = audited_real, bank_real
+    sharp_test(student, ctx, teacher, covered, photo_mask, clean, band)
     OPTS.clear()
     OPTS.update(saved)
     print("SELFTEST PASS next-run options: pilot path unchanged, on-policy input equals deployment, fine/edge layout "
           "sees cancelled detail, shadow band outside KEEP, all terms train, max_chase order", flush=True)
 
 
+def sharp_test(student, ctx, teacher, covered, photo_mask, clean, band):
+    """live-sharp terms: only on the final step, chroma statistics are zero for the teacher itself, differentiable,
+    blind to a one-pixel shift, and exclude our car and photo cells."""
+    import taehv
+
+    torch.manual_seed(6)
+    tae = taehv.TAEHV(checkpoint_path=None, arch_name="taew2_1").eval().requires_grad_(False)
+    for q in tae.parameters():
+        q.data.normal_(0, .05)
+    SHARP["tae"] = tae
+    h, w = teacher.shape[-2:]
+    ego = torch.zeros(1, 1, 8 * h, 8 * w)
+    ego[..., 16:40, 32:64] = 1
+    zero, _ = chroma_loss(tae, teacher.clone(), teacher, covered, photo_mask, ego)
+    assert zero.item() < 1e-6
+    x0 = (teacher + .5 * torch.randn(teacher.shape, generator=torch.Generator().manual_seed(7))).requires_grad_(True)
+    loss, parts = chroma_loss(tae, x0, teacher, covered, photo_mask, ego)
+    loss.backward()
+    assert loss.item() > 0 and x0.grad.abs().sum() > 0 and set(parts) == {"covered", "hole"}
+    rgb = torch.rand(4, 3, 8 * h, 8 * w, generator=torch.Generator().manual_seed(8))
+    ones = torch.ones(1, 1, 8 * h, 8 * w)
+    a, _ = chroma_stats(rgb, ones)
+    b, _ = chroma_stats(torch.roll(rgb, 1, -1), ones)
+    assert (a - b).abs().max() < .02                     # statistics, not pixel alignment
+    masked = ones.clone()
+    masked[..., :, :8] = 0
+    changed = rgb.clone()
+    changed[..., :, :8] = 1 - changed[..., :, :8]
+    assert torch.allclose(chroma_stats(rgb, masked)[0], chroma_stats(changed, masked)[0])   # excluded pixels ignored
+    OPTS.update(full_weight=.25, chroma_weight=.5)
+    student.net.zero_grad(set_to_none=True)
+    off = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
+                   band=band, final=False)
+    student.net.zero_grad(set_to_none=True)
+    on = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
+                  band=band, final=True, ego=ego)
+    assert "full" not in off and "chroma" not in off and on["full"] > 0 and on["chroma"] > 0 and on["final"]
+    assert abs(on["layout"] - off["layout"]) < 1e-6
+    narrow = torch.zeros(1, 16, 1, h, w)
+    narrow[..., 0, :] = 1       # an edge displaced inside one 2x2 pool: opposite signs cancel before squaring
+    narrow[..., 1, :] = -1
+    assert weighted_layout_loss(narrow, torch.zeros_like(narrow), torch.ones(1, 1, 1, h, w), 2) < 1e-12 < \
+        weighted_layout_loss(narrow, torch.zeros_like(narrow), torch.ones(1, 1, 1, h, w), 1)
+    # Grain term: zero at the teacher, sees added per-cell noise, nearly blind to a one-cell shift, punishes blur too.
+    z = torch.randn(1, 16, 1, 16, 24, generator=torch.Generator().manual_seed(9))
+    zt = F.avg_pool2d(z[:, :, 0], 3, stride=1, padding=1)[:, :, None]           # a smooth-ish teacher latent
+    ones = torch.ones(1, 1, 1, 16, 24)
+    noisy = zt + .3 * torch.randn(zt.shape, generator=torch.Generator().manual_seed(10))
+    smooth = F.avg_pool2d(zt[:, :, 0], 3, stride=1, padding=1)[:, :, None]
+    assert rough_loss(zt, zt, ones) < 1e-4
+    shifted = rough_loss(torch.roll(zt, 1, -1), zt, ones)
+    assert rough_loss(noisy, zt, ones) > 5 * shifted and rough_loss(smooth, zt, ones) > 5 * shifted
+    xr = noisy.clone().requires_grad_(True)
+    rough_loss(xr, zt, ones).backward()
+    assert xr.grad.abs().sum() > 0
+    OPTS.update(rough_weight=1.0)
+    student.net.zero_grad(set_to_none=True)
+    on = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
+                  band=band, final=True, ego=ego)
+    assert on["rough"] > 0
+    SHARP.update(tae=None, ego=None)
+    print("SELFTEST PASS live-sharp terms: final step only, chroma statistics zero at the teacher, differentiable, "
+          "shift-tolerant, masks respected; unpooled term sees edges the 2x2 pool cancels", flush=True)
+
+
 def main():
     global ROOT, BANK, AUDIT, CHASE
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("bank", "train", "eval", "self-test"))
-    p.add_argument("--step", type=int, choices=R.MILESTONES)
+    p.add_argument("--step", type=int, help="train until / evaluate this update (a saved checkpoint)")
     p.add_argument("--root", type=Path, help="run folder (default: the pilot's)")
     p.add_argument("--audit", type=Path, help="data audit (default: the pilot's live_roll audit)")
     p.add_argument("--data-root", type=Path, help="folder holding chase/ and bank/ (default: --root)")
@@ -709,12 +890,20 @@ def main():
     p.add_argument("--max-chase", type=int, default=DEFAULTS["max_chase"], help="use the first N chase drives (0 = all)")
     p.add_argument("--min-chase", type=int, default=DEFAULTS["min_chase"])
     p.add_argument("--min-photo", type=int, default=DEFAULTS["min_photo"])
+    p.add_argument("--init", default="", help="continue this checkpoint exactly (LoRA, optimizer, random streams, step)")
+    p.add_argument("--full-weight", type=float, default=0.0,
+                   help="unpooled per-cell teacher term on covered non-photo cells, deployed last step only (0 = off)")
+    p.add_argument("--rough-weight", type=float, default=0.0,
+                   help="latent-grid grain: per-block cell-to-cell roughness vs the teacher, all cells, last step only")
+    p.add_argument("--chroma-weight", type=float, default=0.0,
+                   help="decoded block chroma statistics vs the teacher, covered and holes apart, last step only")
     a = p.parse_args()
     if a.fine_weight and a.fine_pool is None:
         p.error("--fine-weight needs --fine-pool")
     OPTS.update(shadow_weight=a.shadow_weight, shadow_px=a.shadow_px, shadow_down=a.shadow_down, fine_pool=a.fine_pool or 0,
                 fine_weight=a.fine_weight, fine_edge_gain=a.fine_edge_gain, onpolicy=a.onpolicy,
-                max_chase=a.max_chase, min_chase=a.min_chase, min_photo=a.min_photo)
+                max_chase=a.max_chase, min_chase=a.min_chase, min_photo=a.min_photo, init=a.init,
+                full_weight=a.full_weight, chroma_weight=a.chroma_weight, rough_weight=a.rough_weight)
     if not a.shadow_weight:
         OPTS["shadow_px"], OPTS["shadow_down"] = DEFAULTS["shadow_px"], DEFAULTS["shadow_down"]
     if a.root is not None:

@@ -1,5 +1,5 @@
-"""Does the differentiable tiny decoder (taew2_1, one plane at a time from zero memory, as the texture loss uses it)
-show the same weave as the Wan decode? For a checkpoint: the student's late planes on scene-0234 and on held-out
+"""Does the differentiable tiny decoder (taew2_1 streamed plane by plane with its decoder history, as the corrected
+texture loss uses it) show the same weave as the Wan decode? For a checkpoint: the student's late planes on scene-0234 and on held-out
 scene-0014, and the teacher latent of scene-0014, each decoded both ways; weave scores (live_sharp_eval) of each.
 
     live_weave_tae.py OUT CKPT_ROOT STEP
@@ -32,9 +32,13 @@ def main():
     tae = taehv.TAEHV(checkpoint_path=LD.TAE[0], arch_name=LD.TAE[1]).to(live.device, torch.bfloat16).eval()
 
     def tae_frames(latents):
+        """Every plane from the stream start with its decoder history (LD.tae_step), as deployed; all planes."""
+        out, memory = [], {}
         with torch.no_grad():
-            return np.concatenate([LD.tae_decode(tae, z.to(live.device, torch.float32)).mul(255).round().byte()
-                                   .permute(0, 2, 3, 1).cpu().numpy() for z in latents])
+            for k, z in enumerate(latents):
+                rgb, memory = LD.tae_step(tae, z.to(live.device, torch.float32), memory, k == 0)
+                out.append(rgb.mul(255).round().byte().permute(0, 2, 3, 1).cpu().numpy())
+        return np.concatenate(out)
 
     sprite = E.load_sprite()
     report = {}
@@ -49,12 +53,12 @@ def main():
         late = list(range(n * 2 // 3, n))
         ticks = np.concatenate([CF.chunk_ticks(k) for k in late])
         ticks = ticks[ticks < len(frames)]
-        tae_student = tae_frames([latents[k] for k in late])[:len(ticks)]
+        tae_student = tae_frames(latents)[ticks]
         report[scene] = {"student_wan": weave_scores(frames[ticks]), "student_tae": weave_scores(tae_student)}
         if scene in teacher:
             z = teacher[scene]
             report[scene]["teacher_wan"] = weave_scores(wan_teacher[scene][ticks])
-            report[scene]["teacher_tae"] = weave_scores(tae_frames([z[:, :, k:k + 1] for k in late])[:len(ticks)])
+            report[scene]["teacher_tae"] = weave_scores(tae_frames([z[:, :, k:k + 1] for k in range(z.shape[2])])[ticks])
         print("WEAVE_TAE", scene, json.dumps({k: round(v["max"], 1) for k, v in report[scene].items()}), flush=True)
     L.atomic_json(report, a.out / "weave-tae.json")
 

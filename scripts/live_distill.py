@@ -215,6 +215,28 @@ def tae_decode(tae, z):
     return x.float().clamp(0, 1)
 
 
+def tae_step(tae, z, memory, first):
+    """One plane of the taew2_1 decoder as the deployed stream decodes it (live_fast.ChunkTAE / taehv sequential):
+    every MemBlock sees the preceding subframe of the same plane and, for the plane's first subframe, the last
+    subframe of the previous plane (`memory`, detached); the first `frames_to_trim` frames are trimmed only at the
+    stream start. z [1, 16, 1, h, w] -> (RGB [F, 3, H, W] in [0, 1], new memory). Gradient flows only through z."""
+    import taehv
+
+    x = z[0, :, 0][None].to(next(tae.parameters()).dtype)
+    new = {}
+    for i, block in enumerate(tae.decoder):
+        if isinstance(block, (taehv.MemBlock, taehv.SuperMemBlock)):
+            prev = memory.get(i)
+            past = torch.cat([torch.zeros_like(x[:1]) if prev is None else prev.to(x), x[:-1]], 0)
+            new[i] = x[-1:].detach()
+            x = block(x, past)
+        else:
+            x = block(x)
+    if first:
+        x = x[tae.frames_to_trim:]
+    return x.float().clamp(0, 1), new
+
+
 def chroma_stats(rgb, weight, grid=CHROMA_GRID):
     """Per block of a grid: weighted mean Cb, mean Cr and mean chroma magnitude of RGB [F, 3, H, W] in [0, 1];
     weight [F or 1, 1, H, W]. Returns (stats [3, gh, gw], block weight [gh, gw])."""
@@ -295,47 +317,84 @@ def spec_loss(x0, teacher, wt, block=8, eps=.05):
 
 TEXTURE_BLOCK = 64
 TEXTURE_PERIODS = (4, 8, 16)     # px: the repeats of the live model's weave (8 = one latent cell)
+TEXTURE_BANDS = ((1 / 16, 1 / 8), (1 / 8, 1 / 4), (1 / 4, .75))   # cycles/px: absolute high-frequency guards
+
+
+def texture_starts(size, block=TEXTURE_BLOCK):
+    """Tile origins covering the whole axis (the last tile is moved in to end at the border: 480 rows -> 8 tiles)."""
+    starts = list(range(0, size - block + 1, block))
+    return starts if starts[-1] + block == size else starts + [size - block]
 
 
 def texture_bins(block=TEXTURE_BLOCK):
-    """rfft2 indices (row, col) of the 4/8/16 px repeats, horizontal / vertical / both diagonals, in a block."""
+    """Full-fft2 indices (row, col) of the 4/8/16 px repeats: horizontal, vertical and both diagonals."""
     bins = []
     for period in TEXTURE_PERIODS:
         f = block // period
-        bins += [(0, f), (f, 0), (f, f), (block - f, f)]          # H, V, D1, D2 (conjugate-folded)
+        bins += [(0, f), (f, 0), (f, f), (f, block - f)]             # H, V, D1, D2
     return bins
 
 
-def texture_energy(rgb, block=TEXTURE_BLOCK):
-    """Decoded texture: per 64 px block of each frame, the share of the block's (DC-free, Hann-windowed) luminance
-    power at the weave bins (3x3 bins around each), -> [F, by, bx, n_bins]."""
+def texture_tiles(x, block=TEXTURE_BLOCK):
+    """[F, H, W] -> [F, ty, tx, block, block] tiles covering the whole frame (see texture_starts)."""
+    rows, cols = texture_starts(x.shape[-2], block), texture_starts(x.shape[-1], block)
+    return torch.stack([torch.stack([x[..., r:r + block, c:c + block] for c in cols], -3) for r in rows], -4)
+
+
+def texture_energy(rgb, block=TEXTURE_BLOCK, eps=1e-3):
+    """Decoded texture features per 64 px tile of each frame (tiles cover the whole frame), from the Hann-windowed,
+    DC-free luminance (0-255) with a full fft2 -> [F, ty, tx, 28]:
+      12 narrow shares: power in the wrapped 3x3 bins around each weave bin / all non-DC power
+      12 broad shares:  the same in a wrapped 7x7 neighbourhood (a nearby off-bin repeat, e.g. 10 px, counts)
+      3 absolute band powers (log) at 1/16-1/8, 1/8-1/4, 1/4+ cycles/px, and 1 edge energy (log mean |gradient|):
+        adding off-bin or broadband energy to match the shares changes these.
+    Shares are returned as log(share + 1e-4); everything is finite on a flat tile."""
     y = (.2126 * rgb[:, 0] + .7152 * rgb[:, 1] + .0722 * rgb[:, 2]) * 255
-    h, w = y.shape[-2] // block * block, y.shape[-1] // block * block
-    y = y[:, :h, :w].reshape(y.shape[0], h // block, block, w // block, block).permute(0, 1, 3, 2, 4)
-    y = y - y.mean((-2, -1), keepdim=True)
+    t = texture_tiles(y, block)
+    edge = (t[..., :, 1:] - t[..., :, :-1]).abs().mean((-2, -1)) + (t[..., 1:, :] - t[..., :-1, :]).abs().mean((-2, -1))
+    t = t - t.mean((-2, -1), keepdim=True)
     win = torch.hann_window(block, periodic=False, device=y.device)
-    power = torch.fft.rfft2(y * (win[:, None] * win[None])).abs().square()
-    total = power.sum((-2, -1)) - power[..., 0, 0] + 1e-3
-    out = []
-    for r, c in texture_bins(block):
-        rows = [(r + i) % block for i in (-1, 0, 1)]
-        cols = [min(max(c + j, 0), power.shape[-1] - 1) for j in (-1, 0, 1)]
-        out.append(power[..., rows, :][..., cols].sum((-2, -1)) / total)
-    return torch.stack(out, -1)
+    power = torch.fft.fft2(t * (win[:, None] * win[None])).abs().square()
+    total = power.sum((-2, -1)) - power[..., 0, 0] + eps
+    feats = []
+    for half in (1, 3):
+        for r, c in texture_bins(block):
+            rows = [(r + i) % block for i in range(-half, half + 1)]
+            cols = [(c + j) % block for j in range(-half, half + 1)]
+            feats.append(((power[..., rows, :][..., cols].sum((-2, -1)) / total) + 1e-4).log())
+    f = torch.fft.fftfreq(block, device=y.device)
+    radius = (f[:, None].square() + f[None].square()).sqrt()
+    for lo, hi in TEXTURE_BANDS:
+        band = (radius >= lo) & (radius < hi)
+        feats.append((power[..., band].mean(-1) / block ** 2 + eps).log())
+    feats.append((edge + eps).log())
+    return torch.stack(feats, -1)
 
 
-def texture_loss(tae, x0, teacher, weight, eps=1e-4):
-    """Teacher-matched decoded texture: squared log error of texture_energy between the taew2_1 decodes of the
-    student and of the teacher latent, per block and weave bin, weighted by the block's share of `weight`
-    ([1, 1, H, W]: our car and trusted-photo cells excluded). Statistics per block, so no pixel alignment; too much
-    weave and too little texture both cost."""
+def texture_groups(excluded, covered):
+    """Tile groups (covered, hole) as boolean [F, ty, tx]: a tile touching any excluded pixel is in neither."""
+    bad = texture_tiles(excluded.float()).amax((-2, -1)) > 0
+    cov = texture_tiles(covered.float()).mean((-2, -1))
+    return ~bad & (cov >= .5), ~bad & (cov < .5)
+
+
+def texture_loss(tae, x0, teacher, memory, first, excluded, covered):
+    """Teacher-matched decoded texture. The student's deployed-step estimate and the teacher latent are decoded by
+    tae_step with their own detached decoder histories (memory = (student, teacher)); per 64 px tile and frame, the
+    squared error of texture_energy features. Tiles touching an excluded pixel (our car, trusted-photo cells) are
+    dropped entirely (no masking after the FFT); the rest are split by covered fraction (>= 0.5 covered, else hole)
+    and the two groups are averaged separately, then summed. excluded / covered: [F, H, W] in {0, 1}."""
+    student_rgb, _ = tae_step(tae, x0, memory[0], first)
     with torch.no_grad():
-        target = texture_energy(tae_decode(tae, teacher.float()))
-    err = ((texture_energy(tae_decode(tae, x0)) + eps).log() - (target + eps).log()).square().mean(-1)
-    b = TEXTURE_BLOCK
-    h, w = weight.shape[-2] // b * b, weight.shape[-1] // b * b
-    mass = weight[:, 0, :h, :w].reshape(1, h // b, b, w // b, b).mean((2, 4))
-    return (err * mass).sum() / (mass.sum() * err.shape[0]).clamp_min(1e-6)
+        teacher_rgb, _ = tae_step(tae, teacher.float(), memory[1], first)
+        target = texture_energy(teacher_rgb)
+        groups = texture_groups(excluded, covered)
+    err = (texture_energy(student_rgb) - target).square().mean(-1)
+    total = 0
+    for group in groups:
+        if group.any():
+            total = total + err[group].mean()
+    return total if torch.is_tensor(total) else err.sum() * 0
 
 
 def shadow_band(sprite, px, down=0):
@@ -371,7 +430,7 @@ def sample_plane_trace(live, k, ctx, seed):
 
 
 def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, band=None, deployed=None, final=False,
-             ego=None):
+             ego=None, decoder=None):
     if band is None and deployed is None and not OPTS["fine_weight"] and not final:
         return pilot_backward(student, clean, ctx, teacher, covered, photo_mask, t, generator)
     epsilon = torch.randn(teacher.shape, generator=generator).to(student.device)   # keeps the noise stream aligned
@@ -415,10 +474,11 @@ def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, ba
             loss = loss + OPTS["spec_weight"] * spec
             extra["spec"] = spec.detach().item()
         if final and OPTS["texture_weight"]:
-            keep = 1 - F.interpolate(photo_mask[:, :, 0].float(), scale_factor=8, mode="nearest")
+            memory, first, cov_pix = decoder
+            excluded = F.interpolate(photo_mask[:, :, 0].float(), scale_factor=8, mode="nearest")[0].expand_as(cov_pix)
             if ego is not None:
-                keep = keep * (1 - ego)
-            texture = texture_loss(SHARP["tae"], x0, teacher, keep)
+                excluded = torch.maximum(excluded, ego[0].expand_as(cov_pix))
+            texture = texture_loss(SHARP["tae"], x0, teacher, memory, first, excluded, cov_pix)
             loss = loss + OPTS["texture_weight"] * texture
             extra["texture"] = texture.detach().item()
         if final and OPTS["chroma_weight"]:
@@ -460,6 +520,7 @@ def case_data(path, audit_rows, expected_bank):
 def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, generator, band=None):
     student.reset()
     logs = []
+    histories = ({}, {})     # tiny-decoder memories of the student's own planes and of the teacher's (texture term)
     for k in range(R.PLANES):
         if L.STOP:
             return None
@@ -500,9 +561,18 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
                 extra["final"] = True   # the step whose estimate is shown (t=833 for later planes)
                 if photo is None and SHARP["ego"] is not None:
                     extra["ego"] = SHARP["ego"]
+                if OPTS["texture_weight"]:
+                    extra["decoder"] = (histories, k == 0, torch.from_numpy(np.ascontiguousarray(pixel_cov)).to(
+                        student.device))
             logs.append(backward(student, clean, ctx, z, cov_cells, mask, t, generator, **extra) | {"plane": k, "t": t})
         with torch.no_grad():
             student._forward(generated, 0, ctx, commit=True)
+            if OPTS["texture_weight"]:
+                # Advance both decoder histories exactly as the deployed stream: the student's own plane, and the
+                # teacher latent of the drive whose teacher this plane is graded against.
+                histories = (tae_step(SHARP["tae"], generated.float(), histories[0], k == 0)[1],
+                             tae_step(SHARP["tae"], teacher[:, :, k:k + 1].to(student.device).float(), histories[1],
+                                      k == 0)[1])
     assert len(logs) == len(R.BANDS) and student.cv.state.next_pos == R.PLANES
     return logs
 
@@ -881,6 +951,70 @@ def next_run_test():
           "sees cancelled detail, shadow band outside KEEP, all terms train, max_chase order", flush=True)
 
 
+def texture_test(tae, student, clean, ctx, teacher, covered, photo_mask, band):
+    """Texture term: decoder history parity, gradient only through the current plane, tiling, features, masking."""
+    import taehv
+
+    # (a) tae_step over two planes == the full sequential taehv decode (both trim rules), CPU float32.
+    tae32 = taehv.TAEHV(checkpoint_path=None, arch_name="taew2_1").eval().requires_grad_(False)
+    for q in tae32.parameters():
+        q.data.normal_(0, .05)
+    z = torch.randn(1, 2, 16, 6, 8, generator=torch.Generator().manual_seed(13))
+    ref = tae32.decode_video(z, parallel=False, show_progress_bar=False)[0]          # [1 + 4, 3, 48, 64]
+    a, mem = tae_step(tae32, z[:, 0].permute(1, 0, 2, 3)[None], {}, True)
+    b, _ = tae_step(tae32, z[:, 1].permute(1, 0, 2, 3)[None], mem, False)
+    got = torch.cat([a, b])
+    assert got.shape == ref.shape and (got - ref.clamp(0, 1)).abs().max() < 1e-5, (got.shape, ref.shape)
+    zero_hist, _ = tae_step(tae32, z[:, 1].permute(1, 0, 2, 3)[None], {}, False)
+    assert (zero_hist - b).abs().max() > 1e-4          # the history matters (the old zero-memory decode differed)
+    # (b) gradient flows into the current plane only; the history is detached.
+    z8 = torch.randn(1, 2, 16, 8, 8, generator=torch.Generator().manual_seed(16))      # 64 x 64 px: one tile
+    zc = z8[:, 1].permute(1, 0, 2, 3)[None].clone().requires_grad_(True)
+    zp = z8[:, 0].permute(1, 0, 2, 3)[None].clone().requires_grad_(True)
+    _, mem2 = tae_step(tae32, zp, {}, True)
+    assert all(not m.requires_grad for m in mem2.values())
+    cov = torch.ones(4, 64, 64)
+    none = torch.zeros(4, 64, 64)
+    hist = (mem2, {k: v.clone() for k, v in mem2.items()})
+    loss = texture_loss(tae32, zc, (zc + .3 * torch.randn(zc.shape, generator=torch.Generator().manual_seed(14))).detach(),
+                        hist, False, none, cov)
+    loss.backward()
+    assert loss.item() > 0 and zc.grad.abs().sum() > 0 and zp.grad is None
+    # (c) tiling covers all 480 rows; features: 4 px and 10 px diagonals and broadband noise cost, a shift barely.
+    assert texture_starts(480) == [0, 64, 128, 192, 256, 320, 384, 416] and texture_starts(832)[-1] == 768
+    yy, xx = torch.meshgrid(torch.arange(128.), torch.arange(192.), indexing="ij")
+    g = torch.Generator().manual_seed(12)
+    scene = F.avg_pool2d(torch.rand(1, 3, 128, 192, generator=g), 5, stride=1, padding=2)[0]
+    scene = (scene + .15 * torch.rand(3, 128, 192, generator=g)).clamp(0, 1)[None].expand(2, -1, -1, -1)
+    e0 = texture_energy(scene)
+    cost = lambda x: (texture_energy(x) - e0).square().mean().item()
+    shift = cost(torch.roll(scene, 3, -1))
+    for name, x in (("4px diagonal", scene + .03 * torch.cos(2 * math.pi * (yy + xx) / 4)),
+                    ("10px diagonal", scene + .03 * torch.cos(2 * math.pi * (yy + xx) / 10)),
+                    ("broadband", scene + .05 * torch.randn(scene.shape, generator=g)),
+                    ("blur", F.avg_pool2d(scene, 3, stride=1, padding=1))):
+        assert cost(x.clamp(0, 1)) > 2 * shift, (name, cost(x.clamp(0, 1)), shift)
+    flat = torch.full((2, 3, 128, 192), .5)
+    assert torch.isfinite(texture_energy(flat)).all()
+    # (d) a tile touching an excluded pixel is dropped whole (no masking after the FFT); covered vs hole by fraction.
+    excl = torch.zeros(1, 128, 192)
+    excl[:, 70, 70] = 1
+    cover = torch.zeros(1, 128, 192)
+    cover[:, :, :64] = 1
+    cover[:, :, 64:96] = 1
+    c_group, h_group = texture_groups(excl, cover)
+    assert c_group.shape == (1, 2, 3) and not c_group[0, 1, 1] and not h_group[0, 1, 1]
+    assert c_group[0, :, 0].all() and c_group[0, 0, 1] and not c_group[0, :, 2].any() and h_group[0, :, 2].all()
+    h, w = 8 * teacher.shape[-2], 8 * teacher.shape[-1]
+    OPTS.update(texture_weight=.1)
+    student.net.zero_grad(set_to_none=True)
+    on_t = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
+                    band=band, final=True, ego=torch.zeros(1, 1, h, w),
+                    decoder=(({}, {}), False, torch.ones(4, h, w)))
+    assert on_t["texture"] > 0
+    OPTS.update(texture_weight=0.0)
+
+
 def sharp_test(student, ctx, teacher, covered, photo_mask, clean, band):
     """live-sharp terms: only on the final step, chroma statistics are zero for the teacher itself, differentiable,
     blind to a one-pixel shift, and exclude our car and photo cells."""
@@ -953,24 +1087,7 @@ def sharp_test(student, ctx, teacher, covered, photo_mask, clean, band):
     xs = lattice.clone().requires_grad_(True)
     spec_loss(xs, smooth_t, big).backward()
     assert xs.grad.abs().sum() > 0
-    # Decoded texture: zero at the teacher, a 4 px diagonal weave raises its bin, tolerant to a shift, blur costs.
-    yy, xx = torch.meshgrid(torch.arange(128.), torch.arange(192.), indexing="ij")
-    g = torch.Generator().manual_seed(12)
-    scene = F.avg_pool2d(torch.rand(1, 3, 128, 192, generator=g), 5, stride=1, padding=2)[0]
-    scene = (scene + .15 * torch.rand(3, 128, 192, generator=g)).clamp(0, 1)[None].expand(2, -1, -1, -1)
-    weave = (scene + .03 * torch.cos(2 * math.pi * (yy + xx) / 4)).clamp(0, 1)
-    e0, ew = texture_energy(scene), texture_energy(weave)
-    d1_4px = 2                                                   # bin order: 4 px H, V, D1, D2, then 8 px, 16 px
-    assert (ew[..., d1_4px] > 3 * e0[..., d1_4px]).all()
-    shifted = texture_energy(torch.roll(scene, 3, -1))
-    blurred = texture_energy(F.avg_pool2d(scene, 3, stride=1, padding=1))
-    sq = lambda a: ((a + 1e-4).log() - (e0 + 1e-4).log()).square().mean().item()
-    assert sq(e0) == 0 and sq(ew) > 3 * sq(shifted) and sq(blurred) > 3 * sq(shifted), (sq(ew), sq(shifted), sq(blurred))
-    OPTS.update(texture_weight=.1)
-    student.net.zero_grad(set_to_none=True)
-    on_t = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),
-                    band=band, final=True, ego=torch.zeros(1, 1, 8 * teacher.shape[-2], 8 * teacher.shape[-1]))
-    assert on_t["texture"] >= 0 and "texture" in on_t
+    texture_test(tae, student, clean, ctx, teacher, covered, photo_mask, band)
     OPTS.update(rough_weight=1.0, spec_weight=.25, texture_weight=0.0)
     student.net.zero_grad(set_to_none=True)
     on = backward(student, clean, ctx, teacher, covered, photo_mask, student.later[1], torch.Generator().manual_seed(4),

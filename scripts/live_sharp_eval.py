@@ -149,9 +149,45 @@ def weave_scores(frames, rows=(160, 416), width=256):
         for name, (dy, dx) in WEAVE_DIRS.items():
             a, b = dy * fy, dx * fx
             around = np.mean([power[(a + i) % n, (b + j) % width] for i in (-3, 3) for j in (-3, 3)])
-            out[f"{period}px_{name}"] = float(power[a % n, b % width] / around)
+            out[f"{period}px_{name}"] = float((power[a % n, b % width] + 1e-6) / (around + 1e-6))
     vals = list(out.values())
     return out | {"max": float(max(vals)), "mean": float(np.mean(vals))}
+
+
+def peak_search(frames, tile=128, periods=(3, 32), top=3):
+    """Whole-frame search for any regular repeat: luminance tiles (tile px, covering the frame, every second frame)
+    are Hann-windowed and their power spectra averaged; every bin with a period of 3-32 px in any direction is
+    compared with its surroundings (wrapped 7x7 minus the 3x3 centre). Returns the strongest peaks with ratio,
+    period (px), direction (deg) and absolute power (log10, per pixel), plus the absolute power of the 3-8 px band."""
+    from scipy.ndimage import uniform_filter
+
+    y = frames[::2].astype(np.float32) @ LUMA
+    h, w = y.shape[1:]
+    rows = list(range(0, h - tile + 1, tile)) + ([h - tile] if h % tile else [])
+    cols = list(range(0, w - tile + 1, tile)) + ([w - tile] if w % tile else [])
+    win = np.hanning(tile)[:, None] * np.hanning(tile)[None]
+    power = 0
+    for r in rows:
+        for c in cols:
+            t = y[:, r:r + tile, c:c + tile]
+            t = t - t.mean((1, 2), keepdims=True)
+            power = power + (np.abs(np.fft.fft2(t * win)) ** 2).mean(0)
+    power = power / (len(rows) * len(cols) * tile ** 2)
+    around = (uniform_filter(power, 7, mode="wrap") * 49 - uniform_filter(power, 3, mode="wrap") * 9) / 40
+    ratio = (power + 1e-9) / (around + 1e-9)
+    f = np.fft.fftfreq(tile)
+    fy, fx = np.meshgrid(f, f, indexing="ij")
+    radius = np.hypot(fy, fx)
+    with np.errstate(divide="ignore"):
+        period = np.where(radius > 0, 1 / np.maximum(radius, 1e-9), np.inf)
+    half = (fy > 0) | ((fy == 0) & (fx > 0))
+    valid = half & (period >= periods[0]) & (period <= periods[1])
+    order = np.argsort(np.where(valid, ratio, -1).ravel())[::-1][:top]
+    peaks = [dict(ratio=float(ratio.flat[i]), period_px=float(period.flat[i]),
+                  direction_deg=float(np.degrees(np.arctan2(fy.flat[i], fx.flat[i]))),
+                  log10_power=float(np.log10(power.flat[i] + 1e-9))) for i in order]
+    band = valid & (period <= 8)
+    return dict(peaks=peaks, max_ratio=peaks[0]["ratio"], log10_power_3_8px=float(np.log10(power[band].mean() + 1e-9)))
 
 
 def grid_score(frames):
@@ -183,6 +219,7 @@ def measure(frames, teacher, cover, ego, ticks):
     out["colour_flicker"] = dict(student=colour_flicker(f, allm), teacher=colour_flicker(t, allm))
     out["grid"] = dict(student=grid_score(f), teacher=grid_score(t))
     out["weave"] = dict(student=weave_scores(f), teacher=weave_scores(t))
+    out["peaks"] = dict(student=peak_search(f), teacher=peak_search(t))
     return out
 
 
@@ -204,6 +241,15 @@ def summarise(cases):
             if vals:
                 stats[key] = float(np.mean(vals))
         out[region] = stats
+    for key in ("weave", "peaks"):
+        rows = [c[key] for c in cases if key in c]
+        if rows and key == "weave":
+            out["weave"] = {who: {k: float(np.mean([r[who][k] for r in rows])) for k in rows[0][who]}
+                            for who in ("student", "teacher")}
+        elif rows:
+            out["peaks"] = {who: dict(max_ratio=float(np.mean([r[who]["max_ratio"] for r in rows])),
+                                      log10_power_3_8px=float(np.mean([r[who]["log10_power_3_8px"] for r in rows])))
+                            for who in ("student", "teacher")}
     grid = [c["grid"] for c in cases if "grid" in c]
     if grid:
         out["grid"] = {k: float(np.mean([g[k] for g in grid])) for k in ("student", "teacher")}
@@ -358,6 +404,12 @@ def self_test():
     plain = base.astype(np.uint8)[..., None].repeat(3, -1)
     w_d, w_p = weave_scores(diag), weave_scores(plain)
     assert w_d["16px_D1"] > 20 and w_d["16px_D1"] == w_d["max"] and w_p["max"] < 5, (w_d, w_p)
+    diag10 = np.clip(base + 15 * np.cos(2 * np.pi * (yy + xx) / 10)[None], 0, 255).astype(np.uint8)[..., None].repeat(3, -1)
+    p10, pp = peak_search(diag10), peak_search(plain)
+    assert p10["max_ratio"] > 20 and abs(p10["peaks"][0]["period_px"] - 10 / np.sqrt(2)) < 1 and pp["max_ratio"] < 4, \
+        (p10["peaks"][0], pp["peaks"][0])
+    flat = np.full((2, 480, 832, 3), 90, np.uint8)
+    assert np.isfinite(weave_scores(flat)["max"]) and np.isfinite(peak_search(flat)["max_ratio"])
     print("SELFTEST PASS edges (contrast, width, sign), hf, colour, regions", flush=True)
 
 

@@ -2981,3 +2981,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 09:54 UTC on-track check: showcase render RUNNING (A6000 3775254 + 1g 3775367). All three sharp arms trained to 200; scoring slow (one A6000 at a time). First same-drive read (held-out 0104, share of CausVid edge contrast kept, covered/gaps): full 0.632/0.316 vs cont 0.612/0.307: small gain, no verdict yet. Main and control arms held.
 
 - 2026-12-05 10:00 UTC Clean showcase video done (5959c76): docs/videos/x/live_model_0234.mp4, 1920x1080, 18.5 s, main arm update 300, seed 0; left 3D splats (no red car), right "Our live model / 1 GPU, no delay". Looked at poster: clean 2-panel; live side keeps crossing, cars, shadow, but left car and trees smudgy. Not the hero (owner approves).
+
+- 2026-12-05 10:35 UTC on-track check: sharp-chroma scoring RUNNING; gate-check evals for cont (3775425) and full (3775445) queued; builder added a no-training test (3775449): cont checkpoint with a lower-noise final step (schedules 1000/500/250 and 1000/750/500/250) on 0234/0043/0016. Showcase render done. Main/control held. Watchdog reconnected VPN 10:34.

@@ -2991,3 +2991,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 12:35 UTC on-track check: two A6000s now ours: gate checks for full (3775445) and chroma (3775469) RUNNING 18 min; combo 3775512 and grain 3775536 next in queue. Main/control held.
 
 - 2026-12-05 13:15 UTC on-track check: gate checks on 10 held-out drives PASS for full@200 and chroma@200: swaps 40/40 (margin 17.6 vs 17.5), contact shadow 57.7/57.5 vs main@150 50.8 (CausVid 65.5), strict shadow pass, late MAE 26.78/26.36 (main@150 25.68, CausVid 31.4). combo 3775512 and grain 3775536 now RUNNING on landonia11 (updates 200 -> 300). Kerberos to 22:33.
+
+- 2026-12-05 13:55 UTC on-track check: combo and grain arms training (41 min into the 200 -> 300 slice); main@300 sharpness/grain scoring 3775656 queued as baseline. Sharpness code pushed (928d2d3). VPN fine.

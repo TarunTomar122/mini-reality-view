@@ -2999,3 +2999,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 15:15 UTC on-track check: combo reached update 300, scoring running; grain at 273, running again (last 27 updates + scoring).
 
 - 2026-12-05 15:55 UTC on-track check: combo and grain both COMPLETED training to update 300; grain sharpness/colour/grain scoring running, combo gate checks RUNNING (3775770), grain gate checks queued (3775799).
+
+- 2026-12-05 16:36 UTC Sharpness results so far: grain arm cut the 8-px grid score 4.25 -> 2.78 (CausVid ~1.5) and sharpened cars but added a coarser 16-px lattice over trees/cars; combo@300 FAILED the strict shadow gate; full@200 remains the best passing candidate. Builder launched a spec arm (match each 8x8-cell block texture spectrum to the teacher). Looked at grain-crops-scene-0234: all student versions (main150, cont200, full200, 3-step) show the same woven lattice on side cars/trees, CausVid clean: loss tweaks are not touching it. Asked Astra to localise the source (backbone at 2 steps, decoder, KV/RoPE, VACE 2x2 patch hint at scale 1.3, or training) with inference-only tests first.

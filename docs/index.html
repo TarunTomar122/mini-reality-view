@@ -322,6 +322,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
+  <li><time>5 Dec, 02:34 UTC</time>The bigger training run for the one-frame-at-a-time model has started: 128 practice drives with the fixes for the floating car and lost small details. A comparison run (old recipe, same 128 drives) starts next. First test pictures in about 1.5 hours.</li>
   <li><time>5 Dec, 01:44 UTC</time>The one-frame-at-a-time model also works on 10 drives it never trained on (one shown: input, offline model, step 150). The error late in the drive drops on all 10, and swapping the input between drives works in all 40 tests. Still: greyer and softer than the offline model, and our car floats. The bigger runs with the shadow fix have started. <span class="m">(<a href="figs/report_live_heldout_0016.jpg">picture</a>)</span></li>
   <li><time>4 Dec, 23:54 UTC</time>First fully live run, end to end: six real camera images in at 10 frames a second, 3D splats built live on one GPU, our model on five more, 3.4 s from camera to screen. Left: real front camera. Middle: live 3D splats. Right: our live output. <span class="m">(<a href="figs/report_live_e2e_0234.jpg">picture</a> · <a href="videos/live_e2e_0234.mp4">video</a>)</span></li>
   <li><time>4 Dec, 22:41 UTC</time>Why our car floats in the one-frame-at-a-time model (left: offline model with a proper shadow; middle: step 150; right: step 300). The shadow and tyres sit in the part of the road the cameras cannot see, and training gave that area zero weight, so the model never learned to draw them. The bigger run will count a strip around and under our car at full detail. <span class="m">(<a href="figs/report_live_shadow_crops.jpg">picture</a>)</span></li>
@@ -331,7 +332,6 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <li><time>4 Dec, 18:33 UTC</time>Started the first full live run: six real car cameras in at 10 frames a second, the 3D splat step live on its own GPU, then the 5-GPU conveyor belt, then the screen. It measures the true camera-to-screen delay.</li>
   <li><time>4 Dec, 18:05 UTC</time>LIVE: 10 frames a second at 832×480 with the offline look (left offline, right live). The good model&#x27;s 3 drawing passes run on 3 GPUs like a conveyor belt (5 A6000s in total). 0.57 s per 8 new frames (budget 0.8 s), 3.2 s from camera to screen, output identical pixel for pixel to the one-GPU version. <span class="m">(<a href="figs/report_live_pipeline_0234.jpg">picture</a> · <a href="videos/live_pipeline_0234.mp4">video</a>)</span></li>
   <li><time>4 Dec, 18:02 UTC</time>Training started: the frame-by-frame model is learning to copy our offline model (which follows the input), on 32 practice drives of about 10 seconds each. First test videos at steps 150 and 300.</li>
-  <li><time>4 Dec, 16:56 UTC</time>No-training fix for the frame-by-frame model: every 0.8 s we push the trusted parts of the splat input back into its memory. Late in the drive the street comes back (yellow lines, traffic, buildings; columns left to right: input, offline model, live model before, live model with the fix), and the error drops almost to the offline model&#x27;s level. But it visibly snaps every 0.8 s and parked cars look rough, so it is not good enough to ship. The training fix (copy the offline model) is being prepared. <span class="m">(<a href="figs/report_live_anchor_0234.jpg">picture</a>)</span></li>
   </ul>
 </section>
 
@@ -341,7 +341,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 5 Dec 2026, 01:44 UTC.</p>
+  <p>Page last built 5 Dec 2026, 02:34 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

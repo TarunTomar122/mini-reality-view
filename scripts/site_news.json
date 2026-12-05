@@ -1,5 +1,12 @@
 [
  {
+  "when": "5 Dec, 02:34",
+  "text": "The bigger training run for the one-frame-at-a-time model has started: 128 practice drives with the fixes for the floating car and lost small details. A comparison run (old recipe, same 128 drives) starts next. First test pictures in about 1.5 hours.",
+  "tags": [
+   "other"
+  ]
+ },
+ {
   "when": "5 Dec, 01:44",
   "text": "The one-frame-at-a-time model also works on 10 drives it never trained on (one shown: input, offline model, step 150). The error late in the drive drops on all 10, and swapping the input between drives works in all 40 tests. Still: greyer and softer than the offline model, and our car floats. The bigger runs with the shadow fix have started.",
   "img": "figs/report_live_heldout_0016.jpg",

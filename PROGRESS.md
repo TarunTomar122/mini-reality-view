@@ -3007,3 +3007,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-05 17:15 UTC on-track check: weave inference test 3775826 RUNNING since about 16:59 (earlier than the 17:40 estimate); results due about 17:45-18:00. Main/control held. VPN/Kerberos fine.
 
 - 2026-12-05 17:55 UTC Weave inference tests (3775826, 3775870): decoder, step count and cache eviction RULED OUT; lowering the final-step VACE hint only helps once the picture breaks down: no setting-only fix. The weave is in the latents the student predicts. The tiny decoder exposes it even more (grid score student 66 vs teacher 12 on held-out 0014; Wan 26 vs 7.8), so a decoded texture loss through the tiny decoder can see it. Queued tex01 (3775878) and tex03 (3775879): texture-loss weight 0.1/0.3, 50 updates from main@150 on cont draws, judged vs cont@200 on corrected grid score (H/V/diagonal, 4/8/16 px), crops, edges, colour + gates.
+
+- 2026-12-05 18:35 UTC on-track check: tex01 RUNNING (22 min), tex03 est. start 19:08. Watchdog reconnected VPN 18:26. Kerberos to 22:33 (renew at a later check).

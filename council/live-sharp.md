@@ -83,17 +83,35 @@ scene-0234 weave, late third (offline: worst 3.9, mean 1.7):
 
 Covered MAE rises a little as the picture moves toward the offline model, which itself scores 31.4 on this measure.
 
+## Rescore with the reviewed scorer (correction)
+
+Astra's review added a region rule to the weave search: tiles touching our car are left out, and covered and hole tiles
+are searched separately. Rescored on the same late-third frames (10 held-out drives at seed 0):
+
+| Held-out mean | cont@200 | tex01@200 | offline |
+|---|---|---|---|
+| Weave, mean of the 12 fixed peaks | 5.67 | 5.93 | 2.01 |
+| Strongest repeat, covered tiles | 5.28 | 5.00 | 4.05 |
+| Strongest repeat, hole tiles | 13.6 | 22.8 | 5.68 |
+| Edge contrast kept, covered | 0.53 | 0.63 | – |
+| Saturation vs offline, covered | 0.78 | 0.83 | – |
+
+So tex01 is crisper and more colourful on covered areas and cars, but it made the weave in the gaps stronger, on 9 of
+10 drives. The earlier scene-0234-only reading overstated it: **tex01 is not a grain fix.** The first texture loss
+decoded each plane without the decoder's memory of the previous frames, which is the bug Astra found. The corrected
+run (texhist005: weight 0.05, decoder with history, everything else as tex01) is training now.
+
 ## For the owner
 
-Side-by-side video (left "Offline model", right "Our live model", scene-0234 seed 0, the tex01 model):
+Not sent yet; tex01 is not a grain fix (see the correction above). Side-by-side video of tex01 (left "Offline model",
+right "Our live model", scene-0234 seed 0):
 `pulled/realook/live_sharp/owner/offline_vs_live_tex01_0234.mp4`, with stills at ticks 90, 121 and 150 next to it
 (`offline_vs_live_tex01_0234_t090.jpg`, `_t121.jpg`, `_t150.jpg`).
 
 ## Verdict so far
 
-The decoded texture loss is the first thing that visibly removes the grain without blurring: the parked cars get their
-plates, tail lights and wheels back. The weave is still visible in background trees. **Current best: tex01** (weight
-0.1), the only texture arm that passes every gate; weight 0.3 removes a little more weave but loses too much shadow on
-one drive. Next, once Astra has reviewed it:
-rerun the texture arm with the decoder-memory fix, rescore everything on the same held-out frames with the broader
-weave search, and extend the winner. Crop sheet: `pulled/realook/live_sharp/crops-0234-cont-tex01-tex03.jpg`.
+The decoded texture loss makes covered areas and parked cars visibly crisper and more colourful (on scene-0234 the
+cars get their plates, tail lights and wheels back), but on the held-out drives, with the reviewed scorer, it
+strengthened the weave in the gaps, so it is not yet a grain fix. tex01 passes every gate; tex03 (weight 0.3) loses
+too much shadow on one drive. Next: the decoder-history-corrected arm (texhist005), judged against both cont and tex01
+on the same held-out frames; extend to 250 only if it beats both and passes every gate. Crop sheet: `pulled/realook/live_sharp/crops-0234-cont-tex01-tex03.jpg`.

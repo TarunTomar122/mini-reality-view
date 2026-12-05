@@ -1,5 +1,14 @@
 [
  {
+  "when": "5 Dec, 21:16",
+  "text": "Less grainy: the best one-frame-at-a-time live model so far (left offline model, right our live model, Boston). Parked cars get their plates, tail lights and wheels back and the dotted grain is much weaker, though a faint weave remains in the background trees. It passes every check (input swaps, shadow, no drift).",
+  "img": "figs/report_live_tex01_0234.jpg",
+  "video": "videos/x/offline_vs_live_tex01_0234.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "5 Dec, 10:00",
   "text": "Clean video of the one-frame-at-a-time live model (1 GPU, no delay), Boston drive: left the raw 3D splats, right our live model. It keeps the street, crossing, traffic and our car's shadow; it is still smudgier than the offline model (cars at the edge, trees), which is what we are fixing now.",
   "img": "figs/posters/live_model_0234.jpg",

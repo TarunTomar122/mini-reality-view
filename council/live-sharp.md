@@ -101,6 +101,24 @@ So tex01 is crisper and more colourful on covered areas and cars, but it made th
 decoded each plane without the decoder's memory of the previous frames, which is the bug Astra found. The corrected
 run (texhist005: weight 0.05, decoder with history, everything else as tex01) is training now.
 
+## The corrected texture arm (texhist005)
+
+main@150 → 200, texture weight 0.05, with the decoder's memory of previous frames (the bug fix), everything else as
+tex01. Same held-out frames:
+
+| Held-out mean | cont@200 | tex01@200 | texhist005@200 | offline |
+|---|---|---|---|---|
+| Weave, mean of the 12 fixed peaks | 5.67 | 5.93 | 6.66 | 2.01 |
+| Strongest repeat, covered tiles | 5.28 | 5.00 | 5.38 | 4.05 |
+| Strongest repeat, hole tiles | 13.6 | 22.8 | 42.8 | 5.68 |
+| Edge contrast kept, covered | 0.53 | 0.63 | 0.63 | – |
+
+**Verdict: fails, not extended.** It has more weave in the gaps than both cont and tex01 on every held-out drive; the
+4.4 px repeat there has about 4× cont's power. The side cars look as crisp as tex01's. Likely reason: the small
+decoder used inside the loss is not a faithful stand-in for the real one at these fine repeats (it shows a stronger
+weave on the teacher's own pictures, 12.3 vs 7.8 on scene-0014), so matching its statistics pushes the model the wrong
+way under the real decoder. Proposed next check: score the same latents through both decoders.
+
 ## For the owner
 
 Not sent yet; tex01 is not a grain fix (see the correction above). Side-by-side video of tex01 (left "Offline model",
@@ -113,5 +131,6 @@ right "Our live model", scene-0234 seed 0):
 The decoded texture loss makes covered areas and parked cars visibly crisper and more colourful (on scene-0234 the
 cars get their plates, tail lights and wheels back), but on the held-out drives, with the reviewed scorer, it
 strengthened the weave in the gaps, so it is not yet a grain fix. tex01 passes every gate; tex03 (weight 0.3) loses
-too much shadow on one drive. Next: the decoder-history-corrected arm (texhist005), judged against both cont and tex01
-on the same held-out frames; extend to 250 only if it beats both and passes every gate. Crop sheet: `pulled/realook/live_sharp/crops-0234-cont-tex01-tex03.jpg`.
+too much shadow on one drive. The decoder-history-corrected arm (texhist005) made the gap weave worse still, so the
+texture loss through the small decoder is not the fix. Next: confirm the proxy mismatch (same latents, both decoders),
+then either the same loss through the real Wan decoder or a distribution-level method. Crop sheet: `pulled/realook/live_sharp/crops-0234-cont-tex01-tex03.jpg`.

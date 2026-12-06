@@ -3085,3 +3085,5 @@ Order: finish runs -> 2 -> 1 -> 3 -> distil -> final eval -> README + plain HTML
 - 2026-12-06 03:16 UTC on-track check: training-tile freeze (wanfreeze, job 3776494) RUNNING 24 min on landonia11 (decoding 192 training items through Wan); builder will stop after it and send me the contact sheets; probe and arm held. VPN watchdog reconnected 03:14.
 
 - 2026-12-06 03:58 UTC on-track check: training-tile freeze (3776494) still RUNNING at 1h06 (decoding 192 training items through the full Wan decoder; per-drive progress is saved, so a requeue would resume). VPN dropped at 03:57 (the watchdog reconnected within a minute, which briefly broke one check). Probe and arm held.
+
+- 2026-12-06 04:07 UTC Training-tile freeze done: 341,765 tiles (215,554 vehicle / 126,211 foliage) across 192 training items (128 chase + 64 photo), no reserved drives (re-checked against dev/decision/final and the five evaluation drives), every item has both classes. I inspected the contact sheets (vehicle ~8/12 clearly cars, foliage ~9/12 trees/hedges). Probe released (one disposable A6000 update); arm still held pending Astra on pass.json.

@@ -151,6 +151,42 @@ float tiny-decoder RGB with training's per-plane reduction, and keeps per-tile r
 The gap filter stays out of live use: it chooses its frequencies from the same drive's teacher and future frames, and
 its feathering alters covered pixels.
 
+## Pre-registration of the viewer measure (2026-12-06 01:12 UTC, before any checkpoint is scored)
+
+Frozen tile list `runs/realook/live_sharp/832x480/viewer05/tiles.json` (sha256 9283a931...d652fb; freeze job 3776133,
+code c0b9a86 from the hash-verified `scripts_sharp_viewer05`), taken from the offline teacher's late-third reference
+frames on the ten held-out drives: 5,004 tiles, 747 foliage and 4,257 vehicle.
+
+| Drive | Foliage | Vehicle |
+|---|---|---|
+| 0014 | 444 | 0 |
+| 0099 | 45 | 1039 |
+| 0016 | 174 | 23 |
+| 0108 | 0 | 256 |
+| 0102 | 8 | 683 |
+| 0107 | 61 | 509 |
+| 0103 | 0 | 321 |
+| 0101 | 2 | 468 |
+| 0105 | 0 | 591 |
+| 0104 | 13 | 367 |
+
+Contact sheets (12 random tiles per class): `pulled/realook/live_sharp/viewer05/contact-vehicle.png`, `contact-foliage.png`.
+Vehicle labels look solid (cars, vans, a bus; about 10 of 12 clearly on a vehicle); about 4 of the 12 foliage samples
+are mislabelled (car body, headlight area, pavement).
+
+Decision, fixed now:
+- **Primary class: vehicle** (9 drives, 4,257 tiles).
+- **Secondary class: foliage**, reported twice: over all 7 drives that have foliage tiles, and with scene-0014
+  (59% of the foliage tiles) left out. No conclusion is drawn from foliage if fewer than 3 drives with at least 20
+  foliage tiles remain; that is then stated instead.
+- Measures: absolute power and peak-to-neighbour ratio at both 4 px diagonal bins, equal weight per drive within each
+  class, paired differences against cont@200, 95% paired Student-t interval over the drives.
+- The offline reference itself shows some diagonal weave on a couple of car bodies (0107 t73, 0099 t75), so arms are
+  compared with cont, not with an absolute level.
+- Arms: cont@200 (with a bitwise rerun check), tex01@200, texhist005@200; main@300 optional. Then the paired
+  tiny/Wan decoder check on scene-0014 (foliage only, it has no vehicle tiles) and scene-0104 (the vehicle pair result
+  rests on this drive alone).
+
 ## For the owner
 
 Not sent yet; tex01 is the demo checkpoint but not a grain fix (see above). Side-by-side video of tex01 (left "Offline model",

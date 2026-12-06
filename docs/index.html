@@ -89,14 +89,44 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <b>Right:</b> the same moment after our video model. A real drive through a Boston junction (17 seconds).</figcaption>
 </figure>
 
+
+<section id="best">
+  <h2>Our best result: it runs live</h2>
+  <p>Six real camera images go in ten times a second. A fast 3D step builds the splats, our car is added, and a
+  video model on five more GPUs draws the real-looking view from behind the car, <b>live</b>. The 3D step, the
+  model and the output all keep up with the cameras.</p>
+  <figure class="wide">
+    <video controls muted playsinline loop preload="metadata" poster="figs/report_live_e2e_0234.jpg">
+      <source src="videos/live_e2e_0234.mp4" type="video/mp4"></video>
+    <figcaption><b>Left:</b> the real front camera. <b>Middle:</b> the 3D splats, built live. <b>Right:</b> our
+    live output. Boston junction. <a href="videos/live_e2e_0043.mp4">A second drive (Singapore)</a>.</figcaption>
+  </figure>
+  <div class="facts">
+    <div class="fact"><div class="big">10 fps</div><div class="what">new frames, keeping up with the cameras</div></div>
+    <div class="fact"><div class="big">3.4 s</div><div class="what">from camera to screen, 3D step included</div></div>
+    <div class="fact"><div class="big">0.09 s</div><div class="what">for the 3D step, per frame, on one GPU</div></div>
+    <div class="fact"><div class="big">6 GPUs</div><div class="what">1 for the 3D step, 1 reads, 3 draw, 1 makes pixels</div></div>
+  </div>
+  <div class="box">
+    <p><b>Side note: our current work (paused on 6 Dec).</b> A one-frame-at-a-time version that needs no delay and
+    only one GPU. It already follows the street, keeps parked cars and people where they belong, and draws our
+    car's shadow. Its remaining flaw is a fine dotted grain on parked cars and trees. Our best version cuts it by
+    about a third; the offline model is cleaner. Write-ups:
+    <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-sharp.md">grain</a>,
+    <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-drift.md">drift</a>.
+    Live end to end: <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-e2e.md">write-up</a>.</p>
+  </div>
+</section>
+
 <nav class="toc" aria-label="Contents">
   <ol>
+    <li><a href="#best">Our best result: it runs live</a></li>
     <li><a href="#goal">The goal</a></li>
     <li><a href="#glance">The pipeline at a glance</a></li>
     <li><a href="#steps">Step by step</a></li>
     <li><a href="#training">How we trained it</a></li>
     <li><a href="#results">Results on four drives</a></li>
-    <li><a href="#now">What we're doing now</a></li>
+    <li><a href="#now">Where we stopped</a></li>
   </ol>
 </nav>
 
@@ -286,15 +316,15 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
     <li>Parked cars standing close together sometimes <b>merge</b> into one or change identity.</li>
     <li>People can get <b>lost</b>: in the construction zone two workers disappear early on.</li>
     <li>Painted <b>lettering turns to scribbles</b> (a "SKANSKA" sign comes out garbled).</li>
-    <li>It is not live yet: offline it takes about 1 second per frame.</li>
+    <li>The offline model takes about 1 second per frame. Live needs 6 GPUs and runs about 3.4 seconds behind the cameras (see the best result above).</li>
   </ul>
 </section>
 
 <!-- 6 -->
 <section id="now">
-  <h2><span class="n">6</span>What we're doing now</h2>
-  <p>It runs live, end to end: six real camera images in at 10 frames a second, our real-looking chase view out, about 3.4 seconds behind the cameras, on 6 GPUs. <i>(Last updated 5 Dec, 04:36 UTC.)</i></p>
-  <div class="now-item"><h3>Live at 10 frames a second, end to end: working (on 6 GPUs) <span class="status done">works, 3 s delay</span></h3>
+  <h2><span class="n">6</span>Where we stopped</h2>
+  <p>Work is paused (6 Dec). The result to look at is the live end-to-end run at the top of this page. Below is where each piece stopped. <i>(Last updated 6 Dec, 07:00 UTC.)</i></p>
+  <div class="now-item"><h3>Live at 10 frames a second, end to end <span class="status done">done: 6 GPUs, 3.4 s delay</span></h3>
   <div class="facts"><div class="fact"><div class="big">10 fps</div><div class="what">new frames, keeping up with the cameras</div></div><div class="fact"><div class="big">3.4 s</div><div class="what">from camera to screen, 3D step included</div></div><div class="fact"><div class="big">6 GPUs</div><div class="what">A6000s: 1 builds the 3D splats, 1 reads, 3 draw, 1 makes pixels</div></div></div>
   <p>Today our renderer takes about one second per frame, and it needs to see a little into the future (it makes 17 frames at once). Live, it must keep up with the cameras and use only what has already happened.</p>
   <p><b>The 3D step is done.</b> It went from 552 to 90 milliseconds per frame on one A6000 GPU, with the same picture: images are read in parallel, all six cameras go through the GPU together, and the empty space is skipped. Write-up: <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/fast-frontend.md">fast-frontend.md</a>.</p>
@@ -310,12 +340,16 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <p><b>Bigger run (128 drives + shadow fix), step 150:</b> on 10 drives it never trained on, our car has its shadow again (strength 51 vs the offline model's 66; the previous run had none), it follows the input on all 10 drives and in all 40 swap tests. Still softer and greyer than the offline model. <a href="figs/report_live_scale150_shadow.jpg">Shadow picture</a> · <a href="videos/live_scale150_0234.mp4">video</a>. Training continues to 300 steps.</p>
   <figure><img src="figs/report_live_cft2_0043.jpg" alt="" loading="lazy" data-zoom><figcaption>Singapore drive. <b>Left:</b> splat input with our car. <b>Middle:</b> frame-by-frame model before training. <b>Right:</b> after 300 training steps: sharp, but it still drifts away from the input after a few seconds. <a href="videos/live_cft2_300_0043.mp4">Video</a> (2nd column: our offline model, which does follow the input).</figcaption></figure>
   </div>
-  <div class="now-item"><h3>A much bigger training set <span class="status work">ready to train</span></h3>
+  <div class="now-item"><h3>A much bigger training set <span class="status done">built and used</span></h3>
   <div class="facts"><div class="fact"><div class="big">8,778</div><div class="what">training clips, up from 951</div></div><div class="fact"><div class="big">1,047</div><div class="what">night clips</div></div><div class="fact"><div class="big">1,807</div><div class="what">rain clips</div></div></div>
   <p>We were using only a small part of nuScenes: at most 3 clips per drive, and only the front camera as the answer. The new set takes many more stretches of each drive, and uses the <b>back camera</b> as a second answer. All 8,778 clips are built; they are prepared and packed, ready for training.</p>
   <p><b>Moving cars get graded too.</b> We move a car's splats along with that car's real motion, so they land where the photo shows it, and the model can finally learn from moving traffic.</p>
   <p><b>Lidar trust.</b> The test car's laser scanner tells us which splat pixels are in the right place, and training trusts those pixels more. Lidar is only used for training, never while driving.</p>
   <p>Night and rain splat pictures are rough (dark and warped), so we are checking how much the model should learn from them. Plan: <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/DATA-more-training.md">DATA-more-training.md</a>.</p>
+  </div>
+  <div class="now-item"><h3>One GPU, no delay: the one-frame-at-a-time version (side note) <span class="status work">paused</span></h3>
+  <p>This version needs no delay and one GPU (about 6.5 frames a second at full size). It follows the street through whole drives, works on drives it never trained on, and our car has its shadow. The flaw left is a fine dotted grain on parked cars and trees. Our best version (cars crisper, grain about a third weaker) is not as clean as the offline model.</p>
+  <p>We found why earlier fixes failed (training was checked through a small stand-in decoder, not the real one) and ran the last training through the real one. It was not scored before we paused. Write-ups: <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-sharp.md">live-sharp.md</a>.</p>
   </div>
 </section>
 
@@ -323,6 +357,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
+  <li><time>6 Dec, 07:00 UTC</time>Work paused. Best result: the live end-to-end run (six real cameras in, our real-looking view out, 10 frames a second, 3.4 s behind the cameras, 6 GPUs), now at the top of this page. Side note: the one-frame-at-a-time version (1 GPU, no delay) is paused with a fine grain on parked cars and trees still to fix. All GPUs released. <span class="m">(<a href="figs/report_live_e2e_0234.jpg">picture</a> · <a href="videos/live_e2e_0234.mp4">video</a>)</span></li>
   <li><time>5 Dec, 21:16 UTC</time>Update on the live model grain (left offline model, right our live model, Boston): this version has crisper parked cars with plates, tail lights and wheels, more natural colour, and passes every check. The dotted grain on trees and parked cars is still visibly stronger than in the offline model: none of our training fixes has removed it yet. (An earlier note here said the grain got worse in unseen areas; those areas turned out to be almost all smooth road under the camera, so that score was misleading. We are re-measuring on trees and parked cars.) <span class="m">(<a href="figs/report_live_tex01_0234.jpg">picture</a> · <a href="videos/x/offline_vs_live_tex01_0234.mp4">video</a>)</span></li>
   <li><time>5 Dec, 10:00 UTC</time>Clean video of the one-frame-at-a-time live model (1 GPU, no delay), Boston drive: left the raw 3D splats, right our live model. It keeps the street, crossing, traffic and our car&#x27;s shadow; it is still smudgier than the offline model (cars at the edge, trees), which is what we are fixing now. <span class="m">(<a href="figs/posters/live_model_0234.jpg">picture</a> · <a href="videos/x/live_model_0234.mp4">video</a>)</span></li>
   <li><time>5 Dec, 05:56 UTC</time>Comparison settles it: the shadow comes from the fix, not the extra drives. On 10 new drives at step 150, the run with the shadow fix draws a shadow on 10 of 10 (strength 51); the same 128 drives without the fix draw none (0 of 10). Both follow the input in all 40 swap tests.</li>
@@ -332,7 +367,6 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <li><time>5 Dec, 01:44 UTC</time>The one-frame-at-a-time model also works on 10 drives it never trained on (one shown: input, offline model, step 150). The error late in the drive drops on all 10, and swapping the input between drives works in all 40 tests. Still: greyer and softer than the offline model, and our car floats. The bigger runs with the shadow fix have started. <span class="m">(<a href="figs/report_live_heldout_0016.jpg">picture</a>)</span></li>
   <li><time>4 Dec, 23:54 UTC</time>First fully live run, end to end: six real camera images in at 10 frames a second, 3D splats built live on one GPU, our model on five more, 3.4 s from camera to screen. Left: real front camera. Middle: live 3D splats. Right: our live output. <span class="m">(<a href="figs/report_live_e2e_0234.jpg">picture</a> · <a href="videos/live_e2e_0234.mp4">video</a>)</span></li>
   <li><time>4 Dec, 22:41 UTC</time>Why our car floats in the one-frame-at-a-time model (left: offline model with a proper shadow; middle: step 150; right: step 300). The shadow and tyres sit in the part of the road the cameras cannot see, and training gave that area zero weight, so the model never learned to draw them. The bigger run will count a strip around and under our car at full detail. <span class="m">(<a href="figs/report_live_shadow_crops.jpg">picture</a>)</span></li>
-  <li><time>4 Dec, 22:36 UTC</time>One-frame-at-a-time model after 300 training steps: about the same as at 150. It still follows the input through the whole drive and passes the tests, but the error went slightly up (32 and 31 vs 29 and 28 at step 150) and our car still floats (no shadow). The bigger run with 128 practice drives and a shadow fix is being prepared.</li>
   </ul>
 </section>
 
@@ -342,7 +376,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 6 Dec 2026, 00:26 UTC.</p>
+  <p>Page last built 6 Dec 2026, 06:45 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

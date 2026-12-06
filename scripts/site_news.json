@@ -1,5 +1,14 @@
 [
  {
+  "when": "6 Dec, 07:00",
+  "text": "Work paused. Best result: the live end-to-end run (six real cameras in, our real-looking view out, 10 frames a second, 3.4 s behind the cameras, 6 GPUs), now at the top of this page. Side note: the one-frame-at-a-time version (1 GPU, no delay) is paused with a fine grain on parked cars and trees still to fix. All GPUs released.",
+  "img": "figs/report_live_e2e_0234.jpg",
+  "video": "videos/live_e2e_0234.mp4",
+  "tags": [
+   "video"
+  ]
+ },
+ {
   "when": "5 Dec, 21:16",
   "text": "Update on the live model grain (left offline model, right our live model, Boston): this version has crisper parked cars with plates, tail lights and wheels, more natural colour, and passes every check. The dotted grain on trees and parked cars is still visibly stronger than in the offline model: none of our training fixes has removed it yet. (An earlier note here said the grain got worse in unseen areas; those areas turned out to be almost all smooth road under the camera, so that score was misleading. We are re-measuring on trees and parked cars.)",
   "img": "figs/report_live_tex01_0234.jpg",

@@ -1,11 +1,11 @@
 {
- "updated": "5 Dec, 04:36 UTC",
- "intro": "It runs live, end to end: six real camera images in at 10 frames a second, our real-looking chase view out, about 3.4 seconds behind the cameras, on 6 GPUs.",
+ "updated": "6 Dec, 07:00 UTC",
+ "intro": "Work is paused (6 Dec). The result to look at is the live end-to-end run at the top of this page. Below is where each piece stopped.",
  "items": [
   {
-   "title": "Live at 10 frames a second, end to end: working (on 6 GPUs)",
+   "title": "Live at 10 frames a second, end to end",
    "status": "done",
-   "status_text": "works, 3 s delay",
+   "status_text": "done: 6 GPUs, 3.4 s delay",
    "facts": [
     [
      "10 fps",
@@ -42,8 +42,8 @@
   },
   {
    "title": "A much bigger training set",
-   "status": "work",
-   "status_text": "ready to train",
+   "status": "done",
+   "status_text": "built and used",
    "facts": [
     [
      "8,778",
@@ -63,6 +63,15 @@
     "<b>Moving cars get graded too.</b> We move a car's splats along with that car's real motion, so they land where the photo shows it, and the model can finally learn from moving traffic.",
     "<b>Lidar trust.</b> The test car's laser scanner tells us which splat pixels are in the right place, and training trusts those pixels more. Lidar is only used for training, never while driving.",
     "Night and rain splat pictures are rough (dark and warped), so we are checking how much the model should learn from them. Plan: <a href=\"https://github.com/TarunTomar122/mini-reality-view/blob/main/council/DATA-more-training.md\">DATA-more-training.md</a>."
+   ]
+  },
+  {
+   "title": "One GPU, no delay: the one-frame-at-a-time version (side note)",
+   "status": "work",
+   "status_text": "paused",
+   "paras": [
+    "This version needs no delay and one GPU (about 6.5 frames a second at full size). It follows the street through whole drives, works on drives it never trained on, and our car has its shadow. The flaw left is a fine dotted grain on parked cars and trees. Our best version (cars crisper, grain about a third weaker) is not as clean as the offline model.",
+    "We found why earlier fixes failed (training was checked through a small stand-in decoder, not the real one) and ran the last training through the real one. It was not scored before we paused. Write-ups: <a href=\"https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-sharp.md\">live-sharp.md</a>."
    ]
   }
  ]

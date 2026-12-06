@@ -89,14 +89,44 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <b>Right:</b> the same moment after our video model. A real drive through a Boston junction (17 seconds).</figcaption>
 </figure>
 
+
+<section id="best">
+  <h2>Our best result: it runs live</h2>
+  <p>Six real camera images go in ten times a second. A fast 3D step builds the splats, our car is added, and a
+  video model on five more GPUs draws the real-looking view from behind the car, <b>live</b>. The 3D step, the
+  model and the output all keep up with the cameras.</p>
+  <figure class="wide">
+    <video controls muted playsinline loop preload="metadata" poster="figs/report_live_e2e_0234.jpg">
+      <source src="videos/live_e2e_0234.mp4" type="video/mp4"></video>
+    <figcaption><b>Left:</b> the real front camera. <b>Middle:</b> the 3D splats, built live. <b>Right:</b> our
+    live output. Boston junction. <a href="videos/live_e2e_0043.mp4">A second drive (Singapore)</a>.</figcaption>
+  </figure>
+  <div class="facts">
+    <div class="fact"><div class="big">10 fps</div><div class="what">new frames, keeping up with the cameras</div></div>
+    <div class="fact"><div class="big">3.4 s</div><div class="what">from camera to screen, 3D step included</div></div>
+    <div class="fact"><div class="big">0.09 s</div><div class="what">for the 3D step, per frame, on one GPU</div></div>
+    <div class="fact"><div class="big">6 GPUs</div><div class="what">1 for the 3D step, 1 reads, 3 draw, 1 makes pixels</div></div>
+  </div>
+  <div class="box">
+    <p><b>Side note: our current work (paused on 6 Dec).</b> A one-frame-at-a-time version that needs no delay and
+    only one GPU. It already follows the street, keeps parked cars and people where they belong, and draws our
+    car's shadow. Its remaining flaw is a fine dotted grain on parked cars and trees. Our best version cuts it by
+    about a third; the offline model is cleaner. Write-ups:
+    <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-sharp.md">grain</a>,
+    <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-drift.md">drift</a>.
+    Live end to end: <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/council/live-e2e.md">write-up</a>.</p>
+  </div>
+</section>
+
 <nav class="toc" aria-label="Contents">
   <ol>
+    <li><a href="#best">Our best result: it runs live</a></li>
     <li><a href="#goal">The goal</a></li>
     <li><a href="#glance">The pipeline at a glance</a></li>
     <li><a href="#steps">Step by step</a></li>
     <li><a href="#training">How we trained it</a></li>
     <li><a href="#results">Results on four drives</a></li>
-    <li><a href="#now">What we're doing now</a></li>
+    <li><a href="#now">Where we stopped</a></li>
   </ol>
 </nav>
 
@@ -286,13 +316,13 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
     <li>Parked cars standing close together sometimes <b>merge</b> into one or change identity.</li>
     <li>People can get <b>lost</b>: in the construction zone two workers disappear early on.</li>
     <li>Painted <b>lettering turns to scribbles</b> (a "SKANSKA" sign comes out garbled).</li>
-    <li>It is not live yet: offline it takes about 1 second per frame.</li>
+    <li>The offline model takes about 1 second per frame. Live needs 6 GPUs and runs about 3.4 seconds behind the cameras (see the best result above).</li>
   </ul>
 </section>
 
 <!-- 6 -->
 <section id="now">
-  <h2><span class="n">6</span>What we're doing now</h2>
+  <h2><span class="n">6</span>Where we stopped</h2>
 <!--NOW-->
 </section>
 

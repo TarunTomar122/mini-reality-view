@@ -323,7 +323,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <h2>Updates</h2>
   <p>The latest short news, newest first. The full log is in <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md</a>.</p>
   <ul class="updates">
-  <li><time>5 Dec, 21:16 UTC</time>Correction after a fairer check: this live version (left offline model, right our live model, Boston) has crisper parked cars with plates, tail lights and wheels, and more natural colour, and it passes every check. But on 10 other drives the dotted grain in the gaps (areas the cameras did not see) got worse on 9 of 10, so the grain is NOT fixed. The Boston drive alone looked better than the rest. <span class="m">(<a href="figs/report_live_tex01_0234.jpg">picture</a> · <a href="videos/x/offline_vs_live_tex01_0234.mp4">video</a>)</span></li>
+  <li><time>5 Dec, 21:16 UTC</time>Update on the live model grain (left offline model, right our live model, Boston): this version has crisper parked cars with plates, tail lights and wheels, more natural colour, and passes every check. The dotted grain on trees and parked cars is still visibly stronger than in the offline model: none of our training fixes has removed it yet. (An earlier note here said the grain got worse in unseen areas; those areas turned out to be almost all smooth road under the camera, so that score was misleading. We are re-measuring on trees and parked cars.) <span class="m">(<a href="figs/report_live_tex01_0234.jpg">picture</a> · <a href="videos/x/offline_vs_live_tex01_0234.mp4">video</a>)</span></li>
   <li><time>5 Dec, 10:00 UTC</time>Clean video of the one-frame-at-a-time live model (1 GPU, no delay), Boston drive: left the raw 3D splats, right our live model. It keeps the street, crossing, traffic and our car&#x27;s shadow; it is still smudgier than the offline model (cars at the edge, trees), which is what we are fixing now. <span class="m">(<a href="figs/posters/live_model_0234.jpg">picture</a> · <a href="videos/x/live_model_0234.mp4">video</a>)</span></li>
   <li><time>5 Dec, 05:56 UTC</time>Comparison settles it: the shadow comes from the fix, not the extra drives. On 10 new drives at step 150, the run with the shadow fix draws a shadow on 10 of 10 (strength 51); the same 128 drives without the fix draw none (0 of 10). Both follow the input in all 40 swap tests.</li>
   <li><time>5 Dec, 04:36 UTC</time>Bigger training run (128 practice drives + shadow fix), step 150: our car has its shadow again (left offline model, right our live model, on 10 drives it never trained on). Shadow strength 51 vs the offline model&#x27;s 66 (the previous run: none). It follows the input on all 10 new drives and in all 40 swap tests, with late-drive error 25.7 (previous run 26.8). Still softer than the offline model. <span class="m">(<a href="figs/report_live_scale150_shadow.jpg">picture</a>)</span></li>
@@ -342,7 +342,7 @@ dialog img{max-width:98vw;max-height:94vh;display:block;border-radius:4px}
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/PROGRESS.md">PROGRESS.md (day-by-day log)</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view/blob/main/docs/EXPERIMENTS.md">Experiments we tried</a> ·
   <a href="https://github.com/TarunTomar122/mini-reality-view">Code</a></p>
-  <p>Page last built 5 Dec 2026, 22:37 UTC.</p>
+  <p>Page last built 6 Dec 2026, 00:26 UTC.</p>
 </footer>
 </div>
 <dialog id="zoom"><img alt=""></dialog>

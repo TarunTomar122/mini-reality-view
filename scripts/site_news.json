@@ -1,7 +1,7 @@
 [
  {
   "when": "5 Dec, 21:16",
-  "text": "Correction after a fairer check: this live version (left offline model, right our live model, Boston) has crisper parked cars with plates, tail lights and wheels, and more natural colour, and it passes every check. But on 10 other drives the dotted grain in the gaps (areas the cameras did not see) got worse on 9 of 10, so the grain is NOT fixed. The Boston drive alone looked better than the rest.",
+  "text": "Update on the live model grain (left offline model, right our live model, Boston): this version has crisper parked cars with plates, tail lights and wheels, more natural colour, and passes every check. The dotted grain on trees and parked cars is still visibly stronger than in the offline model: none of our training fixes has removed it yet. (An earlier note here said the grain got worse in unseen areas; those areas turned out to be almost all smooth road under the camera, so that score was misleading. We are re-measuring on trees and parked cars.)",
   "img": "figs/report_live_tex01_0234.jpg",
   "video": "videos/x/offline_vs_live_tex01_0234.mp4",
   "tags": [

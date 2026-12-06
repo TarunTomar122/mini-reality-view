@@ -187,6 +187,48 @@ Decision, fixed now:
   tiny/Wan decoder check on scene-0014 (foliage only, it has no vehicle tiles) and scene-0104 (the vehicle pair result
   rests on this drive alone).
 
+## Viewer measure result (2026-12-06 02:18 UTC)
+
+Scores: jobs 3776153 (cont, bitwise rerun of scene-0014 identical: frames and latents), 3776168 (tex01), 3776191
+(texhist005), 3776223 (main@300); all on the frozen 5,004 tiles, seed 0, code c0b9a86. Differences are arm minus
+cont, mean over drives with a 95% paired Student-t interval; "power" is log10 of the absolute power at the 4 px
+diagonal bin (-0.2 is about 37% less), "ratio" is the peak over its neighbours.
+
+**Vehicle (primary, 9 drives, 4,257 tiles)**
+
+| vs cont@200 | D1 power | D2 power | D1 ratio | D2 ratio |
+|---|---|---|---|---|
+| tex01@200 | -0.195 [-0.231, -0.159] | -0.177 [-0.201, -0.152] | +0.016 [-0.087, +0.119] | +0.121 [-0.024, +0.265] |
+| texhist005@200 | -0.190 [-0.232, -0.147] | -0.130 [-0.186, -0.074] | +0.054 [-0.107, +0.214] | +0.068 [-0.070, +0.205] |
+| main@300 | +0.014 [-0.013, +0.042] | -0.052 [-0.084, -0.021] | +0.119 [+0.019, +0.219] | +0.012 [-0.044, +0.069] |
+| offline teacher | -0.277 [-0.448, -0.105] | -0.122 [-0.298, +0.053] | -0.222 [-0.358, -0.086] | -0.077 [-0.159, +0.004] |
+
+Both texture arms lower the 4 px diagonal power on vehicles on every one of the 9 drives (D1 by 0.13-0.27 log10), but
+the peak ratio does not fall: the repeat gets quieter together with its surroundings, it does not stand out less. The
+offline model is lower on both. main@300 is slightly more peaked than cont.
+
+**Foliage (secondary).** All 7 drives: tex01 D1 power -0.290 [-0.493, -0.086], ratios not distinguishable from cont;
+texhist005 D1 power -0.235 [-0.527, +0.056], D2 power -0.124 [-0.205, -0.042]. Without scene-0014 (6 drives; 3 have at
+least 20 foliage tiles, so the pre-registered minimum is just met): tex01 D1 power -0.311 [-0.556, -0.067]; texhist005
+D2 power -0.107 [-0.196, -0.019]; no ratio difference is distinguishable for either arm.
+
+**Two-decoder check** (job 3776235; scene-0014 foliage 444 tiles, scene-0104 vehicle 367 tiles; teacher and both
+checkpoints decoded by the streaming Wan decoder and by the tiny decoder with history):
+
+| texhist005 vs cont | 0014 Wan | 0014 tiny | 0104 Wan | 0104 tiny |
+|---|---|---|---|---|
+| training texture loss | 3.51 -> 2.55 | 4.36 -> 2.74 | 2.30 -> 2.08 | 2.80 -> 2.04 |
+| D1 power | +0.42 -> +0.25 | -0.12 -> -0.26 | +0.44 -> +0.24 | +0.11 -> -0.15 |
+| D1 ratio | 1.07 -> 1.41 | 0.88 -> 0.99 | 1.02 -> 1.32 | 0.92 -> 0.84 |
+
+Decision key: on power, both decoders agree on both drives that texhist005 is lower, and the ten-drive Wan result
+agrees. On the peak ratio the drives split: on 0014 both decoders show texhist005 more peaked despite a lower texture
+loss (points to the objective), on 0104 the tiny decoder says less peaked and Wan says more (points to the decoder). So
+by the pre-agreed key the diagnosis is **open**; a third vehicle-rich pair drive (0099 or 0105) would settle the
+ratio question. Crop sheet: `pulled/realook/live_sharp/viewer05/crops-0104-vehicle-offline-cont-tex01-texhist005.jpg`
+(the 0104 white van: cont shows strong wavy diagonal streaks; tex01 and texhist005 are cleaner and whiter but the
+streaks remain; the offline model is clean).
+
 ## For the owner
 
 Not sent yet; tex01 is the demo checkpoint but not a grain fix (see above). Side-by-side video of tex01 (left "Offline model",

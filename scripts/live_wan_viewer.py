@@ -46,6 +46,7 @@ import torch.nn.functional as F
 import live_viewer_tiles as V
 
 EPS = 1e-2              # added to powers before the log (per-pixel luminance power, 0-255 scale)
+MIN_OBS, MIN_LOCATIONS = 8, 2   # a plane's viewer groups need >= 8 vehicle tile observations at >= 2 (y, x) places
 PROBE_MAX_SECONDS = 80.0
 CALIBRATION_REF = .05   # the corrected tiny texture loss at weight 0.05 is the strength reference
 
@@ -74,10 +75,16 @@ def cohort_sha(paths):
 
 
 def calibrated_coefficient(calib):
-    """calib[i]["tiny"] already holds the norm of grad(0.05 x tiny loss) and calib[i]["wan"] the norm of grad(Wan term):
-    the coefficient that gives the Wan term the reference strength is their ratio (0.05 applied once)."""
-    wan, tiny = sum(c["wan"] for c in calib), sum(c["tiny"] for c in calib)
-    return float(tiny / wan) if wan > 0 else float("nan")
+    """The MEDIAN over eligible planes of norm(grad 0.05 x tiny loss) / norm(grad combined Wan term); rows hold the
+    already-weighted tiny norm, so 0.05 is applied once. Guard-only planes are not used. NaN without eligible rows."""
+    ratios = [c["tiny"] / c["wan"] for c in calib if c.get("eligible") and c["wan"] > 0]
+    return float(np.median(ratios)) if ratios else float("nan")
+
+
+def eligible(vehicle):
+    """A plane's vehicle tiles (after photo exclusion) drive the viewer groups only with >= MIN_OBS observations at
+    >= MIN_LOCATIONS distinct (y, x) places; otherwise the plane gets the 64 px guard alone."""
+    return len(vehicle) >= MIN_OBS and len({(y, x) for _, y, x in vehicle}) >= MIN_LOCATIONS
 
 
 # ------------------------------------------------------------------------------------------------ decoder
@@ -141,14 +148,18 @@ def tile_features(frames, tiles):
 
 
 def viewer_groups(student, teacher, tiles):
-    """Equal-weight viewer groups on the given tiles (mean over tiles and both diagonals)."""
+    """Per-plane MEAN comparison over the plane's vehicle tiles, each 4 px diagonal separately, squared AFTER the mean:
+      power  (mean log student power - mean log teacher power)^2
+      excess relu(mean student peak-to-ring ratio - mean teacher ratio)^2   (only extra peakiness costs)
+      ring   (mean log student ring power - mean log teacher ring power)^2
+    averaged over the two diagonals with equal weight. Invariant to permuting tiles within the plane."""
     s, t = tile_features(student, tiles), tile_features(teacher.detach(), tiles)
     power = excess = ring = 0
     for b in V.BINS:
         (ps, rs, qs), (pt, rt, qt) = s[b], t[b]
-        power = power + ((ps + EPS).log() - (pt + EPS).log()).square().mean()
-        excess = excess + F.relu(qs.log() - qt.log()).square().mean()
-        ring = ring + ((rs + EPS).log() - (rt + EPS).log()).square().mean()
+        power = power + ((ps + EPS).log().mean() - (pt + EPS).log().mean()).square()
+        excess = excess + F.relu(qs.mean() - qt.mean()).square()
+        ring = ring + ((rs + EPS).log().mean() - (rt + EPS).log().mean()).square()
     n = len(V.BINS)
     return power / n, excess / n, ring / n
 
@@ -187,9 +198,11 @@ def wan_term(LD, x0, wan):
         raise ValueError(f"a scored plane must decode to four frames, got {frames.shape[0]}")
     vehicle, foliage = plane_tiles(wan["index"], wan["item"], wan["ticks"], wan["photo_pixels"])
     g = guard(LD, frames, wan["tframes"], wan["excluded"], wan["covered"])
-    logs = dict(vehicle_tiles=len(vehicle), foliage_tiles=len(foliage), guard=g.detach().item())
+    ok = eligible(vehicle)
+    logs = dict(vehicle_tiles=len(vehicle), vehicle_locations=len({(y, x) for _, y, x in vehicle}),
+                foliage_tiles=len(foliage), guard=g.detach().item(), eligible=ok)
     total, vehicle_part = g, None
-    if vehicle:
+    if ok:
         power, excess, ring = viewer_groups(frames, wan["tframes"], vehicle)
         vehicle_part = power + excess + ring
         total = total + vehicle_part
@@ -228,9 +241,57 @@ def load_pass(path, expect):
     coef = info.get("coefficient")
     if not (isinstance(coef, float) and np.isfinite(coef) and coef > 0):
         raise SystemExit(f"{path}: invalid coefficient {coef!r}")
-    if abs(calibrated_coefficient(info["calibration"]) - coef) > 1e-12 * max(1.0, coef):
-        raise SystemExit(f"{path}: the coefficient does not recompute from the recorded gradient norms")
+    again = calibrated_coefficient(info["calibration"])
+    if not abs(again - coef) <= 1e-12 * max(1.0, coef):            # NaN-safe: a NaN recompute fails
+        raise SystemExit(f"{path}: the coefficient does not recompute from the recorded gradient norms ({again!r})")
+    timed = info.get("timed_updates") or []
+    if len(timed) != 3 or not all(t["seconds"] <= PROBE_MAX_SECONDS and t["headroom_gib"] >= 1.0 for t in timed):
+        raise SystemExit(f"{path}: needs three timed plain updates within {PROBE_MAX_SECONDS} s and 1 GiB headroom")
     return info
+
+
+def plane_counts(index, item, ticks):
+    """(vehicle observations, distinct vehicle locations) of a bank item at a plane's ticks, from the frozen manifest."""
+    obs = [(y, x) for t in ticks for y, x, cls in index.get(item, {}).get(int(t), []) if cls == "vehicle"]
+    return len(obs), len(set(obs))
+
+
+def choose_planes(index, items, bands, ticks_of, drives=4, per_drive=2):
+    """From the training counts alone: the first `drives` items (cohort order) with eligible planes in at least
+    `per_drive` bands -> [(item, scoring)], one plane per band; eligible planes first, the other bands prefer a sparse
+    (guard-only) plane so the fallback is exercised."""
+    out = []
+    for item in items:
+        good, sparse = {}, {}
+        for b, (lo, hi) in enumerate(bands):
+            for k in range(lo, hi + 1):
+                n, locs = plane_counts(index, item, ticks_of(k))
+                (good if n >= MIN_OBS and locs >= MIN_LOCATIONS else sparse).setdefault(b, k)
+        if len(good) >= per_drive:
+            chosen = sorted(good)[:per_drive]
+            scoring = [good[b] if b in chosen else sparse.get(b, good.get(b)) for b in range(len(bands))]
+            out.append((item, scoring))
+        if len(out) == drives:
+            return out
+    raise SystemExit(f"fewer than {drives} training drives with {per_drive} eligible planes")
+
+
+def choose_switch(index, items, bands, ticks_of, switch=18):
+    """A (target, donor) pair with eligible vehicle planes on both sides of the switch: donor planes in the first two
+    bands (before the switch), target planes at the switch plane and in the last band -> (target, donor, scoring)."""
+    ok = lambda item, k: (lambda n, l: n >= MIN_OBS and l >= MIN_LOCATIONS)(*plane_counts(index, item, ticks_of(k)))
+    for target in items:
+        late = [k for k in range(bands[3][0], bands[3][1] + 1) if ok(target, k)]
+        if not ok(target, switch) or not late:
+            continue
+        for donor in items:
+            if donor == target:
+                continue
+            first = [k for k in range(bands[0][0], bands[0][1] + 1) if ok(donor, k)]
+            second = [k for k in range(bands[1][0], bands[1][1] + 1) if ok(donor, k)]
+            if first and second:
+                return target, donor, [first[0], second[0], switch, late[0]]
+    raise SystemExit("no target/donor pair with eligible planes on both sides of the switch")
 
 
 def reserved_scenes():
@@ -355,6 +416,13 @@ class FinalStep:
 
 
 def probe(a):
+    """(1) Instrumented calibration: four preselected drives (no donor), every plane on the final step, per-plane
+    gradient norms; the coefficient is the median ratio over eligible planes. (2) Instrumented correctness: one switched
+    trajectory with eligible vehicle planes on both sides of the switch (replays, cache integrity, provenance, history
+    counts). (3) Plain timing: main@150 and its Adam state restored again into a disposable run, then one warm-up and
+    three timed updates through the arm's own live_distill.run_update with the frozen coefficient and no calibration,
+    replays or cache copies; CUDA-synchronised around each full update."""
+    import copy
     import signal
 
     import live_distill as LD
@@ -364,7 +432,6 @@ def probe(a):
     a.out.mkdir(parents=True, exist_ok=False)
     data = Path("runs/realook/live_distill2/832x480")
     LD.BANK, LD.CHASE, LD.AUDIT = data / "bank", data / "chase", data / "data_audit.json"
-    # The arm's flags (the --wan-viewer-probe slot marks the Wan term on so the shared setup loads the same masks).
     LD.OPTS.update(shadow_weight=1.0, shadow_px=16, shadow_down=48, fine_pool=2, fine_weight=.5, fine_edge_gain=1.0,
                    onpolicy=True, max_chase=128, min_chase=128, min_photo=64, texture_weight=0.0,
                    wan_viewer_probe="(probe)")
@@ -375,12 +442,18 @@ def probe(a):
     if stale:
         raise SystemExit(f"bank items missing from or changed since the tile manifest: {stale[:5]}")
     check_disjoint({p.stem.split("-", 1)[1] for v in paths.values() for p in v}, reserved_scenes())
+    by_stem = {p.stem: p for v in paths.values() for p in v}
+    chase = [p.stem for p in paths["chase"]]
+    ticks_of = lambda k: list(CF.chunk_ticks(k))
+    calibration_plan = choose_planes(index, chase, R.BANDS, ticks_of)
+    target, donor, switch_scoring = choose_switch(index, chase, R.BANDS, ticks_of)
     student, sha = CFT.build(a.out / "student", CF.WH, trainable=True)
     warm = torch.load(a.init, map_location="cpu", weights_only=True)
-    expected = CFT.provenance(student, sha)
-    if any(warm["identity"].get(k) != v for k, v in expected.items()):
+    if any(warm["identity"].get(k) != v for k, v in CFT.provenance(student, sha).items()):
         raise ValueError("init checkpoint provenance differs")
-    CFT.restore_lora(student.model, warm["lora"])
+    warm_lora, warm_optimizer = warm["lora"], copy.deepcopy(warm["optimizer"])
+    del warm
+    CFT.restore_lora(student.model, warm_lora)
     student.model.train()
     student.model.enable_gradient_checkpointing()
     student.packer.precompute_zero(R.PLANES)
@@ -388,10 +461,6 @@ def probe(a):
     assert params and all(n.startswith("vace_blocks.") and ".lora_" in n for n in params)
     for q in student.vs.vae.parameters():
         q.requires_grad_(False)
-    optimizer = torch.optim.AdamW(params.values(), lr=CFT.LR)
-    optimizer.load_state_dict(warm["optimizer"])
-    restored_adam = bool(optimizer.state)
-    del warm
     LD.setup_sharp(student.device)                          # same ego mask setup as the arm
     import taehv
     if L.sha256_file(Path(LD.TAE[0])) != LD.TAE[2]:
@@ -399,62 +468,111 @@ def probe(a):
     LD.SHARP["tae"] = taehv.TAEHV(checkpoint_path=LD.TAE[0], arch_name=LD.TAE[1]).to(student.device, torch.bfloat16).eval()
     LD.SHARP["tae"].requires_grad_(False)
     band = torch.from_numpy(LD.shadow_band(LD.E.load_sprite(), 16, 48))[None, None, None].to(student.device)
-    calib = []
-    LD.SHARP["wan"] = dict(coef=1.0, index=index, calibrate=calib, params=list(params.values()))
     rows, _ = LD.audited()
     reference = torch.load(paths["chase"][0], map_location="cpu", weights_only=True)["identity"]
-    target, donor = paths["chase"][0], paths["chase"][1]
-    case, prefix = LD.case_data(target, rows, reference), LD.case_data(donor, rows, reference)
-    optimizer.zero_grad(set_to_none=True)
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-    torch.cuda.synchronize()
-    start = perf_counter()
-    logs = LD.trajectory(student, case, prefix, 18, [4, 12, 18, 24], 0, FinalStep(), torch.Generator().manual_seed(0),
-                         band=band, names=(target.stem, donor.stem))
-    pre_clip = torch.nn.utils.clip_grad_norm_(params.values(), 1.0, error_if_nonfinite=True).item()
-    optimizer.step()
-    torch.cuda.synchronize()
-    seconds = perf_counter() - start
-    peak_res, peak_alloc = torch.cuda.max_memory_reserved() / 2**30, torch.cuda.max_memory_allocated() / 2**30
     total = torch.cuda.get_device_properties(0).total_memory / 2**30
-    others = [n for n, q in student.model.named_parameters() if q.grad is not None and n not in params]
-    vae_grads = [n for n, q in student.vs.vae.named_parameters() if q.grad is not None]
-    streams = LD.SHARP["wan"]["last_streams"]
+    lora_only = lambda: not [n for n, q in student.model.named_parameters() if q.grad is not None and n not in params] \
+        and not [n for n, q in student.vs.vae.named_parameters() if q.grad is not None]
+
+    # (1) + (2) instrumented runs
+    calib = []
+    LD.SHARP["wan"] = dict(coef=1.0, index=index, calibrate=calib, params=list(params.values()))
+    instrumented = []
+
+    def instrumented_run(item, scoring, donor_item=None, switch=None):
+        case = LD.case_data(by_stem[item], rows, reference)
+        prefix = None if donor_item is None else LD.case_data(by_stem[donor_item], rows, reference)
+        for q in params.values():
+            q.grad = None
+        torch.cuda.synchronize()
+        start = perf_counter()
+        LD.trajectory(student, case, prefix, switch, scoring, 0, FinalStep(), torch.Generator().manual_seed(0),
+                      band=band, names=(item, donor_item))
+        torch.cuda.synchronize()
+        history = dict(LD.SHARP["wan"]["last_streams"])
+        instrumented.append(dict(item=item, donor=donor_item, scoring=scoring, seconds=perf_counter() - start,
+                                 history=history))
+        student.reset()
+        return history
+
+    for item, scoring in calibration_plan:
+        instrumented_run(item, scoring)
+    n_cal = len(calib)                       # the coefficient comes from the preselected calibration planes only
+    first_evidence = len(LD.SHARP["wan"].get("evidence", []))
+    history = instrumented_run(target, switch_scoring, donor, 18)
+    switch_evidence = LD.SHARP["wan"]["evidence"][first_evidence:]
     evidence = LD.SHARP["wan"]["evidence"]
-    coef = calibrated_coefficient(calib)
+    pre_clip = torch.nn.utils.clip_grad_norm_(params.values(), 1.0, error_if_nonfinite=True).item()
+    gradients_lora_only = lora_only()
+    for q in params.values():
+        q.grad = None
+    calibration, correctness = calib[:n_cal], calib[n_cal:]
+    coef = calibrated_coefficient(calibration)
+
+    # (3) plain timing in a disposable run restored from main@150 and its Adam state
+    CFT.restore_lora(student.model, warm_lora)
+    optimizer = torch.optim.AdamW(params.values(), lr=CFT.LR)
+    optimizer.load_state_dict(copy.deepcopy(warm_optimizer))
+    restored_adam = bool(optimizer.state)
+    LD.SHARP["wan"] = dict(coef=coef if np.isfinite(coef) else 1.0, index=index)   # no calibration, replays or copies
+    timed = []
+    for i in range(4):
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+        start = perf_counter()
+        entry = LD.run_update(student, params, rows, reference, band, 151 + i, by_stem[target], by_stem[donor], 18,
+                              switch_scoring, 0, FinalStep(), torch.Generator().manual_seed(0), optimizer)
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_reserved() / 2**30
+        timed.append(dict(warmup=i == 0, seconds=perf_counter() - start, peak_reserved_gib=peak,
+                          peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30, headroom_gib=total - peak,
+                          pre_clip_norm=entry["grad"], wan=[l.get("wan") for l in entry["losses"]]))
+    timed_updates = [t for t in timed if not t["warmup"]]
     finite_pos = lambda v: v is not None and np.isfinite(v) and v > 0
+    eligible_rows = [c for c in calibration if c["eligible"]]
+    per_drive = {}
+    for c in eligible_rows:
+        per_drive[c["item"]] = per_drive.get(c["item"], 0) + 1
     checks = dict(
         restored_adam_state=restored_adam,
-        headroom_ge_1gib=total - peak_res >= 1.0,
-        seconds_le_80=seconds <= PROBE_MAX_SECONDS,
-        four_scored_planes=sorted(c["plane"] for c in calib) == [4, 12, 18, 24],
-        wan_and_reference_gradients=all(finite_pos(c["wan"]) and finite_pos(c["tiny"]) for c in calib),
-        vehicle_only_gradient=any(c["vehicle_tiles"] > 0 and finite_pos(c["vehicle"]) for c in calib),
-        pre_clip_update_norm=finite_pos(pre_clip),
-        zero_gradients_outside_vace_lora=not others and not vae_grads,
-        coefficient_recomputes=finite_pos(coef) and abs(calibrated_coefficient(calib) - coef) == 0,
-        advances_25_25=streams["student"] == R.PLANES and streams["teacher"] == R.PLANES,
-        donor_advances_to_switch=streams["donor"] == 18,
-        frame_counts_1_then_4=streams["student_frames"] == [1] + [4] * (R.PLANES - 1)
-        and streams["teacher_frames"] == [1] + [4] * (R.PLANES - 1),
+        calibration_8_planes_4_drives_2_each=len(eligible_rows) >= 8 and len(per_drive) >= 4
+        and all(v >= 2 for v in per_drive.values()),
+        eligible_rows_finite_positive=all(finite_pos(c["wan"]) and finite_pos(c["tiny"]) and finite_pos(c["vehicle"])
+                                          for c in eligible_rows),
+        guard_only_rows_use_guard_alone=all(c["vehicle"] is None and abs(c["term"] - c["guard"]) <= 1e-6 * max(1, c["guard"])
+                                            for c in calib if not c["eligible"]),
+        coefficient_median_recomputes=finite_pos(coef) and abs(calibrated_coefficient(calibration) - coef) <= 1e-12 * max(1, coef),
+        switch_eligible_both_sides=[c["eligible"] for c in correctness] == [True] * 4
+        and all(finite_pos(c["vehicle"]) for c in correctness),
+        advances_25_25=history["student"] == R.PLANES and history["teacher"] == R.PLANES,
+        donor_advances_to_switch=history["donor"] == 18,
+        frame_counts_1_then_4=history["student_frames"] == [1] + [4] * (R.PLANES - 1)
+        and history["teacher_frames"] == [1] + [4] * (R.PLANES - 1),
         private_replay_identical=all(e["replay_identical"] and e["replay_equals_deployed"] for e in evidence),
         persistent_cache_unchanged_through_backward=all(e["cache_unchanged_through_backward"] for e in evidence),
         teacher_label_provenance=all(e["graded"] == e["teacher_source"] for e in evidence)
-        and [e["graded"] for e in evidence] == [donor.stem, donor.stem, target.stem, target.stem],
-        trained_vs_deployed_rgb_le_2_levels=all(e["trained_vs_deployed_mean_levels"] <= 2.0 for e in evidence))
+        and [e["graded"] for e in switch_evidence] == [donor, donor, target, target],
+        trained_vs_deployed_rgb_le_2_levels=all(e["trained_vs_deployed_mean_levels"] <= 2.0 for e in evidence),
+        pre_clip_update_norm=finite_pos(pre_clip),
+        zero_gradients_outside_vace_lora=gradients_lora_only and lora_only(),
+        three_timed_updates_le_80s=len(timed_updates) == 3 and all(t["seconds"] <= PROBE_MAX_SECONDS for t in timed_updates),
+        three_timed_updates_headroom_ge_1gib=all(t["headroom_gib"] >= 1.0 for t in timed_updates),
+        timed_pre_clip_finite_positive=all(finite_pos(t["pre_clip_norm"]) for t in timed))
     passed = all(checks.values())
-    record = dict(passed=passed, checks=checks, coefficient=coef, calibration=calib, evidence=evidence,
-                  seconds=seconds, gpu=torch.cuda.get_device_name(0), peak_reserved_gib=peak_res,
-                  peak_allocated_gib=peak_alloc, gpu_total_gib=total, pre_clip_update_norm=pre_clip, logs=logs,
-                  target=target.stem, donor=donor.stem, switch=18, scoring=[4, 12, 18, 24], history=streams,
+    record = dict(passed=passed, checks=checks, coefficient=coef, calibration=calibration, correctness_rows=correctness,
+                  calibration_plan=calibration_plan, switch=dict(target=target, donor=donor, at=18, scoring=switch_scoring),
+                  evidence=evidence, history=history, instrumented=instrumented, timed_updates=timed_updates,
+                  warmup=timed[0], gpu=torch.cuda.get_device_name(0), gpu_total_gib=total, pre_clip_update_norm=pre_clip,
                   manifest=str(a.manifest), manifest_sha256=manifest_sha, init=str(a.init), init_sha256=sha256(a.init),
-                  cohort_sha256=cohort_sha(paths), tae_sha256=LD.TAE[2], code=code_hashes(LD))
+                  cohort_sha256=cohort_sha(paths), tae_sha256=LD.TAE[2], code=code_hashes(LD),
+                  rule=dict(min_obs=MIN_OBS, min_locations=MIN_LOCATIONS, max_seconds=PROBE_MAX_SECONDS,
+                            calibration_ref=CALIBRATION_REF))
     with open(a.out / ("pass.json" if passed else "fail.json"), "x") as f:
         json.dump(record, f, indent=2)
-    print("WAN_PROBE", json.dumps({k: record[k] for k in ("passed", "checks", "coefficient", "seconds", "gpu",
-                                                           "peak_reserved_gib", "peak_allocated_gib", "gpu_total_gib")}),
-          flush=True)
+    print("WAN_PROBE", json.dumps(dict(passed=passed, checks=checks, coefficient=coef, gpu=record["gpu"],
+                                       timed=[round(t["seconds"], 2) for t in timed],
+                                       instrumented=[round(r["seconds"], 2) for r in instrumented])), flush=True)
     if not passed:
         raise SystemExit("probe failed: " + ", ".join(k for k, v in checks.items() if not v))
 
@@ -570,21 +688,55 @@ def self_test():
     wan["tframes"] = wan["stream"].advance(zs[1])
     import live_distill as LD_stub
     term, vehicle_part, logs = wan_term(LD_stub, zs[1].clone().requires_grad_(True), wan)
-    assert torch.isfinite(term) and logs["vehicle_tiles"] == 2 and vehicle_part is not None and random.getstate() == py and torch.equal(torch.get_rng_state(), th)
+    assert torch.isfinite(term) and random.getstate() == py and torch.equal(torch.get_rng_state(), th)
+    # Two vehicle observations are below the per-plane threshold: guard alone (the sparse fallback).
+    assert logs["vehicle_tiles"] == 2 and not logs["eligible"] and vehicle_part is None and term.item() == logs["guard"]
     assert term.item() < 1e-6                     # student decoded from the teacher's own state and latent
+    # Eight observations at two places: eligible, the viewer groups are added.
+    rich = {"chase-scene-0003": {t: [(160, 0, "vehicle"), (192, 576, "vehicle")] for t in (65, 66, 67, 68)}}
+    wan |= dict(index=rich, item="chase-scene-0003")
+    term2, part2, logs2 = wan_term(LD_stub, zs[1].clone().requires_grad_(True), wan)
+    assert logs2["eligible"] and part2 is not None and logs2["vehicle_tiles"] == 8 and logs2["vehicle_locations"] == 2
+    # 9. Eligibility counts observations and places AFTER the photo exclusion.
+    assert eligible([(f, 160, 0) for f in range(4)] + [(f, 192, 576) for f in range(4)])
+    assert not eligible([(f, 160, 0) for f in range(4)] + [(f, 192, 576) for f in range(3)])          # 7 observations
+    assert not eligible([(f, 160, 0) for f in range(4)] * 2)                                            # one place
+    photo = np.zeros((4, 480, 832), bool)
+    photo[2, 200, 580] = True                    # trusts one pixel of the (192, 576) tile at tick 67 only
+    v, _ = plane_tiles(rich, "chase-scene-0003", [65, 66, 67, 68], photo)
+    assert len(v) == 7 and not eligible(v)
+    assert plane_counts(rich, "chase-scene-0003", [65, 66, 67, 68]) == (8, 2)
+    # 10. Per-plane means: permuting tile contents within a plane costs nothing when the distributions agree.
+    tframes = torch.rand(4, 3, 480, 832, generator=torch.Generator().manual_seed(9)) * 2 - 1
+    tl = [(0, 160, 0), (1, 192, 32), (2, 224, 576), (3, 256, 608)]
+    sframes = tframes.clone()
+    for (fa, ya, xa), (fb, yb, xb) in ((tl[0], tl[2]), (tl[1], tl[3])):
+        sframes[fa, :, ya:ya + 32, xa:xa + 32] = tframes[fb, :, yb:yb + 32, xb:xb + 32]
+        sframes[fb, :, yb:yb + 32, xb:xb + 32] = tframes[fa, :, ya:ya + 32, xa:xa + 32]
+    assert all(g.item() < 1e-10 for g in viewer_groups(sframes, tframes, tl))
+    assert sum(g.item() for g in viewer_groups(sframes, tframes, tl[:2])) > 1e-6      # a different subset differs
     # 7. Coefficient: the recorded reference norm already includes the 0.05, so equal raw gradients give 0.05.
     raw = 3.7
-    calib = [dict(wan=raw, tiny=CALIBRATION_REF * raw), dict(wan=2 * raw, tiny=CALIBRATION_REF * 2 * raw)]
+    calib = [dict(wan=raw, tiny=CALIBRATION_REF * raw, eligible=True),
+             dict(wan=2 * raw, tiny=CALIBRATION_REF * 2 * raw, eligible=True)]
     assert abs(calibrated_coefficient(calib) - CALIBRATION_REF) < 1e-15
-    assert np.isnan(calibrated_coefficient([dict(wan=0.0, tiny=1.0)]))
+    assert np.isnan(calibrated_coefficient([dict(wan=1.0, tiny=1.0, eligible=False)]))     # guard-only rows excluded
+    rows = [dict(wan=w, tiny=t, eligible=e) for w, t, e in ((10, 1, True), (100, 1, True), (1, 1, True), (5, 50, False))]
+    assert abs(calibrated_coefficient(rows) - .1) < 1e-15                                   # median of 0.1, 0.01, 1.0
     # 8. The arm's gate on the probe record: every binding must match, the coefficient must recompute.
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         bind = dict(code={"a": "1"}, manifest_sha256="m", init_sha256="i", cohort_sha256="c", tae_sha256="t")
-        good = dict(passed=True, coefficient=calibrated_coefficient(calib), calibration=calib) | bind
+        timed = [dict(seconds=70.0, headroom_gib=6.0)] * 3
+        good = dict(passed=True, coefficient=calibrated_coefficient(calib), calibration=calib, timed_updates=timed) | bind
         cases = [("pass", good, True), ("failed", good | dict(passed=False), False),
                  ("nan", good | dict(coefficient=float("nan")), False), ("zero", good | dict(coefficient=0.0), False),
-                 ("not recomputed", good | dict(coefficient=.5), False)]
+                 ("not recomputed", good | dict(coefficient=.5), False),
+                 ("NaN recompute (no eligible rows) with a positive stored coefficient",
+                  good | dict(calibration=[dict(wan=1.0, tiny=.05, eligible=False)]), False),
+                 ("two timed updates", good | dict(timed_updates=timed[:2]), False),
+                 ("slow timed update", good | dict(timed_updates=timed[:2] + [dict(seconds=81.0, headroom_gib=6.0)]), False),
+                 ("no headroom", good | dict(timed_updates=timed[:2] + [dict(seconds=70.0, headroom_gib=.5)]), False)]
         cases += [(f"other {k}", good | {k: "x"}, False) for k in bind]
         for name, rec, ok in cases:
             path = Path(tmp) / "pass.json"
@@ -599,6 +751,23 @@ def self_test():
             raise AssertionError("missing probe accepted")
         except FileNotFoundError:
             pass
+    # 11. Plan selection from the training counts alone.
+    bands = ((1, 4), (9, 12), (14, 18), (21, 24))
+    ticks_of = lambda k: [4 * k - 3, 4 * k - 2, 4 * k - 1, 4 * k]
+    def rich_at(planes):
+        return {t: [(160, 0, "vehicle"), (192, 576, "vehicle")] for k in planes for t in ticks_of(k)}
+    idx = {f"chase-scene-{i:04d}": rich_at([2, 10]) for i in range(5)}
+    idx["chase-scene-0000"] = rich_at([2])                         # only one eligible band: skipped
+    plan = choose_planes(idx, sorted(idx), bands, ticks_of)
+    assert [i for i, _ in plan] == ["chase-scene-0001", "chase-scene-0002", "chase-scene-0003", "chase-scene-0004"]
+    assert all(sc[0] == 2 and sc[1] == 10 and sc[2] == 14 and sc[3] == 21 for _, sc in plan)     # sparse fill-ins
+    idx2 = {"chase-scene-0010": rich_at([18, 22]), "chase-scene-0011": rich_at([3, 11])}
+    assert choose_switch(idx2, sorted(idx2), bands, ticks_of) == ("chase-scene-0010", "chase-scene-0011", [3, 11, 18, 22])
+    try:
+        choose_switch({"chase-scene-0010": rich_at([18])}, ["chase-scene-0010"], bands, ticks_of)
+        raise AssertionError("an ineligible switch pair was accepted")
+    except SystemExit:
+        pass
     check_disjoint(["scene-0001"], ["scene-0002"])
     try:
         check_disjoint(["scene-0001", "scene-0014"], ["scene-0014"])
@@ -609,9 +778,11 @@ def self_test():
           "advances history, one advance per plane, no graph in history, gradient into the current latent), torch "
           "scorer == viewer scorer on identical RGB, loss zero at the teacher / excess-only ratio / ring noise costs / "
           "gradient flows, tile selection with photo exclusion and empty items, train/held-out disjointness, donor "
-          "labels before the switch, per-tick pixel trust, no random draws, coefficient with 0.05 applied once (equal raw "
-          "gradients -> 0.05), probe gate (failed / NaN / zero / non-recomputing coefficient / any other binding: "
-          "code, manifest, init, cohort, tiny decoder / missing)",
+          "labels before the switch, per-tick pixel trust, no random draws, sparse/empty planes fall back to the guard, "
+          "eligibility (>= 8 observations at >= 2 places) after photo exclusion, per-plane means invariant to "
+          "permuting tiles, median coefficient over eligible rows (0.05 applied once), probe gate (failed / NaN / zero / "
+          "non-recomputing incl. NaN recompute / three timed updates <= 80 s with 1 GiB headroom / any other binding / "
+          "missing), plane and switch selection from training counts",
           flush=True)
 
 

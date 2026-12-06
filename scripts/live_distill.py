@@ -497,10 +497,14 @@ def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, ba
                 params = SHARP["wan"]["params"]
                 norm = lambda gs: float(torch.sqrt(sum(g.float().square().sum() for g in gs if g is not None)))
                 grad = lambda y: norm(torch.autograd.grad(y, params, retain_graph=True, allow_unused=True))
-                calib.append(dict(plane=wan["plane"], item=wan["item"], wan=grad(term),
-                                  tiny=grad(WV.CALIBRATION_REF * tiny),
-                                  vehicle=None if vehicle_part is None else grad(vehicle_part),
-                                  vehicle_tiles=wlogs["vehicle_tiles"], foliage_tiles=wlogs["foliage_tiles"]))
+                row = dict(plane=wan["plane"], item=wan["item"], wan=grad(term),
+                           tiny=grad(WV.CALIBRATION_REF * tiny),
+                           vehicle=None if vehicle_part is None else grad(vehicle_part),
+                           eligible=wlogs["eligible"], vehicle_tiles=wlogs["vehicle_tiles"],
+                           vehicle_locations=wlogs["vehicle_locations"], foliage_tiles=wlogs["foliage_tiles"],
+                           guard=wlogs["guard"], term=term.detach().item())
+                row["ratio"] = row["tiny"] / row["wan"] if row["eligible"] and row["wan"] > 0 else None
+                calib.append(row)
             loss = loss + SHARP["wan"]["coef"] * term
             extra["wan"] = wlogs | dict(term=term.detach().item())
         if final and OPTS["chroma_weight"]:
@@ -687,6 +691,28 @@ def setup_sharp(device):
         SHARP["ego"] = grown.to(device)   # [1, 1, H, W]: our car (all sprite pixels) + 4 px
 
 
+def run_update(student, params, rows, reference, band, step, path, donor, switch, scoring, rollout_seed, rng,
+               generator, optimizer):
+    """One training update (the arm's own; also what the Wan viewer probe times): load the case and donor, roll out
+    and grade the trajectory, clip, Adam step, reset."""
+    start = perf_counter()
+    optimizer.zero_grad(set_to_none=True)
+    target = case_data(path, rows, reference)
+    prefix = None if donor is None else case_data(donor, rows, reference)
+    losses = trajectory(student, target, prefix, switch, scoring, rollout_seed, rng, generator, band=band,
+                        names=(path.stem, None if donor is None else donor.stem))
+    if losses is None:
+        return None
+    norm = torch.nn.utils.clip_grad_norm_(params.values(), 1.0, error_if_nonfinite=True).item()
+    if norm <= 0:
+        raise RuntimeError("zero VACE LoRA gradient")
+    optimizer.param_groups[0]["lr"] = CFT.LR * min(step / CFT.WARMUP, 1.0)
+    optimizer.step()
+    student.reset()
+    return dict(step=step, target=path.stem, donor=None if donor is None else donor.stem, switch=switch,
+                scoring=scoring, grad=norm, losses=losses, seconds=perf_counter() - start, **CFT.memory())
+
+
 def train(until):
     from train_vace_sim import save_checkpoint
 
@@ -755,22 +781,8 @@ def train(until):
     rng, generator = random.Random(0), torch.Generator().manual_seed(0)
 
     def one_update(step, path, donor, switch, scoring, rollout_seed, rng, generator, optimizer):
-        start = perf_counter()
-        optimizer.zero_grad(set_to_none=True)
-        target = case_data(path, rows, reference)
-        prefix = None if donor is None else case_data(donor, rows, reference)
-        losses = trajectory(student, target, prefix, switch, scoring, rollout_seed, rng, generator, band=band,
-                            names=(path.stem, None if donor is None else donor.stem))
-        if losses is None:
-            return None
-        norm = torch.nn.utils.clip_grad_norm_(params.values(), 1.0, error_if_nonfinite=True).item()
-        if norm <= 0:
-            raise RuntimeError("zero VACE LoRA gradient")
-        optimizer.param_groups[0]["lr"] = CFT.LR * min(step / CFT.WARMUP, 1.0)
-        optimizer.step()
-        student.reset()
-        return dict(step=step, target=path.stem, donor=None if donor is None else donor.stem, switch=switch,
-                    scoring=scoring, grad=norm, losses=losses, seconds=perf_counter() - start, **CFT.memory())
+        return run_update(student, params, rows, reference, band, step, path, donor, switch, scoring, rollout_seed,
+                          rng, generator, optimizer)
 
     memory = ROOT / "memory.json"
     if not memory.is_file():

@@ -134,21 +134,28 @@ def bindings(LD, HE, drives):
     packs, samples, decodes and scores (live_cf.code_hashes covers live_egoctl / realook_composite / live_step1 /
     vace_aligned / train_vace_sim / live_cf / the causal Wan modules)."""
     import live_distill2_common as C2
+    import mrv.wan_cond as wan_cond
 
     D, CF, E = LD.D, LD.CF, LD.E
     here = Path(__file__).resolve().parent
     code = CF.code_hashes() | {name: sha256(Path(m.__file__)) for name, m in (
         ("live_drift.py", D), ("live_cft.py", LD.CFT), ("live_distill.py", LD), ("live_distill2_eval.py", HE),
-        ("live_distill2_common.py", C2))} | {"live_viewer_tiles.py": sha256(here / "live_viewer_tiles.py")}
+        ("live_distill2_common.py", C2), ("wan_cond.py", wan_cond))} | {"live_viewer_tiles.py": sha256(here / "live_viewer_tiles.py")}
     return dict(drives={d: dict(controls=sha256(C2.HELD_CHASE / f"{d}.npz"), teacher=sha256(C2.HELD_BANK / f"chase-{d}.pt"))
                         for d in drives},
                 sprite=sha256(E.SPRITE), code=code)
 
 
+HELD = []          # open lock files: the process-level flock lasts as long as the process (through publication)
+
+
 def claim_dir(out):
-    """Exclusive ownership of a freeze output folder: an O_EXCL lock file naming the Slurm job. The same job may
-    resume after a requeue; any other writer is refused. The lock is never removed (a failed freeze needs a new OUT)."""
-    import os
+    """Exclusive ownership of a freeze output folder, in two layers:
+    * an O_EXCL lock file naming the Slurm job: only the same job (a requeue) may come back, any other job or a run
+      outside Slurm is refused; the file is never removed (a failed freeze needs a new OUT);
+    * an exclusive non-blocking flock on that file, held by this process until it exits: a second process of the same
+      job (e.g. another step in the allocation) is refused while the first is alive."""
+    import fcntl
 
     out.mkdir(parents=True, exist_ok=True)
     lock = out / ".freeze.lock"
@@ -161,7 +168,22 @@ def claim_dir(out):
         owner = lock.read_text().strip()
         if owner != me or not os.environ.get("SLURM_JOB_ID"):
             raise SystemExit(f"{out} is owned by {owner}: one writer per freeze folder (use a new OUT)")
+    handle = open(lock, "r")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise SystemExit(f"{out} is being frozen by another live process of job {me}")
+    HELD.append(handle)
     return me
+
+
+TEN = 10            # the held-out result is over ten distinct drives (the loader accepts as few as eight)
+
+
+def check_ten(drives):
+    if len(drives) != TEN or len(set(drives)) != TEN:
+        raise SystemExit(f"the frozen manifest must hold {TEN} distinct held-out drives, got {sorted(drives)}")
 
 
 def publish_once(staged, final):
@@ -220,6 +242,7 @@ def freeze(a):
     missing = [d for d in drives if d not in held]
     if missing:
         raise SystemExit(f"not held-out drives: {missing}")
+    check_ten(drives)
     bound = bindings(LD, HE, drives)
     latents = HE.teacher_latents({d: held[d] for d in drives})
     cached = HE.teacher_rgb({d: held[d] for d in drives}, latents, L)
@@ -291,6 +314,7 @@ def score(a):
     signal.signal(signal.SIGUSR1, L.request_stop)
     frozen = json.loads((a.out / "tiles.json").read_text())
     tiles_sha = sha256(a.out / "tiles.json")
+    check_ten(frozen["drives"])
     bound = bindings(LD, HE, frozen["drives"])
     if bound != frozen["bindings"]:
         changed = sorted(k for k in bound if bound[k] != frozen["bindings"].get(k))
@@ -340,6 +364,7 @@ def summary(a):
 
     frozen = json.loads((a.out / "tiles.json").read_text())
     tiles_sha = sha256(a.out / "tiles.json")
+    check_ten(frozen["drives"])
     expected = {}
     for t in frozen["tiles"]:
         expected[(t["drive"], t["cls"])] = expected.get((t["drive"], t["cls"]), 0) + 1
@@ -424,7 +449,14 @@ def self_test():
         out = Path(tmp) / "freeze"
         os.environ["SLURM_JOB_ID"] = "111"
         claim_dir(out)
-        claim_dir(out)                                   # the same job after a requeue
+        try:
+            claim_dir(out)                               # a second live process of the same job
+            raise AssertionError("a second live process of the job claimed the folder")
+        except SystemExit:
+            pass
+        HELD.pop().close()                               # the first process ends (requeue) ...
+        claim_dir(out)                                   # ... and the same job may resume
+        HELD.pop().close()
         os.environ["SLURM_JOB_ID"] = "222"
         try:
             claim_dir(out)
@@ -451,9 +483,16 @@ def self_test():
         os.environ.pop("SLURM_JOB_ID", None)
     else:
         os.environ["SLURM_JOB_ID"] = saved_env
+    check_ten([f"scene-{i:04d}" for i in range(10)])
+    for bad in ([f"scene-{i:04d}" for i in range(8)], [f"scene-{i:04d}" for i in range(9)] + ["scene-0000"]):
+        try:
+            check_ten(bad)
+            raise AssertionError(f"accepted {bad}")
+        except SystemExit:
+            pass
     print("SELFTEST PASS viewer tiles: 4 px diagonal bins separate, finite on flat tiles, side-strip tiling, class "
-          "rule, ego exclusion, paired per-drive interval, exclusive freeze folder, tiles.json never overwritten",
-          flush=True)
+          "rule, ego exclusion, paired per-drive interval, exclusive freeze folder (other job, second live process; "
+          "requeue allowed), tiles.json never overwritten, ten distinct drives", flush=True)
 
 
 def main():

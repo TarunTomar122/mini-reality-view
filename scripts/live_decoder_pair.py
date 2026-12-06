@@ -115,11 +115,24 @@ def class_means(records):
     return out
 
 
-def row_ok(row, meta):
-    """A cached checkpoint row is reusable only if it was published complete (viewer records and the texture loss for
-    BOTH decoders) under exactly the same bindings."""
-    return bool(row) and row.get("meta") == meta and row.get("complete") is True and all(
-        "texture" in row.get(dec, {}) and "viewer_records" in row.get(dec, {}) for dec in ("wan", "tiny"))
+def row_ok(row, meta, n_tiles, planes):
+    """A checkpoint row counts (for reuse and for PAIR_DONE) only if it was published complete under exactly the same
+    bindings AND, for BOTH decoders, holds one viewer record per frozen tile of the drive and a finite texture loss over
+    exactly the expected whole planes (each of four frames)."""
+    if not row or row.get("meta") != meta or row.get("complete") is not True:
+        return False
+    for dec in ("wan", "tiny"):
+        part = row.get(dec) or {}
+        records, texture = part.get("viewer_records"), part.get("texture") or {}
+        if not isinstance(records, list) or len(records) != n_tiles:
+            return False
+        loss = texture.get("loss")
+        if not isinstance(loss, (int, float)) or not np.isfinite(loss):
+            return False
+        got = texture.get("planes") or []
+        if [q.get("plane") for q in got] != list(planes) or any(q.get("frames") != 4 for q in got):
+            return False
+    return True
 
 
 def build_row(meta, scene, viewer, texture, alternation):
@@ -161,6 +174,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     frozen = json.loads(a.tiles.read_text())
     tiles_sha = sha256(a.tiles)
+    V.check_ten(frozen["drives"])
     bound = V.bindings(LD, HE, frozen["drives"])
     if bound != frozen["bindings"]:
         raise ValueError("controls, teacher latents, sprite or code changed since the tiles were frozen")
@@ -196,6 +210,7 @@ def main():
     to_u8 = lambda f: f if f.dtype == np.uint8 else np.clip(np.round(f * 255), 0, 255).astype(np.uint8)
     as_float = lambda f: f if f.dtype != np.uint8 else f.astype(np.float32) / 255
     first = True
+    expected = {}
     for scene in a.drives:
         if scene not in frozen["bindings"]["drives"]:
             raise ValueError(f"{scene} was not frozen")
@@ -208,6 +223,7 @@ def main():
         n = len(rgb)
         late = np.arange(n)[n * 2 // 3:]
         tex_ticks = full_plane_ticks(late)
+        planes = sorted({plane_of(t) for t in tex_ticks})
         covered = cover[tex_ticks].astype(np.float32)
         excluded = np.broadcast_to(ego_train[None], covered.shape).astype(np.float32)
         z_t = [teacher_z[scene][:, :, k:k + 1] for k in range(teacher_z[scene].shape[2])]
@@ -228,7 +244,8 @@ def main():
             needs_check = first
             det = report.get("determinism") or {}
             have_check = det.get("passed") is True and det.get("meta") == meta
-            if row_ok(report.get(f"{scene}/{label}"), meta) and (have_check or not needs_check):
+            expected[f"{scene}/{label}"] = (meta, len(tiles), planes)
+            if row_ok(report.get(f"{scene}/{label}"), meta, len(tiles), planes) and (have_check or not needs_check):
                 first = False
                 continue
             saved = torch.load(ckpt, map_location="cpu", weights_only=True)
@@ -256,14 +273,18 @@ def main():
             for dec in ("wan", "tiny"):
                 if sum(v["tiles"] for v in row[dec]["viewer_means"].values()) != len(tiles):
                     raise RuntimeError(f"{label} {scene}: viewer record count differs from the frozen tiles")
+            if not row_ok(row, meta, len(tiles), planes):
+                raise RuntimeError(f"{label} {scene}: row failed its own completeness check")
             report[f"{scene}/{label}"] = row
             L.atomic_json(report, path)                                    # published only when complete
             print("PAIR", scene, label, json.dumps({dec: dict(texture=round(row[dec]["texture"]["loss"], 4),
                                                               viewer={c: round(v["D1_ratio"], 2) for c, v in
                                                                       row[dec]["viewer_means"].items()})
                                                     for dec in ("wan", "tiny")}), flush=True)
-    missing = [f"{s}/{i.split('=', 1)[0]}" for s in a.drives for i in a.ckpt
-               if not (report.get(f"{s}/{i.split('=', 1)[0]}") or {}).get("complete")]
+    missing = [key for key, (meta, n_tiles, planes) in expected.items()
+               if not row_ok(report.get(key), meta, n_tiles, planes)]
+    if len(expected) != len(a.drives) * len(a.ckpt):
+        raise RuntimeError("not every drive x checkpoint row was considered")
     if missing:
         raise RuntimeError(f"incomplete rows: {missing}")
     print("PAIR_DONE", flush=True)
@@ -285,6 +306,8 @@ def self_test():
     import tempfile
     rec = [dict(cls="foliage", D1_power=1., D2_power=1., D1_ratio=1., D2_ratio=1.)]
     meta = dict(m=1)
+    planes = [17, 18]
+    good_texture = lambda dec: dict(loss=1., planes=[dict(plane=k, frames=4) for k in planes])
 
     class Interrupted(Exception):
         pass
@@ -301,11 +324,22 @@ def self_test():
             pass
         assert not path.exists() and "d/x" not in report
         legacy = dict(meta=meta, wan=dict(viewer_records=rec), tiny=dict(viewer_records=rec))
-        assert not row_ok(legacy, meta)
-        row = build_row(meta, "d", viewer=lambda dec: rec, texture=lambda dec: dict(loss=1.), alternation=lambda: None)
-        assert row_ok(row, meta) and not row_ok(row, dict(m=2))
+        assert not row_ok(legacy, meta, 1, planes)
+        empty = dict(meta=meta, complete=True, wan=dict(viewer_records=[], texture={}),
+                     tiny=dict(viewer_records=[], texture={}))
+        assert not row_ok(empty, meta, 1, planes)                      # empty-but-complete row is not reusable
+        row = build_row(meta, "d", viewer=lambda dec: rec, texture=good_texture, alternation=lambda: None)
+        assert row_ok(row, meta, 1, planes) and not row_ok(row, dict(m=2), 1, planes)
+        assert not row_ok(row, meta, 2, planes) and not row_ok(row, meta, 1, [17, 18, 19])     # counts must match
+        nan_row = build_row(meta, "d", viewer=lambda dec: rec, alternation=lambda: None,
+                            texture=lambda dec: dict(loss=float("nan"), planes=[dict(plane=k, frames=4) for k in planes]))
+        assert not row_ok(nan_row, meta, 1, planes)
+        three = build_row(meta, "d", viewer=lambda dec: rec, alternation=lambda: None,
+                          texture=lambda dec: dict(loss=1., planes=[dict(plane=17, frames=4), dict(plane=18, frames=3)]))
+        assert not row_ok(three, meta, 1, planes)
     print("SELFTEST PASS decoder pair: plane mapping (t + 3) // 4, whole late planes from tick 65, 4 px ego margin, "
-          "latent alternation window, no partial row on interruption, partial rows not reused", flush=True)
+          "latent alternation window, no partial row on interruption, partial / empty / NaN / miscounted rows not "
+          "reused", flush=True)
 
 
 if __name__ == "__main__":

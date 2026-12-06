@@ -1,5 +1,8 @@
-"""Inference-only candidate fix for the live model's weave: a gap-only notch filter on the displayed (Wan-decoded)
-frames. CPU only, on saved frames.
+"""OFFLINE DIAGNOSTIC ONLY, NOT FOR LIVE INFERENCE: a gap-only weave filter on saved (Wan-decoded) frames. It picks
+its frequencies from the same drive's teacher and late (future) frames, and its feathered mask also alters covered
+pixels next to the gaps; both are invalid in a causal live renderer. Result (live-sharp): no visible gain, dropped.
+Reviving it would need frequencies frozen on separate calibration drives or estimated from current/past frames only,
+a hard gap mask after feathering, and a test that changing future frames leaves earlier output identical.
 
 1. Locate the drive's offending repeats with the reviewed gap search (live_sharp_eval.region_peaks, hole tiles,
    late third): the top peaks (period, direction) that are not in the offline teacher's own gap spectrum.

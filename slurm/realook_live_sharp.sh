@@ -76,6 +76,7 @@ case "${1:-}" in
             weavetae) submit "mrv-sharp-weavetae" 00:55:00 weavetae "$@" ;;
             texprobe) submit "mrv-sharp-texprobe" 00:55:00 texprobe "$@" ;;
             pair) submit "mrv-sharp-pair" 00:55:00 pair "$@" ;;
+            viewer) submit "mrv-sharp-viewer-${1:?freeze or score}-${3:-}" 00:55:00 viewer "$@" ;;
             selftest)
                 id=$(sbatch --parsable --export="ALL,MRV_SHARP_CODE=$code" --job-name=mrv-sharp-selftest \
                     --cpus-per-task=4 --mem=16G --time=00:20:00 "$code/realook_live_sharp.sh" selftest)
@@ -112,6 +113,10 @@ case "${1:-}" in
             run "$code/live_distill2_eval.py" --ckpt-root "$arm" --out "$arm/heldout_eval" --step "$until"
         "$py" "$code/live_distill2_eval.py" --verdict --out "$arm/heldout_eval" > "$arm/heldout_eval/verdict.json"
         [[ -s "$arm/eval/$stamp/report.json" ]] || run "${trainer[@]}" eval --step "$until" "$@"
+        ;;
+    viewer)   # primary viewer measure: viewer freeze OUT | viewer score OUT --label L --ckpt ROOT:STEP [--check-determinism]
+        shift
+        run "$code/live_viewer_tiles.py" "$@"
         ;;
     pair)   # paired two-decoder check: pair OUT --ckpt LABEL=ROOT:STEP ... [--drives ...]
         shift

@@ -131,13 +131,25 @@ A gap-only filter that finds and subtracts the located repeats on the displayed 
 cut the gap score from 22-33 to 8-14 with edges and flicker unchanged, but changed at most 7 levels and looked the
 same: dropped.
 
-## Demo checkpoint now
+## Demo checkpoint now (revised after Astra's review of c3367fd)
 
-**tex01@200** for the live demo: among the models that pass every gate it has the clearest cars (rear window, plate
-and tail lights separate more clearly). Caveat: its gap weave is stronger than the plain continuation's (22.8 vs 13.6,
-on 9 of 10 held-out drives), and the background trees still show the weave. cont@200 stays the control for weave
-experiments. texhist005@200 passes the held-out gates with the best shadow so far (64.3 vs the offline 65.5) but has
-more gap weave than both.
+**tex01@200** stays the live-demo model. What can be claimed: **tex01 improves detail** (edge contrast kept on covered
+areas 0.63 vs 0.53 for the plain continuation; plates, rear windows and tail lights separate more clearly). **No overall
+stipple improvement has been demonstrated**: on the held-out side strips (worst of the 12 fixed weave peaks, paired over
+the 10 drives) cont scores 18.02 and tex01 17.68 (difference -0.34, 95% interval -1.40 to +0.83: no real change), while
+**texhist005 makes it worse** (25.66, difference +7.63, interval +3.43 to +11.64); the offline model scores 5.88.
+cont@200 stays the control for weave experiments. The "133 of 134 gap tiles are road" count is from the two inspected
+drives (0016, 0104) only.
+
+Next measure (code ready, waiting for review before any job): the **primary viewer measure** (`scripts/live_viewer_tiles.py`).
+32 px tiles in the outer 256 px of each side, rows 160-415, labelled foliage or parked vehicle on the offline
+reference frames and frozen before any checkpoint is scored; the two 4 px diagonal repeats measured as absolute power
+and as peak-to-neighbour ratio on identical tiles for every arm and the offline model, per drive, paired, equal weight
+per drive. The two-decoder check (`scripts/live_decoder_pair.py`) now uses the deployed decode for the teacher too,
+float tiny-decoder RGB with training's per-plane reduction, and keeps per-tile records.
+
+The gap filter stays out of live use: it chooses its frequencies from the same drive's teacher and future frames, and
+its feathering alters covered pixels.
 
 ## For the owner
 

@@ -486,18 +486,20 @@ def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, ba
             extra |= {"texture": texture.detach().item(), "texture_tiles": tiles}
         if final and wan is not None:
             import live_wan_viewer as WV
-            term, wlogs = WV.wan_term(sys.modules[__name__], x0, wan)
+            term, vehicle_part, wlogs = WV.wan_term(sys.modules[__name__], x0, wan)
             calib = SHARP["wan"].get("calibrate")
             if calib is not None:
-                # Probe only: current-plane gradient norms of the Wan term and of the corrected tiny texture loss
-                # (x 0.05), on the VACE LoRA tensors, before the update's own backward.
+                # Probe only: current-plane LoRA gradient norms of the combined Wan term, of its vehicle-only part
+                # (without the 64 px guard) and of the reference (corrected tiny texture loss x 0.05), before the
+                # update's own backward.
                 memory, first, cov_pix = decoder
                 tiny, _ = texture_loss(SHARP["tae"], x0, teacher, memory, first, wan["excluded"], cov_pix)
                 params = SHARP["wan"]["params"]
                 norm = lambda gs: float(torch.sqrt(sum(g.float().square().sum() for g in gs if g is not None)))
-                calib.append(dict(wan=norm(torch.autograd.grad(term, params, retain_graph=True, allow_unused=True)),
-                                  tiny=norm(torch.autograd.grad(WV.CALIBRATION_REF * tiny, params, retain_graph=True,
-                                                                allow_unused=True)),
+                grad = lambda y: norm(torch.autograd.grad(y, params, retain_graph=True, allow_unused=True))
+                calib.append(dict(plane=wan["plane"], item=wan["item"], wan=grad(term),
+                                  tiny=grad(WV.CALIBRATION_REF * tiny),
+                                  vehicle=None if vehicle_part is None else grad(vehicle_part),
                                   vehicle_tiles=wlogs["vehicle_tiles"], foliage_tiles=wlogs["foliage_tiles"]))
             loss = loss + SHARP["wan"]["coef"] * term
             extra["wan"] = wlogs | dict(term=term.detach().item())
@@ -550,7 +552,11 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
             raise ValueError("the Wan viewer term needs the bank item names")
         # Streaming Wan decoder histories: the student's own planes and the graded teacher latents, each advanced
         # exactly once per plane; scored planes decode from a private snapshot of the student history.
-        streams = (WV.WanStream(student.vs), WV.WanStream(student.vs))
+        # The teacher is decoded from each graded item's OWN history (the target from plane 0; the donor, before the
+        # switch, from plane 0), i.e. exactly as its tiles were labelled at the freeze.
+        streams = (WV.WanStream(student.vs), WV.WanStream(student.vs))      # student, target teacher
+        donor_stream = WV.WanStream(student.vs) if prefix is not None else None
+        evidence = SHARP["wan"].setdefault("evidence", []) if SHARP["wan"].get("calibrate") is not None else None
     for k in range(R.PLANES):
         if L.STOP:
             return None
@@ -570,7 +576,11 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
                 else:
                     photo_z = target_photo
             if wan_on:
-                tframes = streams[1].advance(teacher[:, :, k:k + 1].to(student.device, student.dtype))
+                target_frames = streams[1].advance(case[0][:, :, k:k + 1].to(student.device, student.dtype))
+                tframes, tsource = target_frames, names[0]
+                if donor_stream is not None and k < switch:
+                    tframes = donor_stream.advance(prefix[0][:, :, k:k + 1].to(student.device, student.dtype))
+                    tsource = names[1]
                 snap = streams[0].snapshot()
         if k in scoring:
             z = teacher[:, :, k:k + 1].to(student.device, student.dtype)
@@ -598,21 +608,43 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
                     extra["decoder"] = (histories, k == 0, torch.from_numpy(np.ascontiguousarray(pixel_cov)).to(
                         student.device))
                 if wan_on:
-                    photo_px = None if trust is None else np.repeat(np.repeat(mask[0, 0, 0].cpu().numpy(), 8, 0), 8, 1)
+                    # Per-tick PIXEL trust: a tile touching any trusted photo pixel of its own tick is left out.
+                    photo_px = None if trust is None else np.ascontiguousarray(trust[ticks]).astype(bool)
                     excluded = torch.zeros(len(ticks), h, w, device=student.device)
-                    if photo is None and SHARP["ego"] is not None:
+                    if photo is None:
                         excluded = torch.maximum(excluded, SHARP["ego"][0].expand_as(excluded))
                     if photo_px is not None:
-                        excluded = torch.maximum(excluded, torch.from_numpy(photo_px).to(excluded)[None].expand_as(excluded))
+                        excluded = torch.maximum(excluded, torch.from_numpy(photo_px).to(excluded))
                     graded = WV.graded_item(names, prefix is not None, k, switch)
+                    if graded != tsource:
+                        raise RuntimeError(f"plane {k}: graded against {graded} but teacher frames from {tsource}")
                     extra["wan"] = dict(stream=streams[0], snap=snap, tframes=tframes, item=graded, ticks=list(ticks),
                                         index=SHARP["wan"]["index"], excluded=excluded, photo_pixels=photo_px,
+                                        dtype=student.dtype, plane=k,
                                         covered=torch.from_numpy(np.ascontiguousarray(pixel_cov)).float().to(student.device))
+                    if evidence is not None:
+                        # Real-decoder replay from the private snapshot, twice, before the backward; the persistent
+                        # cache contents are cloned so they can be compared after the backward.
+                        with torch.no_grad():
+                            replay = (streams[0].decode_grad(generated, snap), streams[0].decode_grad(generated, snap))
+                        cache_before = [c.clone() if torch.is_tensor(c) else c for c in streams[0].cache]
             logs.append(backward(student, clean, ctx, z, cov_cells, mask, t, generator, **extra) | {"plane": k, "t": t})
+            if wan_on and evidence is not None and "wan" in extra:
+                same = all((torch.equal(a, b) if torch.is_tensor(a) else a is b)
+                           for a, b in zip(cache_before, streams[0].cache))
+                evidence.append(dict(plane=k, graded=extra["wan"]["item"], teacher_source=tsource,
+                                     replay_identical=bool(torch.equal(replay[0], replay[1])),
+                                     cache_unchanged_through_backward=bool(same), replay=replay[0],
+                                     trained=extra["wan"]["frames_out"]))
         with torch.no_grad():
             student._forward(generated, 0, ctx, commit=True)
             if wan_on:
-                streams[0].advance(generated)
+                deployed = streams[0].advance(generated)
+                if evidence is not None and evidence and evidence[-1]["plane"] == k and "deployed" not in evidence[-1]:
+                    e = evidence[-1]
+                    e["replay_equals_deployed"] = bool(torch.equal(e.pop("replay"), deployed))
+                    e["trained_vs_deployed_mean_levels"] = float((e.pop("trained") - deployed).abs().mean() * 127.5)
+                    e["deployed"] = True
             if tiny_hist:
                 # Advance both decoder histories exactly as the deployed stream: the student's own plane, and the
                 # teacher latent of the drive whose teacher this plane is graded against.
@@ -621,7 +653,9 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
                                       k == 0)[1])
     assert len(logs) == len(R.BANDS) and student.cv.state.next_pos == R.PLANES
     if wan_on:
-        SHARP["wan"]["last_streams"] = dict(student=streams[0].advances, teacher=streams[1].advances)
+        SHARP["wan"]["last_streams"] = dict(student=streams[0].advances, teacher=streams[1].advances,
+                                            donor=0 if donor_stream is None else donor_stream.advances,
+                                            student_frames=streams[0].frames, teacher_frames=streams[1].frames)
         if streams[0].advances != R.PLANES or streams[1].advances != R.PLANES:
             raise RuntimeError(f"decoder histories advanced {SHARP['wan']['last_streams']} times for {R.PLANES} planes")
     return logs
@@ -647,7 +681,7 @@ def setup_sharp(device):
         SHARP["tae"] = taehv.TAEHV(checkpoint_path=TAE[0], arch_name=TAE[1]).to(device, torch.bfloat16).eval()
         SHARP["tae"].requires_grad_(False)
     if OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"] or OPTS["spec_weight"] \
-            or OPTS["texture_weight"]:
+            or OPTS["texture_weight"] or OPTS["wan_viewer_probe"]:
         sprite = E.load_sprite()
         grown = F.max_pool2d(torch.from_numpy((sprite["alpha"] > 0).astype(np.float32))[None, None], 9, stride=1, padding=4)
         SHARP["ego"] = grown.to(device)   # [1, 1, H, W]: our car (all sprite pixels) + 4 px
@@ -697,7 +731,9 @@ def train(until):
         # The arm may start only after a passing probe on the same code and tile manifest; its frozen coefficient,
         # the manifest and the probe record are part of the run identity.
         import live_wan_viewer as WV
-        info = WV.load_pass(OPTS["wan_viewer_probe"])
+        info = WV.load_pass(OPTS["wan_viewer_probe"], dict(
+            code=WV.code_hashes(sys.modules[__name__]), init_sha256=L.sha256_file(source),
+            cohort_sha256=WV.cohort_sha(paths), tae_sha256=TAE[2]))
         manifest, index = WV.load_index(info["manifest"])
         if L.sha256_file(Path(info["manifest"])) != info["manifest_sha256"]:
             raise SystemExit("the tile manifest changed since the probe")
@@ -710,9 +746,11 @@ def train(until):
         for p in student.vs.vae.parameters():
             p.requires_grad_(False)
         SHARP["wan"] = dict(coef=info["coefficient"], index=index)
+        pinned = {key: list(value) for key, value in paths.items()}     # the ordered cohort, fixed for the whole run
         ident["distillation"]["wan_viewer"] = dict(probe_sha256=L.sha256_file(Path(OPTS["wan_viewer_probe"])),
                                                    coefficient=info["coefficient"], manifest_sha256=info["manifest_sha256"],
-                                                   code=info["code"])
+                                                   code=info["code"], init_sha256=info["init_sha256"],
+                                                   cohort_sha256=info["cohort_sha256"], tae_sha256=info["tae_sha256"])
     L.atomic_json(ident, ROOT / "training_identity.json")
     rng, generator = random.Random(0), torch.Generator().manual_seed(0)
 
@@ -784,7 +822,7 @@ def train(until):
         save(complete, ROOT / f"checkpoint-{complete:05d}.pt")
     for step in range(complete + 1, until + 1):
         rng_state, noise_state = rng.getstate(), generator.get_state()
-        cohorts = bank_paths()
+        cohorts = pinned if SHARP.get("wan") is not None else bank_paths()
         group = cohorts["photo" if rng.random() < PHOTO_FRACTION else "chase"]
         path = rng.choice(group)
         wrong = [candidate for candidate in group if candidate != path]

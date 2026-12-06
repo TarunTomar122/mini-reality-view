@@ -69,7 +69,12 @@ case "${1:-}" in
         stage="${2:?arm or metrics}"
         shift 2
         case "$stage" in
-            arm) submit "mrv-sharp-${1:?arm name}" 00:55:00 arm "$@" ;;
+            arm)
+                # A full-Wan viewer arm must name its passing probe; without it the trainer would run ordinary training.
+                if [[ "${1:?arm name}" == wanviewer* && " $* " != *" --wan-viewer-probe "* ]]; then
+                    echo "REFUSED: arm $1 needs --wan-viewer-probe PASS.json"; exit 1
+                fi
+                submit "mrv-sharp-$1" 00:55:00 arm "$@" ;;
             metrics) submit "mrv-sharp-metrics-$(basename "${3:?out}")" 00:55:00 metrics "$@" ;;
             steps) submit "mrv-sharp-steps-${1:?name}" 00:55:00 steps "$@" ;;
             weave) submit "mrv-sharp-weave" 00:55:00 weave "$@" ;;

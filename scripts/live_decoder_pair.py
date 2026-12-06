@@ -12,9 +12,11 @@ Per decoder and source:
       separately and summed; mean over planes;
   (c) latent 2-cell alternation (Nyquist rows / cols / checker) in an 8x8-cell latent window centred on each frozen
       tile, frame t mapped to plane (t + 3) // 4.
-Every row is bound to its checkpoint, teacher latent, controls, frozen tiles and scorer hashes; a resumed report
-keeps a row only if all of them match. The first checkpoint's first drive is rendered twice: frames and latents must
-match bit for bit or the job fails, and a resumed report must carry a passing check for the same inputs.
+No resume or reuse: each run writes into a fresh OUT (it must not exist), recomputes everything and writes one
+report at the end, after validating every row against the frozen tiles and planes; an interrupted run is rerun.
+The report records the input bindings (controls, teacher latents, sprite, code), the tile-list hash and per row the
+checkpoint hash. The first checkpoint's first drive is rendered twice: frames and latents must match bit for bit or
+the job fails.
 Interpretation: tiny says texhist005 beats cont but Wan says worse on the same measure -> the proxy decoder misleads;
 tiny itself shows texhist005 worse despite a lower training loss -> the objective is the problem.
 
@@ -115,29 +117,29 @@ def class_means(records):
     return out
 
 
-def row_ok(row, meta, n_tiles, planes):
-    """A checkpoint row counts (for reuse and for PAIR_DONE) only if it was published complete under exactly the same
-    bindings AND, for BOTH decoders, holds one viewer record per frozen tile of the drive and a finite texture loss over
-    exactly the expected whole planes (each of four frames)."""
-    if not row or row.get("meta") != meta or row.get("complete") is not True:
-        return False
+def validate_row(row, tiles, planes, texture=True):
+    """Raise unless the row is complete and consistent: for BOTH decoders one viewer record per frozen tile of the drive,
+    in the frozen order with the frozen (class, tick, y, x), every power and ratio finite; and (checkpoint rows) a
+    finite texture loss over exactly the expected whole planes of four frames, each plane loss finite."""
+    from live_viewer_tiles import validate_records
+
     for dec in ("wan", "tiny"):
         part = row.get(dec) or {}
-        records, texture = part.get("viewer_records"), part.get("texture") or {}
-        if not isinstance(records, list) or len(records) != n_tiles:
-            return False
-        loss = texture.get("loss")
-        if not isinstance(loss, (int, float)) or not np.isfinite(loss):
-            return False
-        got = texture.get("planes") or []
-        if [q.get("plane") for q in got] != list(planes) or any(q.get("frames") != 4 for q in got):
-            return False
-    return True
+        validate_records(part.get("viewer_records"), tiles, keys=("cls", "tick", "y", "x"))
+        if not texture:
+            continue
+        tex = part.get("texture") or {}
+        loss = tex.get("loss")
+        if not isinstance(loss, float) or not np.isfinite(loss):
+            raise ValueError(f"{dec}: texture loss {loss!r} is not finite")
+        got = tex.get("planes") or []
+        if [q.get("plane") for q in got] != list(planes) or any(q.get("frames") != 4 for q in got) or \
+                not all(np.isfinite(q.get("loss", np.nan)) for q in got):
+            raise ValueError(f"{dec}: texture planes {[(q.get('plane'), q.get('frames')) for q in got]} != {list(planes)}")
 
 
 def build_row(meta, scene, viewer, texture, alternation):
-    """Assemble one checkpoint row; every part is computed before anything is published (an interruption anywhere
-    here leaves no row behind). viewer(dec) -> records, texture(dec) -> loss dict, alternation() -> dict."""
+    """Assemble one checkpoint row in memory. viewer(dec) -> records, texture(dec) -> loss dict, alternation() -> dict."""
     row = dict(meta=meta, drive=scene)
     for dec in ("wan", "tiny"):
         records = viewer(dec)
@@ -145,8 +147,18 @@ def build_row(meta, scene, viewer, texture, alternation):
     for dec in ("wan", "tiny"):
         row[dec]["texture"] = texture(dec)
     row["latent_alternation"] = alternation()
-    row["complete"] = True
     return row
+
+
+def write_report(path, report, expected):
+    """The single write of a run: every expected row present and valid (expected: key -> (tiles, planes, texture?)),
+    no other row, and the file must not exist yet."""
+    if set(k for k in report if "/" in k) != set(expected):
+        raise ValueError(f"rows {sorted(k for k in report if '/' in k)} != expected {sorted(expected)}")
+    for key, (tiles, planes, texture) in expected.items():
+        validate_row(report[key], tiles, planes, texture)
+    with open(path, "x") as f:                                         # never overwrite
+        json.dump(report, f, indent=2)
 
 
 def main():
@@ -171,7 +183,7 @@ def main():
 
     D, CF, CFT, L, E = LD.D, LD.CF, LD.CFT, LD.L, LD.E
     signal.signal(signal.SIGUSR1, L.request_stop)
-    a.out.mkdir(parents=True, exist_ok=True)
+    a.out.mkdir(parents=True, exist_ok=False)          # a fresh folder per run; an interrupted run is simply rerun
     frozen = json.loads(a.tiles.read_text())
     tiles_sha = sha256(a.tiles)
     V.check_ten(frozen["drives"])
@@ -183,14 +195,12 @@ def main():
         raise ValueError("taew2_1 sha256 mismatch")
     pair_code = dict(live_decoder_pair=sha256(here / "live_decoder_pair.py"), taehv=sha256(here / "taehv.py"),
                      taew2_1_weights=LD.TAE[2])
-    live = D.build_live(a.out)
+    live = D.build_live(a.out / "live")
     tae = taehv.TAEHV(checkpoint_path=LD.TAE[0], arch_name=LD.TAE[1]).to(live.device, torch.bfloat16).eval()
     sprite = E.load_sprite()
     ego_train = grown_ego(sprite["alpha"])
     held = HE.load_drives(sprite, E)
     teacher_z = HE.teacher_latents(held)
-    path = a.out / "decoder_pair.json"
-    report = json.loads(path.read_text()) if path.is_file() else {}
 
     def wan_stream(latents):
         live.reset()
@@ -209,7 +219,7 @@ def main():
 
     to_u8 = lambda f: f if f.dtype == np.uint8 else np.clip(np.round(f * 255), 0, 255).astype(np.uint8)
     as_float = lambda f: f if f.dtype != np.uint8 else f.astype(np.float32) / 255
-    first = True
+    report = dict(tiles=str(a.tiles), tiles_sha256=tiles_sha, bindings=bound, pair_code=pair_code)
     expected = {}
     for scene in a.drives:
         if scene not in frozen["bindings"]["drives"]:
@@ -228,41 +238,31 @@ def main():
         excluded = np.broadcast_to(ego_train[None], covered.shape).astype(np.float32)
         z_t = [teacher_z[scene][:, :, k:k + 1] for k in range(teacher_z[scene].shape[2])]
         teacher = dict(wan=wan_stream(z_t)[:n], tiny=tiny(z_t)[:n])
-        base_meta = dict(bindings=dict(drive=bound["drives"][scene], sprite=bound["sprite"], code=bound["code"]),
-                         tiles_sha256=tiles_sha, pair_code=pair_code, drive=scene)
-        trow = dict(meta=base_meta, drive=scene, latent_alternation=latent_alternation(z_t, tiles), complete=True)
+        trow = dict(drive=scene, latent_alternation=latent_alternation(z_t, tiles))
         for dec in ("wan", "tiny"):
             records = viewer_records(to_u8(teacher[dec]), tiles, tiles_sha)
             trow[dec] = dict(viewer_records=records, viewer_means=class_means(records))
         report[f"{scene}/teacher"] = trow
-        L.atomic_json(report, path)
+        expected[f"{scene}/teacher"] = (tiles, planes, False)
         for item in a.ckpt:
             label, spec = item.split("=", 1)
             root, step = spec.rsplit(":", 1)
             ckpt = Path(root) / f"checkpoint-{int(step):05d}.pt"
-            meta = base_meta | dict(checkpoint=str(ckpt), checkpoint_sha256=sha256(ckpt))
-            needs_check = first
-            det = report.get("determinism") or {}
-            have_check = det.get("passed") is True and det.get("meta") == meta
-            expected[f"{scene}/{label}"] = (meta, len(tiles), planes)
-            if row_ok(report.get(f"{scene}/{label}"), meta, len(tiles), planes) and (have_check or not needs_check):
-                first = False
-                continue
+            meta = dict(checkpoint=str(ckpt), checkpoint_sha256=sha256(ckpt))
             saved = torch.load(ckpt, map_location="cpu", weights_only=True)
             CFT.restore_lora(live.model, saved["lora"])
             del saved
             frames, _, latents = D.rollout(live, rgb, cov_ctrl, 0, need_latents=True)
-            if needs_check:
+            if "determinism" not in report:
                 again, _, latents2 = D.rollout(live, rgb, cov_ctrl, 0, need_latents=True)
-                det = dict(drive=scene, label=label, meta=meta, frames_identical=bool(np.array_equal(again, frames)),
+                det = dict(drive=scene, label=label, frames_identical=bool(np.array_equal(again, frames)),
                            latents_identical=bool(len(latents) == len(latents2)
                                                   and all(torch.equal(x, y) for x, y in zip(latents, latents2))))
                 det["passed"] = det["frames_identical"] and det["latents_identical"]
-                print("DETERMINISM", json.dumps({k: v for k, v in det.items() if k != "meta"}), flush=True)
+                print("DETERMINISM", json.dumps(det), flush=True)
                 if not det["passed"]:
                     raise RuntimeError(f"rerun of {label} on {scene} differs: not deterministic")
                 report["determinism"] = det
-                first = False
             src = dict(wan=frames[:n], tiny=tiny(latents)[:n])
             row = build_row(
                 meta, scene,
@@ -270,23 +270,14 @@ def main():
                 texture=lambda dec: texture_per_plane(LD, as_float(src[dec][tex_ticks]), as_float(teacher[dec][tex_ticks]),
                                                       tex_ticks, covered, excluded),
                 alternation=lambda: latent_alternation(latents, tiles))
-            for dec in ("wan", "tiny"):
-                if sum(v["tiles"] for v in row[dec]["viewer_means"].values()) != len(tiles):
-                    raise RuntimeError(f"{label} {scene}: viewer record count differs from the frozen tiles")
-            if not row_ok(row, meta, len(tiles), planes):
-                raise RuntimeError(f"{label} {scene}: row failed its own completeness check")
+            validate_row(row, tiles, planes)
             report[f"{scene}/{label}"] = row
-            L.atomic_json(report, path)                                    # published only when complete
+            expected[f"{scene}/{label}"] = (tiles, planes, True)
             print("PAIR", scene, label, json.dumps({dec: dict(texture=round(row[dec]["texture"]["loss"], 4),
                                                               viewer={c: round(v["D1_ratio"], 2) for c, v in
                                                                       row[dec]["viewer_means"].items()})
                                                     for dec in ("wan", "tiny")}), flush=True)
-    missing = [key for key, (meta, n_tiles, planes) in expected.items()
-               if not row_ok(report.get(key), meta, n_tiles, planes)]
-    if len(expected) != len(a.drives) * len(a.ckpt):
-        raise RuntimeError("not every drive x checkpoint row was considered")
-    if missing:
-        raise RuntimeError(f"incomplete rows: {missing}")
+    write_report(a.out / "decoder_pair.json", report, expected)
     print("PAIR_DONE", flush=True)
 
 
@@ -301,45 +292,52 @@ def self_test():
     z[..., ::2, :] = 1                                     # alternating latent rows
     alt = latent_alternation([z] * 25, [dict(tick=96, y=192, x=32)])
     assert alt["rows_permille"] > 900 and alt["cols_permille"] < 1, alt
-    # Resume: an interruption between the viewer records and the texture losses publishes nothing; a legacy partial
-    # row (viewer records, no texture) is not reusable; a complete row is reusable only under the same bindings.
+    # Output validation: the single write refuses empty / miscounted / mis-ordered records, non-finite numbers, NaN or
+    # wrong planes, missing or extra rows, and an existing file.
     import tempfile
-    rec = [dict(cls="foliage", D1_power=1., D2_power=1., D1_ratio=1., D2_ratio=1.)]
-    meta = dict(m=1)
+    tiles = [dict(drive="d", cls="foliage", tick=70, y=160, x=0, cov=.2), dict(drive="d", cls="vehicle", tick=71, y=192, x=576, cov=1.)]
+    rec = [dict(cls=t["cls"], tick=t["tick"], y=t["y"], x=t["x"], D1_power=1., D2_power=1., D1_ratio=1., D2_ratio=1.)
+           for t in tiles]
     planes = [17, 18]
-    good_texture = lambda dec: dict(loss=1., planes=[dict(plane=k, frames=4) for k in planes])
+    good_texture = lambda dec: dict(loss=1., planes=[dict(plane=k, frames=4, loss=1.) for k in planes])
 
-    class Interrupted(Exception):
-        pass
-
-    def stop(dec):
-        raise Interrupted
+    def refused(fn):
+        try:
+            fn()
+        except (ValueError, FileExistsError):
+            return True
+        return False
+    good = build_row({}, "d", viewer=lambda dec: rec, texture=good_texture, alternation=lambda: None)
+    validate_row(good, tiles, planes)
+    bad_rows = {
+        "empty records": build_row({}, "d", viewer=lambda dec: [], texture=good_texture, alternation=lambda: None),
+        "one record missing": build_row({}, "d", viewer=lambda dec: rec[:1], texture=good_texture, alternation=lambda: None),
+        "records out of order": build_row({}, "d", viewer=lambda dec: rec[::-1], texture=good_texture, alternation=lambda: None),
+        "NaN power": build_row({}, "d", viewer=lambda dec: [rec[0], dict(rec[1], D2_power=float("nan"))],
+                               texture=good_texture, alternation=lambda: None),
+        "empty texture": build_row({}, "d", viewer=lambda dec: rec, texture=lambda dec: {}, alternation=lambda: None),
+        "NaN plane loss": build_row({}, "d", viewer=lambda dec: rec, alternation=lambda: None,
+                                    texture=lambda dec: dict(loss=1., planes=[dict(plane=17, frames=4, loss=float("nan")),
+                                                                              dict(plane=18, frames=4, loss=1.)])),
+        "3-frame plane": build_row({}, "d", viewer=lambda dec: rec, alternation=lambda: None,
+                                   texture=lambda dec: dict(loss=1., planes=[dict(plane=17, frames=4, loss=1.),
+                                                                             dict(plane=18, frames=3, loss=1.)])),
+        "NaN loss": build_row({}, "d", viewer=lambda dec: rec, alternation=lambda: None,
+                              texture=lambda dec: dict(loss=float("nan"), planes=[dict(plane=k, frames=4, loss=1.) for k in planes])),
+    }
+    for name, row in bad_rows.items():
+        assert refused(lambda: validate_row(row, tiles, planes)), name
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "decoder_pair.json"
-        report = {}
-        try:
-            report["d/x"] = build_row(meta, "d", viewer=lambda dec: rec, texture=stop, alternation=lambda: None)
-            path.write_text(json.dumps(report))
-        except Interrupted:
-            pass
-        assert not path.exists() and "d/x" not in report
-        legacy = dict(meta=meta, wan=dict(viewer_records=rec), tiny=dict(viewer_records=rec))
-        assert not row_ok(legacy, meta, 1, planes)
-        empty = dict(meta=meta, complete=True, wan=dict(viewer_records=[], texture={}),
-                     tiny=dict(viewer_records=[], texture={}))
-        assert not row_ok(empty, meta, 1, planes)                      # empty-but-complete row is not reusable
-        row = build_row(meta, "d", viewer=lambda dec: rec, texture=good_texture, alternation=lambda: None)
-        assert row_ok(row, meta, 1, planes) and not row_ok(row, dict(m=2), 1, planes)
-        assert not row_ok(row, meta, 2, planes) and not row_ok(row, meta, 1, [17, 18, 19])     # counts must match
-        nan_row = build_row(meta, "d", viewer=lambda dec: rec, alternation=lambda: None,
-                            texture=lambda dec: dict(loss=float("nan"), planes=[dict(plane=k, frames=4) for k in planes]))
-        assert not row_ok(nan_row, meta, 1, planes)
-        three = build_row(meta, "d", viewer=lambda dec: rec, alternation=lambda: None,
-                          texture=lambda dec: dict(loss=1., planes=[dict(plane=17, frames=4), dict(plane=18, frames=3)]))
-        assert not row_ok(three, meta, 1, planes)
+        for name, row in bad_rows.items():
+            assert refused(lambda: write_report(path, {"d/x": row}, {"d/x": (tiles, planes, True)})), name
+            assert not path.exists(), name
+        assert refused(lambda: write_report(path, {"d/x": good}, {"d/x": (tiles, planes, True), "d/y": (tiles, planes, True)}))
+        write_report(path, {"d/x": good}, {"d/x": (tiles, planes, True)})
+        assert refused(lambda: write_report(path, {"d/x": good}, {"d/x": (tiles, planes, True)}))   # never overwritten
     print("SELFTEST PASS decoder pair: plane mapping (t + 3) // 4, whole late planes from tick 65, 4 px ego margin, "
-          "latent alternation window, no partial row on interruption, partial / empty / NaN / miscounted rows not "
-          "reused", flush=True)
+          "latent alternation window; the single output write refuses empty / miscounted / mis-ordered records, NaN "
+          "powers, empty texture, NaN or 3-frame planes, missing rows and an existing file", flush=True)
 
 
 if __name__ == "__main__":

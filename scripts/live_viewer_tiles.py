@@ -10,11 +10,11 @@ freeze   For each held-out drive the joined-CausVid teacher latent is streamed t
          recorded). The tile list is written once (tiles.json, with its sha256; a second freeze refuses to overwrite
          it), the teacher is scored on it, and a labelled contact sheet of 12 random frozen tiles per class
          (contact-<class>.png) is written for inspection before any checkpoint is scored.
-score    One checkpoint: render the held-out drives (seed 0, deployed sampler and streaming Wan decode), score every
-         frozen tile, write per-tile records bound to the checkpoint, controls, tile-list, scorer and renderer hashes.
-         With --check-determinism the first drive is rendered twice; its frames and latents must match bit for bit,
-         else the job fails. A cached score is reused only when every binding matches and, if a check is requested,
-         it carries a passing check for the same inputs.
+score    One checkpoint, computed from scratch every time (no reuse): render the held-out drives (seed 0,
+         deployed sampler and streaming Wan decode), score every frozen tile, validate the records against the frozen
+         tiles, and write OUT/scores/LABEL/score.json into a folder created for this run (it must not exist; an
+         interrupted run is rerun under a new label). The record carries the checkpoint hash and the input bindings.
+         With --check-determinism the first drive is rendered twice; frames and latents must match bit for bit.
 summary  Per drive and class: mean log10 absolute power and mean peak-to-neighbour ratio at both 4 px diagonal bins;
          paired per-drive differences of each arm against a base arm, equal weight per drive, mean with a 95% paired
          Student-t interval over the per-drive differences.
@@ -96,6 +96,34 @@ def tile_scores(frame, y, x):
 def score_frames(frames, tiles):
     """frames {drive: [T, H, W, 3]}, tiles [{drive, tick, y, x, cls, cov}] -> per-tile records."""
     return [dict(t, **tile_scores(frames[t["drive"]][t["tick"]], t["y"], t["x"])) for t in tiles]
+
+
+def validate_records(records, tiles, keys=("drive", "cls", "tick", "y", "x")):
+    """Raise unless there is exactly one record per frozen tile, in the frozen order, with the frozen identity (keys)
+    and finite powers and ratios at both bins."""
+    if not isinstance(records, list) or len(records) != len(tiles):
+        raise ValueError(f"{0 if not isinstance(records, list) else len(records)} records for {len(tiles)} frozen tiles")
+    for i, (r, t) in enumerate(zip(records, tiles)):
+        if any(r.get(k) != t[k] for k in keys):
+            raise ValueError(f"record {i} {[r.get(k) for k in keys]} != frozen tile {[t[k] for k in keys]}")
+        values = [r.get(f"{b}_{m}") for b in BINS for m in ("power", "ratio")]
+        if not all(isinstance(v, float) and np.isfinite(v) for v in values):
+            raise ValueError(f"record {i}: non-finite power or ratio {values}")
+
+
+def check_tile_drives(tiles, drives):
+    """Every manifest drive must be represented by at least one frozen tile (else the result would silently cover
+    fewer drives)."""
+    have = {t["drive"] for t in tiles}
+    if have != set(drives):
+        raise SystemExit(f"drives without any frozen tile: {sorted(set(drives) - have)}; extra: {sorted(have - set(drives))}")
+
+
+def write_new(path, data):
+    """Write a result into a fresh place: the parent folder is created for this run and the file must not exist."""
+    path.parent.mkdir(parents=True, exist_ok=False)
+    with open(path, "x") as f:
+        json.dump(data, f, indent=2)
 
 
 def per_drive(records):
@@ -186,6 +214,14 @@ def check_ten(drives):
         raise SystemExit(f"the frozen manifest must hold {TEN} distinct held-out drives, got {sorted(drives)}")
 
 
+def preflight(out):
+    """Before any freeze artifact: take ownership (job lock + process flock), THEN refuse if a tile list is already
+    published (checked under the lock, so a second freeze cannot slip in between)."""
+    claim_dir(out)
+    if (out / "tiles.json").exists():
+        raise SystemExit(f"{out / 'tiles.json'} exists: the frozen tile list is never overwritten (use a new OUT)")
+
+
 def publish_once(staged, final):
     """Publish `staged` as `final` without ever overwriting an existing `final` (hard link fails if it exists)."""
     import os
@@ -232,9 +268,7 @@ def freeze(a):
 
     D, CF, L, E = LD.D, LD.CF, LD.L, LD.E
     signal.signal(signal.SIGUSR1, L.request_stop)
-    if (a.out / "tiles.json").exists():
-        raise SystemExit(f"{a.out / 'tiles.json'} exists: the frozen tile list is never overwritten (use a new OUT)")
-    claim_dir(a.out)
+    preflight(a.out)
     sprite = E.load_sprite()
     ego = sprite["alpha"] > 0
     held = HE.load_drives(sprite, E)
@@ -280,24 +314,27 @@ def freeze(a):
     counts = {c: sum(t["cls"] == c for t in tiles) for c in ("foliage", "vehicle")}
     if min(counts.values()) < 12:
         raise SystemExit(f"too few frozen tiles to inspect (need 12 per class): {counts}")
+    check_tile_drives(tiles, drives)
+    per = {d: {c: sum(t["drive"] == d and t["cls"] == c for t in tiles) for c in counts} for d in drives}
     # Publication order: reference frames, contact sheets and the teacher score first (they name the tile list by
     # the hash of its staged bytes), tiles.json last and never over an existing one.
     for d in drives:
         np.savez_compressed(a.out / f"reference-{d}.npz", rgb=reference[d])
     staged = a.out / f"tiles.json.{os.getpid()}.staged"
     staged.write_text(json.dumps(dict(tiles=tiles, drives=drives, segmenter=SEGMENTER, bindings=bound, counts=counts,
+                                      counts_per_drive=per,
                                       rule=dict(tile=TILE, rows=ROWS, side=SIDE, foliage=FOLIAGE, vehicle=VEHICLE),
                                       reference_parity_vs_cached=parity), indent=2) + "\n")
     tiles_sha = sha256(staged)
     for cls in ("foliage", "vehicle"):
         contact_sheet(a.out / f"contact-{cls}.png", reference, tiles, cls)
     records = score_frames(reference, tiles)
+    validate_records(records, tiles)
     L.atomic_json(dict(label="teacher", tiles_sha256=tiles_sha, bindings=bound, records=records),
-                  a.out / "score-teacher.json")
+                  a.out / "scores" / "teacher" / "score.json")       # this run owns the folder; tiles.json not yet out
     publish_once(staged, a.out / "tiles.json")
     if sha256(a.out / "tiles.json") != tiles_sha:
         raise RuntimeError("published tiles.json differs from the staged one")
-    per = {d: {c: sum(t["drive"] == d and t["cls"] == c for t in tiles) for c in counts} for d in drives}
     print("FROZEN", json.dumps(dict(tiles=len(tiles), sha256=tiles_sha, counts=counts, per_drive=per, parity=parity)),
           flush=True)
 
@@ -323,18 +360,11 @@ def score(a):
     path = Path(root) / f"checkpoint-{int(step):05d}.pt"
     meta = dict(label=a.label, checkpoint=str(path), checkpoint_sha256=sha256(path), tiles_sha256=tiles_sha,
                 bindings=bound)
-    target = a.out / f"score-{a.label}.json"
-    if target.is_file():
-        cached = json.loads(target.read_text())
-        same = {k: v for k, v in cached.items() if k not in ("records", "determinism")} == meta
-        checked = (cached.get("determinism") or {}).get("passed") is True
-        complete = len(cached.get("records", [])) == len(frozen["tiles"])
-        if same and complete and (checked or not a.check_determinism):
-            print("SCORED already", a.label, flush=True)
-            return
+    target = a.out / "scores" / a.label / "score.json"
+    target.parent.mkdir(parents=True, exist_ok=False)     # one run per label; an interrupted run gets a new label
     sprite = E.load_sprite()
     held = HE.load_drives(sprite, E)
-    live = D.build_live(a.out / f"live-{a.label}")
+    live = D.build_live(target.parent / "live")
     saved = torch.load(path, map_location="cpu", weights_only=True)
     CFT.restore_lora(live.model, saved["lora"])
     del saved
@@ -353,15 +383,13 @@ def score(a):
             if not determinism["passed"]:
                 raise RuntimeError(f"rerun of {d} differs: results are not deterministic")
     records = score_frames(frames, frozen["tiles"])
-    if len(records) != len(frozen["tiles"]):
-        raise RuntimeError("scored a different number of tiles than were frozen")
-    L.atomic_json(meta | dict(determinism=determinism, records=records), target)
+    validate_records(records, frozen["tiles"])
+    with open(target, "x") as f:
+        json.dump(meta | dict(determinism=determinism, records=records), f, indent=2)
     print("SCORED", a.label, len(records), flush=True)
 
 
 def summary(a):
-    import live_step1 as L
-
     frozen = json.loads((a.out / "tiles.json").read_text())
     tiles_sha = sha256(a.out / "tiles.json")
     check_ten(frozen["drives"])
@@ -370,7 +398,8 @@ def summary(a):
         expected[(t["drive"], t["cls"])] = expected.get((t["drive"], t["cls"]), 0) + 1
 
     def load(label):
-        data = json.loads((a.out / f"score-{label}.json").read_text())
+        data = json.loads((a.out / "scores" / label / "score.json").read_text())
+        validate_records(data["records"], frozen["tiles"])
         # Shared bindings: the same frozen tiles and the same controls / teacher / sprite / code for every arm.
         if data["tiles_sha256"] != tiles_sha or data["bindings"] != frozen["bindings"]:
             raise ValueError(f"{label}: scored on other tiles or other inputs than the frozen list")
@@ -395,15 +424,16 @@ def summary(a):
                         base_mean=float(np.mean([v[metric] for (d, c), v in base.items() if c == cls])),
                         arm_mean=float(np.mean([v[metric] for (d, c), v in arm.items() if c == cls])))
         rows["tiles"] = {cls: sum(v["tiles"] for (d, c), v in arm.items() if c == cls) for cls in ("foliage", "vehicle")}
+        rows["drives_per_class"] = {cls: sum(1 for (d, c) in arm if c == cls) for cls in ("foliage", "vehicle")}
         report["arms"][label] = rows
-    L.atomic_json(report, a.out / f"summary-vs-{a.base}.json")
+    write_new(a.out / "summaries" / f"vs-{a.base}-{'-'.join(labels)}" / "summary.json", report)
     for label, rows in report["arms"].items():
         for key, v in rows.items():
-            if key != "tiles":
+            if key not in ("tiles", "drives_per_class"):
                 ci = v.get("ci95")
                 print(f"{label:12s} {key:26s} {a.base} {v['base_mean']:7.3f}  {label} {v['arm_mean']:7.3f}  "
                       f"diff {v['mean']:+.3f}" + (f" [{ci[0]:+.3f}, {ci[1]:+.3f}]" if ci else "") + f"  drives {v['drives']}")
-        print(label, "tiles", rows["tiles"])
+        print(label, "tiles", rows["tiles"], "drives per class", rows["drives_per_class"])
 
 
 def self_test():
@@ -479,10 +509,51 @@ def self_test():
         except FileExistsError:
             pass
         assert (out / "tiles.json").read_text() == "first" and not a1.exists() and a2.exists()
+        # Post-lock refusal: the owning job comes back (requeue: lock file is its own, flock free) but a tile list is
+        # already published -> refused after taking the lock, before any artifact is written.
+        os.environ["SLURM_JOB_ID"] = "333"
+        out2 = Path(tmp) / "freeze2"
+        preflight(out2)
+        HELD.pop().close()
+        (out2 / "tiles.json").write_text("published")
+        before = sorted(x.name for x in out2.iterdir())
+        try:
+            preflight(out2)
+            raise AssertionError("a freeze proceeded over a published tile list")
+        except SystemExit:
+            pass
+        while HELD:
+            HELD.pop().close()
+        assert sorted(x.name for x in out2.iterdir()) == before and (out2 / "tiles.json").read_text() == "published"
+        # Fresh result folders: a second score of the same label is refused.
+        write_new(Path(tmp) / "scores" / "x" / "score.json", {"a": 1})
+        try:
+            write_new(Path(tmp) / "scores" / "x" / "score.json", {"a": 2})
+            raise AssertionError("a score was written twice")
+        except FileExistsError:
+            pass
     if saved_env is None:
         os.environ.pop("SLURM_JOB_ID", None)
     else:
         os.environ["SLURM_JOB_ID"] = saved_env
+    # Record validation and drive coverage.
+    tiles = [dict(drive="d1", tick=70, y=160, x=0, cls="foliage", cov=0.), dict(drive="d2", tick=71, y=192, x=576, cls="vehicle", cov=1.)]
+    good = [dict(t, D1_power=1., D2_power=2., D1_ratio=1., D2_ratio=1.) for t in tiles]
+    validate_records(good, tiles)
+    for name, bad in (("missing", good[:1]), ("empty", []), ("order", good[::-1]),
+                      ("moved", [good[0], dict(good[1], x=608)]), ("NaN", [good[0], dict(good[1], D1_ratio=float("nan"))]),
+                      ("inf", [dict(good[0], D2_power=float("inf")), good[1]])):
+        try:
+            validate_records(bad, tiles)
+            raise AssertionError(f"accepted {name}")
+        except ValueError:
+            pass
+    check_tile_drives(tiles, ["d1", "d2"])
+    try:
+        check_tile_drives(tiles, ["d1", "d2", "d3"])                # a manifest drive with zero eligible tiles
+        raise AssertionError("a drive without tiles passed")
+    except SystemExit:
+        pass
     check_ten([f"scene-{i:04d}" for i in range(10)])
     for bad in ([f"scene-{i:04d}" for i in range(8)], [f"scene-{i:04d}" for i in range(9)] + ["scene-0000"]):
         try:
@@ -492,7 +563,9 @@ def self_test():
             pass
     print("SELFTEST PASS viewer tiles: 4 px diagonal bins separate, finite on flat tiles, side-strip tiling, class "
           "rule, ego exclusion, paired per-drive interval, exclusive freeze folder (other job, second live process; "
-          "requeue allowed), tiles.json never overwritten, ten distinct drives", flush=True)
+          "requeue allowed), post-lock refusal over a published tiles.json (nothing written), tiles.json never overwritten, "
+          "fresh result folders, record validation (count, order, identity, finite), every manifest drive has tiles, ten "
+          "distinct drives", flush=True)
 
 
 def main():

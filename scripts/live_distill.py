@@ -713,6 +713,15 @@ def run_update(student, params, rows, reference, band, step, path, donor, switch
                 scoring=scoring, grad=norm, losses=losses, seconds=perf_counter() - start, **CFT.memory())
 
 
+def log_update(entry, history, log, cohorts):
+    """The per-update record every arm writes (also inside the Wan viewer probe's timed window): bank counts, the flushed
+    DISTILL_UPDATE line and the atomic rewrite of the whole updates log."""
+    entry["bank_counts"] = {key: len(value) for key, value in cohorts.items()}
+    history.append(entry)
+    print("DISTILL_UPDATE", json.dumps(entry), flush=True)
+    L.atomic_json(history, log)
+
+
 def train(until):
     from train_vace_sim import save_checkpoint
 
@@ -847,10 +856,7 @@ def train(until):
             generator.set_state(noise_state)
             break
         complete = step
-        entry["bank_counts"] = {key: len(value) for key, value in cohorts.items()}
-        history.append(entry)
-        print("DISTILL_UPDATE", json.dumps(entry), flush=True)
-        L.atomic_json(history, log)
+        log_update(entry, history, log, cohorts)
         if step % 5 == 0 or L.STOP:
             save(step, latest)
         if step in R.MILESTONES or step == until:
@@ -1071,10 +1077,21 @@ def next_run_test():
         finally:
             globals()["audited"], BANK = audited_real, bank_real
     sharp_test(student, ctx, teacher, covered, photo_mask, clean, band)
+    # 8. The per-update log (shared by the arm and the Wan viewer probe's timed window) appends and rewrites the file.
+    import io
+    from contextlib import redirect_stdout
+    with tempfile.TemporaryDirectory() as tmp:
+        log, history, buf = Path(tmp) / "updates.json", [], io.StringIO()
+        with redirect_stdout(buf):
+            log_update(dict(step=1, grad=1.0), history, log, {"chase": [1, 2], "photo": [3]})
+            log_update(dict(step=2, grad=2.0), history, log, {"chase": [1, 2], "photo": [3]})
+        assert json.loads(log.read_text()) == history and [h["step"] for h in history] == [1, 2]
+        assert history[0]["bank_counts"] == {"chase": 2, "photo": 1} and buf.getvalue().count("DISTILL_UPDATE") == 2
     OPTS.clear()
     OPTS.update(saved)
     print("SELFTEST PASS next-run options: pilot path unchanged, on-policy input equals deployment, fine/edge layout "
-          "sees cancelled detail, shadow band outside KEEP, all terms train, max_chase order", flush=True)
+          "sees cancelled detail, shadow band outside KEEP, all terms train, max_chase order, shared per-update log",
+          flush=True)
 
 
 def texture_test(tae, student, clean, ctx, teacher, covered, photo_mask, band):

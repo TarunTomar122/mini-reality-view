@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 from time import perf_counter
 
@@ -199,7 +200,7 @@ def wan_term(LD, x0, wan):
     vehicle, foliage = plane_tiles(wan["index"], wan["item"], wan["ticks"], wan["photo_pixels"])
     g = guard(LD, frames, wan["tframes"], wan["excluded"], wan["covered"])
     ok = eligible(vehicle)
-    logs = dict(vehicle_tiles=len(vehicle), vehicle_locations=len({(y, x) for _, y, x in vehicle}),
+    logs = dict(item=wan["item"], vehicle_tiles=len(vehicle), vehicle_locations=len({(y, x) for _, y, x in vehicle}),
                 foliage_tiles=len(foliage), guard=g.detach().item(), eligible=ok)
     total, vehicle_part = g, None
     if ok:
@@ -245,7 +246,7 @@ def load_pass(path, expect):
     if not abs(again - coef) <= 1e-12 * max(1.0, coef):            # NaN-safe: a NaN recompute fails
         raise SystemExit(f"{path}: the coefficient does not recompute from the recorded gradient norms ({again!r})")
     timed = info.get("timed_updates") or []
-    if len(timed) != 3 or not all(t["seconds"] <= PROBE_MAX_SECONDS and t["headroom_gib"] >= 1.0 for t in timed):
+    if len(timed) != 3 or not all(t["seconds"] <= PROBE_MAX_SECONDS and t["allocator_headroom_gib"] >= 1.0 for t in timed):
         raise SystemExit(f"{path}: needs three timed plain updates within {PROBE_MAX_SECONDS} s and 1 GiB headroom")
     return info
 
@@ -499,7 +500,7 @@ def probe(a):
         instrumented_run(item, scoring)
     n_cal = len(calib)                       # the coefficient comes from the preselected calibration planes only
     first_evidence = len(LD.SHARP["wan"].get("evidence", []))
-    history = instrumented_run(target, switch_scoring, donor, 18)
+    history_counts = instrumented_run(target, switch_scoring, donor, 18)
     switch_evidence = LD.SHARP["wan"]["evidence"][first_evidence:]
     evidence = LD.SHARP["wan"]["evidence"]
     pre_clip = torch.nn.utils.clip_grad_norm_(params.values(), 1.0, error_if_nonfinite=True).item()
@@ -509,12 +510,17 @@ def probe(a):
     calibration, correctness = calib[:n_cal], calib[n_cal:]
     coef = calibrated_coefficient(calibration)
 
-    # (3) plain timing in a disposable run restored from main@150 and its Adam state
+    # (3) plain timing in a disposable run restored from main@150 and its Adam state. The timed window is the arm's
+    # whole per-update path: run_update (case loads, rollout, four backwards, clipping, Adam, reset), a CUDA sync,
+    # then log_update (flushed DISTILL_UPDATE line + atomic rewrite of the updates log). The log is pre-filled to the
+    # arm's largest size (50 entries at update 200) so the timed rewrite is at least as large as the arm's last one.
+    # Periodic checkpoint I/O (every 5 updates and at milestones) is timed separately.
     CFT.restore_lora(student.model, warm_lora)
     optimizer = torch.optim.AdamW(params.values(), lr=CFT.LR)
     optimizer.load_state_dict(copy.deepcopy(warm_optimizer))
     restored_adam = bool(optimizer.state)
     LD.SHARP["wan"] = dict(coef=coef if np.isfinite(coef) else 1.0, index=index)   # no calibration, replays or copies
+    log, history, cohorts = a.out / "timed_updates.json", [], paths
     timed = []
     for i in range(4):
         torch.cuda.empty_cache()
@@ -524,10 +530,23 @@ def probe(a):
         entry = LD.run_update(student, params, rows, reference, band, 151 + i, by_stem[target], by_stem[donor], 18,
                               switch_scoring, 0, FinalStep(), torch.Generator().manual_seed(0), optimizer)
         torch.cuda.synchronize()
+        if i == 0:
+            history = [json.loads(json.dumps(entry, default=str))] * 49
+        LD.log_update(entry, history, log, cohorts)
+        seconds = perf_counter() - start
         peak = torch.cuda.max_memory_reserved() / 2**30
-        timed.append(dict(warmup=i == 0, seconds=perf_counter() - start, peak_reserved_gib=peak,
-                          peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30, headroom_gib=total - peak,
-                          pre_clip_norm=entry["grad"], wan=[l.get("wan") for l in entry["losses"]]))
+        timed.append(dict(warmup=i == 0, seconds=seconds, peak_reserved_gib=peak,
+                          peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30,
+                          allocator_headroom_gib=total - peak, pre_clip_norm=entry["grad"], log_entries=len(history),
+                          planes=[dict(plane=l["plane"], t=l["t"], item=(l.get("wan") or {}).get("item"),
+                                       wan=l.get("wan")) for l in entry["losses"]]))
+    from train_vace_sim import save_checkpoint
+    torch.cuda.synchronize()
+    start = perf_counter()
+    save_checkpoint(a.out / "disposable-checkpoint.pt", params, optimizer, 154, dict(probe=True), random.Random(0),
+                    torch.Generator().manual_seed(0))
+    checkpoint_seconds = perf_counter() - start
+    (a.out / "disposable-checkpoint.pt").unlink()
     timed_updates = [t for t in timed if not t["warmup"]]
     finite_pos = lambda v: v is not None and np.isfinite(v) and v > 0
     eligible_rows = [c for c in calibration if c["eligible"]]
@@ -545,10 +564,10 @@ def probe(a):
         coefficient_median_recomputes=finite_pos(coef) and abs(calibrated_coefficient(calibration) - coef) <= 1e-12 * max(1, coef),
         switch_eligible_both_sides=[c["eligible"] for c in correctness] == [True] * 4
         and all(finite_pos(c["vehicle"]) for c in correctness),
-        advances_25_25=history["student"] == R.PLANES and history["teacher"] == R.PLANES,
-        donor_advances_to_switch=history["donor"] == 18,
-        frame_counts_1_then_4=history["student_frames"] == [1] + [4] * (R.PLANES - 1)
-        and history["teacher_frames"] == [1] + [4] * (R.PLANES - 1),
+        advances_25_25=history_counts["student"] == R.PLANES and history_counts["teacher"] == R.PLANES,
+        donor_advances_to_switch=history_counts["donor"] == 18,
+        frame_counts_1_then_4=history_counts["student_frames"] == [1] + [4] * (R.PLANES - 1)
+        and history_counts["teacher_frames"] == [1] + [4] * (R.PLANES - 1),
         private_replay_identical=all(e["replay_identical"] and e["replay_equals_deployed"] for e in evidence),
         persistent_cache_unchanged_through_backward=all(e["cache_unchanged_through_backward"] for e in evidence),
         teacher_label_provenance=all(e["graded"] == e["teacher_source"] for e in evidence)
@@ -557,12 +576,13 @@ def probe(a):
         pre_clip_update_norm=finite_pos(pre_clip),
         zero_gradients_outside_vace_lora=gradients_lora_only and lora_only(),
         three_timed_updates_le_80s=len(timed_updates) == 3 and all(t["seconds"] <= PROBE_MAX_SECONDS for t in timed_updates),
-        three_timed_updates_headroom_ge_1gib=all(t["headroom_gib"] >= 1.0 for t in timed_updates),
+        three_timed_updates_allocator_headroom_ge_1gib=all(t["allocator_headroom_gib"] >= 1.0 for t in timed_updates),
         timed_pre_clip_finite_positive=all(finite_pos(t["pre_clip_norm"]) for t in timed))
     passed = all(checks.values())
     record = dict(passed=passed, checks=checks, coefficient=coef, calibration=calibration, correctness_rows=correctness,
                   calibration_plan=calibration_plan, switch=dict(target=target, donor=donor, at=18, scoring=switch_scoring),
-                  evidence=evidence, history=history, instrumented=instrumented, timed_updates=timed_updates,
+                  evidence=evidence, history=history_counts, instrumented=instrumented, timed_updates=timed_updates,
+                  checkpoint_save_seconds=checkpoint_seconds,
                   warmup=timed[0], gpu=torch.cuda.get_device_name(0), gpu_total_gib=total, pre_clip_update_norm=pre_clip,
                   manifest=str(a.manifest), manifest_sha256=manifest_sha, init=str(a.init), init_sha256=sha256(a.init),
                   cohort_sha256=cohort_sha(paths), tae_sha256=LD.TAE[2], code=code_hashes(LD),
@@ -727,7 +747,7 @@ def self_test():
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         bind = dict(code={"a": "1"}, manifest_sha256="m", init_sha256="i", cohort_sha256="c", tae_sha256="t")
-        timed = [dict(seconds=70.0, headroom_gib=6.0)] * 3
+        timed = [dict(seconds=70.0, allocator_headroom_gib=6.0)] * 3
         good = dict(passed=True, coefficient=calibrated_coefficient(calib), calibration=calib, timed_updates=timed) | bind
         cases = [("pass", good, True), ("failed", good | dict(passed=False), False),
                  ("nan", good | dict(coefficient=float("nan")), False), ("zero", good | dict(coefficient=0.0), False),
@@ -735,8 +755,8 @@ def self_test():
                  ("NaN recompute (no eligible rows) with a positive stored coefficient",
                   good | dict(calibration=[dict(wan=1.0, tiny=.05, eligible=False)]), False),
                  ("two timed updates", good | dict(timed_updates=timed[:2]), False),
-                 ("slow timed update", good | dict(timed_updates=timed[:2] + [dict(seconds=81.0, headroom_gib=6.0)]), False),
-                 ("no headroom", good | dict(timed_updates=timed[:2] + [dict(seconds=70.0, headroom_gib=.5)]), False)]
+                 ("slow timed update", good | dict(timed_updates=timed[:2] + [dict(seconds=81.0, allocator_headroom_gib=6.0)]), False),
+                 ("no headroom", good | dict(timed_updates=timed[:2] + [dict(seconds=70.0, allocator_headroom_gib=.5)]), False)]
         cases += [(f"other {k}", good | {k: "x"}, False) for k in bind]
         for name, rec, ok in cases:
             path = Path(tmp) / "pass.json"

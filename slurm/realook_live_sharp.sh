@@ -134,6 +134,8 @@ case "${1:-}" in
         export CUDA_VISIBLE_DEVICES=""
         "$py" -u "$code/live_distill.py" self-test --root "$TMPDIR/selftest"
         "$py" -u "$code/live_sharp_eval.py" self-test
+        "$py" -u "$code/live_viewer_tiles.py" self-test
+        "$py" -u "$code/live_decoder_pair.py" --self-test
         ;;
     weave)   # inference-only weave tests: weave OUT [--ckpt LABEL=ROOT:STEP ...]
         out="${2:?out}"

@@ -1,18 +1,23 @@
-"""Primary viewer measure of the live model's stipple: the 4 px diagonal weave on foliage and parked vehicles in the
-side strips, on tiles frozen from the reference frames before any checkpoint is scored.
+"""Primary viewer measure of the live model's stipple: the 4 px diagonal weave on foliage and vehicles in the side
+strips, on tiles frozen from the reference frames before any checkpoint is scored. ("vehicle" = Cityscapes car / truck
+/ bus pixels; parked and moving vehicles are not told apart.)
 
 freeze   For each held-out drive the joined-CausVid teacher latent is streamed through a freshly reset Wan decoder
          (the deployed decode path; parity with the cached full decode is recorded on the scored ticks). On the late
          third of these reference frames, 32x32 tiles in the outer 256 px on each side, rows 160-415, are labelled by
-         SegFormer-B5 Cityscapes: foliage (vegetation >= half the tile) or parked vehicle (car / truck / bus >= half);
+         SegFormer-B5 Cityscapes: foliage (vegetation >= half the tile) or vehicle (car / truck / bus >= half);
          tiles touching our car (sprite alpha > 0) are excluded; every coverage level is kept (the covered fraction is
-         recorded). The tile list is written once (tiles.json, with its sha256) and the teacher is scored on it.
+         recorded). The tile list is written once (tiles.json, with its sha256; a second freeze refuses to overwrite
+         it), the teacher is scored on it, and a labelled contact sheet of 12 random frozen tiles per class
+         (contact-<class>.png) is written for inspection before any checkpoint is scored.
 score    One checkpoint: render the held-out drives (seed 0, deployed sampler and streaming Wan decode), score every
-         frozen tile, write per-tile records bound to the checkpoint, tile-list and scorer hashes. With
-         --check-determinism the first drive is rendered twice and must match bit for bit.
+         frozen tile, write per-tile records bound to the checkpoint, controls, tile-list, scorer and renderer hashes.
+         With --check-determinism the first drive is rendered twice; its frames and latents must match bit for bit,
+         else the job fails. A cached score is reused only when every binding matches and, if a check is requested,
+         it carries a passing check for the same inputs.
 summary  Per drive and class: mean log10 absolute power and mean peak-to-neighbour ratio at both 4 px diagonal bins;
-         paired per-drive differences of each arm against a base arm, equal weight per drive, mean with a 95% t
-         interval over drives.
+         paired per-drive differences of each arm against a base arm, equal weight per drive, mean with a 95% paired
+         Student-t interval over the per-drive differences.
 
 Per tile: Hann-windowed 32x32 luminance (0-255) FFT; the two 4 px diagonal bins are (8, 8) and (8, 24); absolute
 power = |F|^2 / 32^2 (per pixel); ratio = power / mean power of the 16 bins at Chebyshev distance 2 around the bin.
@@ -122,6 +127,40 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def input_hashes(HE, drives):
+    """The controls (held-out chase exports) and teacher latents every score depends on."""
+    return {d: dict(controls=sha256(HE.C2.HELD_CHASE / f"{d}.npz"), teacher=sha256(HE.C2.HELD_BANK / f"chase-{d}.pt"))
+            for d in drives}
+
+
+def contact_sheet(path, reference, tiles, cls, n=12, seed=0):
+    """n random frozen tiles of one class from the reference frames: 96 px context around each, the tile outlined,
+    labelled with drive, tick, origin and covered fraction."""
+    from PIL import Image, ImageDraw
+
+    pick = [t for t in tiles if t["cls"] == cls]
+    rng = np.random.default_rng(seed)
+    pick = [pick[i] for i in rng.choice(len(pick), min(n, len(pick)), replace=False)] if pick else []
+    cells = []
+    for t in pick:
+        frame = reference[t["drive"]][t["tick"]]
+        h, w = frame.shape[:2]
+        y0, x0 = min(max(t["y"] - TILE, 0), h - 3 * TILE), min(max(t["x"] - TILE, 0), w - 3 * TILE)
+        im = Image.fromarray(np.ascontiguousarray(frame[y0:y0 + 3 * TILE, x0:x0 + 3 * TILE])).resize((288, 288), Image.NEAREST)
+        dr = ImageDraw.Draw(im)
+        oy, ox = 3 * (t["y"] - y0), 3 * (t["x"] - x0)
+        dr.rectangle([ox, oy, ox + 3 * TILE - 1, oy + 3 * TILE - 1], outline=(255, 255, 0), width=2)
+        dr.text((4, 4), f"{t['drive'].removeprefix('scene-')} t{t['tick']} ({t['y']},{t['x']}) cov {t['cov']:.2f}",
+                fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
+        cells.append(im)
+    sheet = Image.new("RGB", (4 * 288, 3 * 288 + 24))
+    ImageDraw.Draw(sheet).text((4, 4), f"frozen {cls} tiles (yellow box), {len([t for t in tiles if t['cls'] == cls])} "
+                                       f"in total, 12 random", fill=(255, 255, 255))
+    for i, im in enumerate(cells):
+        sheet.paste(im, ((i % 4) * 288, 24 + (i // 4) * 288))
+    sheet.save(path)
+
+
 def scorer_hashes():
     here = Path(__file__).resolve().parent
     return {name: sha256(here / name) for name in ("live_viewer_tiles.py",)}
@@ -138,6 +177,8 @@ def freeze(a):
     D, CF, L, E = LD.D, LD.CF, LD.L, LD.E
     signal.signal(signal.SIGUSR1, L.request_stop)
     a.out.mkdir(parents=True, exist_ok=True)
+    if (a.out / "tiles.json").exists():
+        raise SystemExit(f"{a.out / 'tiles.json'} exists: the frozen tile list is never overwritten (use a new OUT)")
     sprite = E.load_sprite()
     ego = sprite["alpha"] > 0
     held = HE.load_drives(sprite, E)
@@ -179,11 +220,13 @@ def freeze(a):
     path = a.out / "tiles.json"
     L.atomic_json(dict(tiles=tiles, drives=drives, segmenter=SEGMENTER, rule=dict(tile=TILE, rows=ROWS, side=SIDE,
                                                                                     foliage=FOLIAGE, vehicle=VEHICLE),
-                       reference_parity_vs_cached=parity), path)
+                       inputs=input_hashes(HE, drives), reference_parity_vs_cached=parity), path)
     tiles_sha = sha256(path)
+    for cls in ("foliage", "vehicle"):
+        contact_sheet(a.out / f"contact-{cls}.png", reference, tiles, cls)
     records = score_frames(reference, tiles)
-    L.atomic_json(dict(label="teacher", tiles_sha256=tiles_sha, scorer=scorer_hashes(), records=records),
-                  a.out / "score-teacher.json")
+    L.atomic_json(dict(label="teacher", tiles_sha256=tiles_sha, inputs=input_hashes(HE, drives), scorer=scorer_hashes(),
+                       records=records), a.out / "score-teacher.json")
     counts = {d: {c: sum(t["drive"] == d and t["cls"] == c for t in tiles) for c in ("foliage", "vehicle")} for d in drives}
     print("FROZEN", json.dumps(dict(tiles=len(tiles), sha256=tiles_sha, counts=counts, parity=parity)), flush=True)
 
@@ -200,15 +243,21 @@ def score(a):
     signal.signal(signal.SIGUSR1, L.request_stop)
     frozen = json.loads((a.out / "tiles.json").read_text())
     tiles_sha = sha256(a.out / "tiles.json")
+    if input_hashes(HE, frozen["drives"]) != frozen["inputs"]:
+        raise ValueError("controls or teacher latents changed since the tiles were frozen")
     root, step = a.ckpt.rsplit(":", 1)
     path = Path(root) / f"checkpoint-{int(step):05d}.pt"
     meta = dict(label=a.label, checkpoint=str(path), checkpoint_sha256=sha256(path), tiles_sha256=tiles_sha,
+                inputs=frozen["inputs"],
                 scorer=scorer_hashes() | {"live_distill.py": sha256(LD.__file__), "live_drift.py": sha256(D.__file__)})
     target = a.out / f"score-{a.label}.json"
-    if target.is_file() and {k: v for k, v in json.loads(target.read_text()).items() if k != "records"
-                             and k != "determinism"} == meta:
-        print("SCORED already", a.label, flush=True)
-        return
+    if target.is_file():
+        cached = json.loads(target.read_text())
+        same = {k: v for k, v in cached.items() if k not in ("records", "determinism")} == meta
+        checked = (cached.get("determinism") or {}).get("passed") is True
+        if same and (checked or not a.check_determinism):
+            print("SCORED already", a.label, flush=True)
+            return
     sprite = E.load_sprite()
     held = HE.load_drives(sprite, E)
     live = D.build_live(a.out / f"live-{a.label}")
@@ -218,12 +267,17 @@ def score(a):
     frames, determinism = {}, None
     for i, d in enumerate(frozen["drives"]):
         rgb, cov = held[d]["variants"][True]
-        frames[d] = D.rollout(live, rgb, cov, 0)[0]
+        frames[d], _, latents = D.rollout(live, rgb, cov, 0, need_latents=True)
         if a.check_determinism and i == 0:
-            again = D.rollout(live, rgb, cov, 0)[0]
-            determinism = dict(drive=d, identical=bool(np.array_equal(again, frames[d])),
+            again, _, latents2 = D.rollout(live, rgb, cov, 0, need_latents=True)
+            same_latents = len(latents) == len(latents2) and all(torch.equal(x, y) for x, y in zip(latents, latents2))
+            determinism = dict(drive=d, frames_identical=bool(np.array_equal(again, frames[d])),
+                               latents_identical=bool(same_latents),
                                max_abs=int(np.abs(again.astype(np.int16) - frames[d]).max()))
+            determinism["passed"] = determinism["frames_identical"] and determinism["latents_identical"]
             print("DETERMINISM", json.dumps(determinism), flush=True)
+            if not determinism["passed"]:
+                raise RuntimeError(f"rerun of {d} differs: results are not deterministic")
     records = score_frames(frames, frozen["tiles"])
     L.atomic_json(meta | dict(determinism=determinism, records=records), target)
     print("SCORED", a.label, len(records), flush=True)

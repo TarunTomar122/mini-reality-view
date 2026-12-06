@@ -76,6 +76,8 @@ case "${1:-}" in
             weavetae) submit "mrv-sharp-weavetae" 00:55:00 weavetae "$@" ;;
             texprobe) submit "mrv-sharp-texprobe" 00:55:00 texprobe "$@" ;;
             pair) submit "mrv-sharp-pair" 00:55:00 pair "$@" ;;
+            wanfreeze) submit "mrv-sharp-wanfreeze" 02:00:00 wanfreeze "$@" ;;
+            wanprobe) submit "mrv-sharp-wanprobe" 00:55:00 wanprobe "$@" ;;
             viewer) submit "mrv-sharp-viewer-${1:?freeze or score}-${3:-}" 00:55:00 viewer "$@" ;;
             selftest)
                 id=$(sbatch --parsable --export="ALL,MRV_SHARP_CODE=$code" --job-name=mrv-sharp-selftest \
@@ -136,6 +138,15 @@ case "${1:-}" in
         "$py" -u "$code/live_sharp_eval.py" self-test
         "$py" -u "$code/live_viewer_tiles.py" self-test
         "$py" -u "$code/live_decoder_pair.py" --self-test
+        "$py" -u "$code/live_wan_viewer.py" self-test
+        ;;
+    wanfreeze)   # full-Wan viewer pilot: training tile manifest (wanfreeze OUT)
+        shift
+        run "$code/live_wan_viewer.py" freeze-train "$@"
+        ;;
+    wanprobe)   # full-Wan viewer pilot: one disposable update (wanprobe OUT --manifest M --init CKPT)
+        shift
+        run "$code/live_wan_viewer.py" probe "$@"
         ;;
     weave)   # inference-only weave tests: weave OUT [--ckpt LABEL=ROOT:STEP ...]
         out="${2:?out}"

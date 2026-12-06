@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import random
 import signal
+import sys
 from time import perf_counter, sleep
 
 import numpy as np
@@ -26,7 +27,8 @@ MISMATCH_FRACTION = .25
 PHOTO_FRACTION = .20
 # Next-run options (all off = the pilot's exact recipe). Set from the command line in main().
 DEFAULTS = dict(shadow_weight=0.0, shadow_px=16, shadow_down=48, fine_pool=0, fine_weight=0.0, fine_edge_gain=0.0, onpolicy=False,
-                max_chase=0, min_chase=4, min_photo=2, init="", full_weight=0.0, chroma_weight=0.0, rough_weight=0.0, spec_weight=0.0, texture_weight=0.0)
+                max_chase=0, min_chase=4, min_photo=2, init="", full_weight=0.0, chroma_weight=0.0, rough_weight=0.0, spec_weight=0.0, texture_weight=0.0,
+                wan_viewer_probe="")
 OPTS = dict(DEFAULTS)
 # Sharpness arms (live-sharp): terms graded only on the deployed final denoising step. Filled in train().
 SHARP = dict(tae=None, ego=None)
@@ -431,7 +433,7 @@ def sample_plane_trace(live, k, ctx, seed):
 
 
 def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, band=None, deployed=None, final=False,
-             ego=None, decoder=None):
+             ego=None, decoder=None, wan=None):
     if band is None and deployed is None and not OPTS["fine_weight"] and not final:
         return pilot_backward(student, clean, ctx, teacher, covered, photo_mask, t, generator)
     epsilon = torch.randn(teacher.shape, generator=generator).to(student.device)   # keeps the noise stream aligned
@@ -482,6 +484,23 @@ def backward(student, clean, ctx, teacher, covered, photo_mask, t, generator, ba
             texture, tiles = texture_loss(SHARP["tae"], x0, teacher, memory, first, excluded, cov_pix)
             loss = loss + OPTS["texture_weight"] * texture
             extra |= {"texture": texture.detach().item(), "texture_tiles": tiles}
+        if final and wan is not None:
+            import live_wan_viewer as WV
+            term, wlogs = WV.wan_term(sys.modules[__name__], x0, wan)
+            calib = SHARP["wan"].get("calibrate")
+            if calib is not None:
+                # Probe only: current-plane gradient norms of the Wan term and of the corrected tiny texture loss
+                # (x 0.05), on the VACE LoRA tensors, before the update's own backward.
+                memory, first, cov_pix = decoder
+                tiny, _ = texture_loss(SHARP["tae"], x0, teacher, memory, first, wan["excluded"], cov_pix)
+                params = SHARP["wan"]["params"]
+                norm = lambda gs: float(torch.sqrt(sum(g.float().square().sum() for g in gs if g is not None)))
+                calib.append(dict(wan=norm(torch.autograd.grad(term, params, retain_graph=True, allow_unused=True)),
+                                  tiny=norm(torch.autograd.grad(WV.CALIBRATION_REF * tiny, params, retain_graph=True,
+                                                                allow_unused=True)),
+                                  vehicle_tiles=wlogs["vehicle_tiles"], foliage_tiles=wlogs["foliage_tiles"]))
+            loss = loss + SHARP["wan"]["coef"] * term
+            extra["wan"] = wlogs | dict(term=term.detach().item())
         if final and OPTS["chroma_weight"]:
             chroma, parts = chroma_loss(SHARP["tae"], x0, teacher, covered, photo_mask, ego)
             loss = loss + OPTS["chroma_weight"] * chroma
@@ -518,10 +537,20 @@ def case_data(path, audit_rows, expected_bank):
     return data["z"], controls(domain, row, photos=domain == "photo")
 
 
-def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, generator, band=None):
+def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, generator, band=None, names=None):
+    """names: (target bank item, donor bank item or None), for the frozen Wan viewer tiles of the graded drive."""
     student.reset()
     logs = []
     histories = ({}, {})     # tiny-decoder memories of the student's own planes and of the teacher's (texture term)
+    wan_on = SHARP.get("wan") is not None
+    tiny_hist = OPTS["texture_weight"] or (wan_on and SHARP["wan"].get("calibrate") is not None)
+    if wan_on:
+        import live_wan_viewer as WV
+        if names is None:
+            raise ValueError("the Wan viewer term needs the bank item names")
+        # Streaming Wan decoder histories: the student's own planes and the graded teacher latents, each advanced
+        # exactly once per plane; scored planes decode from a private snapshot of the student history.
+        streams = (WV.WanStream(student.vs), WV.WanStream(student.vs))
     for k in range(R.PLANES):
         if L.STOP:
             return None
@@ -540,6 +569,9 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
                     photo_z = D.encode_pixels(student, "photo_donor", prefix[1][2][ticks])
                 else:
                     photo_z = target_photo
+            if wan_on:
+                tframes = streams[1].advance(teacher[:, :, k:k + 1].to(student.device, student.dtype))
+                snap = streams[0].snapshot()
         if k in scoring:
             z = teacher[:, :, k:k + 1].to(student.device, student.dtype)
             pixel_cov = cov[ticks]
@@ -557,24 +589,41 @@ def trajectory(student, case, prefix, switch, scoring, rollout_seed, rng, genera
             if OPTS["onpolicy"] and index > 0:
                 extra["deployed"] = step_inputs[index]
             if (OPTS["full_weight"] or OPTS["chroma_weight"] or OPTS["rough_weight"] or OPTS["spec_weight"]
-                    or OPTS["texture_weight"]) and k \
+                    or OPTS["texture_weight"] or wan_on) and k \
                     and index == len(student.later) - 1:
                 extra["final"] = True   # the step whose estimate is shown (t=833 for later planes)
                 if photo is None and SHARP["ego"] is not None:
                     extra["ego"] = SHARP["ego"]
-                if OPTS["texture_weight"]:
+                if tiny_hist:
                     extra["decoder"] = (histories, k == 0, torch.from_numpy(np.ascontiguousarray(pixel_cov)).to(
                         student.device))
+                if wan_on:
+                    photo_px = None if trust is None else np.repeat(np.repeat(mask[0, 0, 0].cpu().numpy(), 8, 0), 8, 1)
+                    excluded = torch.zeros(len(ticks), h, w, device=student.device)
+                    if photo is None and SHARP["ego"] is not None:
+                        excluded = torch.maximum(excluded, SHARP["ego"][0].expand_as(excluded))
+                    if photo_px is not None:
+                        excluded = torch.maximum(excluded, torch.from_numpy(photo_px).to(excluded)[None].expand_as(excluded))
+                    graded = WV.graded_item(names, prefix is not None, k, switch)
+                    extra["wan"] = dict(stream=streams[0], snap=snap, tframes=tframes, item=graded, ticks=list(ticks),
+                                        index=SHARP["wan"]["index"], excluded=excluded, photo_pixels=photo_px,
+                                        covered=torch.from_numpy(np.ascontiguousarray(pixel_cov)).float().to(student.device))
             logs.append(backward(student, clean, ctx, z, cov_cells, mask, t, generator, **extra) | {"plane": k, "t": t})
         with torch.no_grad():
             student._forward(generated, 0, ctx, commit=True)
-            if OPTS["texture_weight"]:
+            if wan_on:
+                streams[0].advance(generated)
+            if tiny_hist:
                 # Advance both decoder histories exactly as the deployed stream: the student's own plane, and the
                 # teacher latent of the drive whose teacher this plane is graded against.
                 histories = (tae_step(SHARP["tae"], generated.float(), histories[0], k == 0)[1],
                              tae_step(SHARP["tae"], teacher[:, :, k:k + 1].to(student.device).float(), histories[1],
                                       k == 0)[1])
     assert len(logs) == len(R.BANDS) and student.cv.state.next_pos == R.PLANES
+    if wan_on:
+        SHARP["wan"]["last_streams"] = dict(student=streams[0].advances, teacher=streams[1].advances)
+        if streams[0].advances != R.PLANES or streams[1].advances != R.PLANES:
+            raise RuntimeError(f"decoder histories advanced {SHARP['wan']['last_streams']} times for {R.PLANES} planes")
     return logs
 
 
@@ -644,6 +693,26 @@ def train(until):
         cells = shadow_band(E.load_sprite(), OPTS["shadow_px"], OPTS["shadow_down"])
         band = torch.from_numpy(cells)[None, None, None].to(student.device)
     setup_sharp(student.device)
+    if OPTS["wan_viewer_probe"]:
+        # The arm may start only after a passing probe on the same code and tile manifest; its frozen coefficient,
+        # the manifest and the probe record are part of the run identity.
+        import live_wan_viewer as WV
+        info = WV.load_pass(OPTS["wan_viewer_probe"])
+        manifest, index = WV.load_index(info["manifest"])
+        if L.sha256_file(Path(info["manifest"])) != info["manifest_sha256"]:
+            raise SystemExit("the tile manifest changed since the probe")
+        missing = sorted({p.stem for v in paths.values() for p in v} - set(manifest["items"]))
+        if missing:
+            raise SystemExit(f"training bank items without frozen tiles: {missing[:5]} ...")
+        changed = [p.stem for v in paths.values() for p in v if manifest["bank"][p.stem] != L.sha256_file(p)]
+        if changed:
+            raise SystemExit(f"teacher bank items changed since the tiles were frozen: {changed[:5]} ...")
+        for p in student.vs.vae.parameters():
+            p.requires_grad_(False)
+        SHARP["wan"] = dict(coef=info["coefficient"], index=index)
+        ident["distillation"]["wan_viewer"] = dict(probe_sha256=L.sha256_file(Path(OPTS["wan_viewer_probe"])),
+                                                   coefficient=info["coefficient"], manifest_sha256=info["manifest_sha256"],
+                                                   code=info["code"])
     L.atomic_json(ident, ROOT / "training_identity.json")
     rng, generator = random.Random(0), torch.Generator().manual_seed(0)
 
@@ -652,7 +721,8 @@ def train(until):
         optimizer.zero_grad(set_to_none=True)
         target = case_data(path, rows, reference)
         prefix = None if donor is None else case_data(donor, rows, reference)
-        losses = trajectory(student, target, prefix, switch, scoring, rollout_seed, rng, generator, band=band)
+        losses = trajectory(student, target, prefix, switch, scoring, rollout_seed, rng, generator, band=band,
+                            names=(path.stem, None if donor is None else donor.stem))
         if losses is None:
             return None
         norm = torch.nn.utils.clip_grad_norm_(params.values(), 1.0, error_if_nonfinite=True).item()
@@ -1140,6 +1210,9 @@ def main():
                    help="latent texture spectrum per 8x8-cell block vs the teacher, all cells, last step only")
     p.add_argument("--texture-weight", type=float, default=0.0,
                    help="decoded (taew2_1) weave energy at 4/8/16 px H/V/diagonal per 64 px block vs the teacher")
+    p.add_argument("--wan-viewer-probe", default="",
+                   help="pass.json of a passing live_wan_viewer probe: train with the full-Wan viewer term at its frozen "
+                        "coefficient on its frozen training tiles")
     p.add_argument("--chroma-weight", type=float, default=0.0,
                    help="decoded block chroma statistics vs the teacher, covered and holes apart, last step only")
     a = p.parse_args()
@@ -1149,7 +1222,7 @@ def main():
                 fine_weight=a.fine_weight, fine_edge_gain=a.fine_edge_gain, onpolicy=a.onpolicy,
                 max_chase=a.max_chase, min_chase=a.min_chase, min_photo=a.min_photo, init=a.init,
                 full_weight=a.full_weight, chroma_weight=a.chroma_weight, rough_weight=a.rough_weight,
-                spec_weight=a.spec_weight, texture_weight=a.texture_weight)
+                spec_weight=a.spec_weight, texture_weight=a.texture_weight, wan_viewer_probe=a.wan_viewer_probe)
     if not a.shadow_weight:
         OPTS["shadow_px"], OPTS["shadow_down"] = DEFAULTS["shadow_px"], DEFAULTS["shadow_down"]
     if a.root is not None:

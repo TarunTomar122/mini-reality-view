@@ -119,9 +119,29 @@ decoder used inside the loss is not a faithful stand-in for the real one at thes
 weave on the teacher's own pictures, 12.3 vs 7.8 on scene-0014), so matching its statistics pushes the model the wrong
 way under the real decoder. Proposed next check: score the same latents through both decoders.
 
+## Where the measured "gap weave" actually is
+
+On held-out 0016 and 0104, 133 of the 134 gap tiles the reviewed search uses are the road band under the chase camera.
+The gap score therefore mostly measures a faint 4.4 px repeat on that smooth road. The stipple the owner sees, on
+trees and parked cars, sits in the upper covered or mixed tiles, where that search scores the live model about the
+same as the offline model (3.6 vs 3.7). Only the fixed 4 px diagonal score on the side strips shows the defect clearly
+(about 15-16 against the offline model's 2.8).
+
+A gap-only filter that finds and subtracts the located repeats on the displayed frames (`scripts/live_gap_filter.py`)
+cut the gap score from 22-33 to 8-14 with edges and flicker unchanged, but changed at most 7 levels and looked the
+same: dropped.
+
+## Demo checkpoint now
+
+**tex01@200** for the live demo: among the models that pass every gate it has the clearest cars (rear window, plate
+and tail lights separate more clearly). Caveat: its gap weave is stronger than the plain continuation's (22.8 vs 13.6,
+on 9 of 10 held-out drives), and the background trees still show the weave. cont@200 stays the control for weave
+experiments. texhist005@200 passes the held-out gates with the best shadow so far (64.3 vs the offline 65.5) but has
+more gap weave than both.
+
 ## For the owner
 
-Not sent yet; tex01 is not a grain fix (see the correction above). Side-by-side video of tex01 (left "Offline model",
+Not sent yet; tex01 is the demo checkpoint but not a grain fix (see above). Side-by-side video of tex01 (left "Offline model",
 right "Our live model", scene-0234 seed 0):
 `pulled/realook/live_sharp/owner/offline_vs_live_tex01_0234.mp4`, with stills at ticks 90, 121 and 150 next to it
 (`offline_vs_live_tex01_0234_t090.jpg`, `_t121.jpg`, `_t150.jpg`).

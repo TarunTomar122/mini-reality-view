@@ -10,6 +10,21 @@ seen from a camera floating behind it. Camera-only: no LiDAR, no HD map at run t
 ***▶ [Watch the video (17 s)](docs/videos/x/splat_vs_model_0234.mp4)**: a real Boston junction. Left: what the 3D step
 alone builds from the car's cameras. Right: the same moment after our model.*
 
+## Best result: it runs live
+
+![Live end to end: real front camera (left), 3D splats built live (middle), our live output (right)](docs/figs/report_live_e2e_0234.jpg)
+
+**[▶ Live, end to end (Boston)](docs/videos/live_e2e_0234.mp4)** · [Singapore](docs/videos/live_e2e_0043.mp4) ·
+[write-up](council/live-e2e.md). Six real camera images in at 10 Hz → live 3D splats → our model → the real-looking
+chase view. 10 new frames a second, 3.4 s from camera to screen, 6 A6000 GPUs (1 for the 3D step at 0.09 s, 1 reads,
+3 draw, 1 makes pixels), same look as the offline video above. Code: `scripts/live_stream.py` (model pipeline),
+`scripts/ffgs_fast.py` (3D step); details in [council/live-stream.md](council/live-stream.md).
+
+> **Side note, current work (paused 6 Dec):** a one-frame-at-a-time version that needs one GPU and no delay. It
+> follows the street, works on drives it never trained on and draws our car's shadow. Its flaw is a fine dotted grain
+> on parked cars and trees; our best version cuts it by about a third but the offline model is cleaner
+> ([grain](council/live-sharp.md), [drift](council/live-drift.md)).
+
 ## How it works
 
 ![Pipeline: 6 cameras → 3D Gaussian splats → plus our car → our model output](docs/figs/pipeline.jpg)
@@ -58,17 +73,17 @@ bash slurm/realook_live3.sh submit more scene-0396,scene-0285
 | Fixed starting noise | `runs/realook/noise_seed0_832x480.pt` |
 | Outputs | `runs/realook/live_egoctl_more/compare/` |
 
-## Where we are (4 Dec)
+## Where we ended (6 Dec)
 
 | Goal | Status |
 |---|---|
-| Real-looking cars | ✅ Done: photographic, no invented cars, checked on 4 drives |
+| Real-looking cars | ✅ Done: photographic, no invented cars, checked on 4 drives (offline) and in the live run |
 | Steady video | ✅ Done: no jumps between clips |
-| Live at 10 fps | ✅ Works end to end on 6 A6000 GPUs: six camera images in at 10 Hz → live 3D splats (0.09 s) → our model on a 5-GPU conveyor belt; 3.4 s camera to screen, same look as offline ([write-up](council/live-e2e.md), [pipeline](council/live-stream.md)). Next: fewer GPUs, less delay; the one-frame-at-a-time model follows its input after training and is being scaled up ([drift](council/live-drift.md)) |
+| Live at 10 fps | ✅ Done end to end on 6 GPUs: 10 frames a second, 3.4 s camera to screen ([write-up](council/live-e2e.md)) |
+| Live on one GPU, no delay | ⏸ Paused: works and follows the input, but a fine grain on parked cars and trees remains ([write-up](council/live-sharp.md)) |
 
-Left to fix: neighbouring parked cars sometimes merge, painted lettering turns to scribbles, people get lost now and
-then. Next training data: 8,778 clips from nuScenes (front and back cameras, night and rain), plan in
-[council/DATA-more-training.md](council/DATA-more-training.md). Live plan: [council/PLAN-realook-live.md](council/PLAN-realook-live.md).
+Known flaws of the live run: road markings shimmer a little every 0.8 s, a faint streak on one drive, neighbouring
+parked cars sometimes merge, painted lettering turns to scribbles.
 
 ## More
 
